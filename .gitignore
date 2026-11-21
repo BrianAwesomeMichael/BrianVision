@@ -1,0 +1,18 @@
+# Build output (the build folder lives outside the source tree, on C:)
+build/
+out/
+.vs/
+CMakeUserPresets.json
+*.user
+
+# Render output and test scenes: large, kept on disk, not in the repository
+renders/
+scenes/
+*.exr
+
+# Tools may leave these behind
+__pycache__/
+*.pyc
+
+# Local Claude Code settings
+.claude/settings.local.json
