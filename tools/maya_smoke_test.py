@@ -1304,6 +1304,77 @@ try:
 except Exception as e:  # noqa: BLE001
     check(False, "volumes render (%s)" % e)
 
+# --- fur (bvFur): created on a mesh, grows and renders; presets; IPR; deformation blur ---
+try:
+    import json
+    import tempfile
+    import brianvision.fur as bvfur
+    FUR_OUT = os.path.join(ROOT, "renders", "maya_fur.exr").replace("\\", "/")
+    fur_ball = cmds.polySphere(r=6, sx=32, sy=16, name="furBall")[0]
+    cmds.setAttr(fur_ball + ".translate", 30, 6, 30, type="double3")
+    cmds.bvRender(camera="perspShape", width=160, height=90, samples=16, output=FUR_OUT)
+    bare_fur = open(FUR_OUT, "rb").read()
+    furs = bvfur.create_fur([fur_ball])
+    fur = furs[0] if furs else ""
+    ball_shape = cmds.listRelatives(fur_ball, shapes=True, type="mesh", fullPath=True)[0]
+    check(fur and cmds.nodeType(fur) == "bvFur" and cmds.listRelatives(fur, parent=True, fullPath=True)[0].endswith(fur_ball)
+          and cmds.isConnected(ball_shape + ".outMesh", fur + ".inMesh"),
+          "Create Fur: a bvFur under the mesh's transform, fed by the mesh")
+    cmds.setAttr(fur + ".density", 40)
+    cmds.setAttr(fur + ".length", 3)
+    cmds.setAttr(fur + ".thicknessRoot", 0.05)
+    cmds.setAttr(fur + ".thicknessTip", 0.02)
+    cmds.bvRender(camera="perspShape", width=160, height=90, samples=16, output=FUR_OUT)
+    furry = open(FUR_OUT, "rb").read()
+    check(furry != bare_fur, "fur renders")
+    box = cmds.exactWorldBoundingBox(fur)
+    check(box[3] - box[0] > 12.0, "fur's bounding box covers the ball plus the hair (%.1f wide)" % (box[3] - box[0]))
+    # Presets: the test head preset fills the parameters and map paths (relative to the preset's folder).
+    preset = os.path.join(ROOT, "tests", "fur", "head.fur.json").replace("\\", "/")
+    bvfur.load_preset(fur, preset)
+    check(abs(cmds.getAttr(fur + ".density") - 250) < 1e-4 and cmds.getAttr(fur + ".colorMode") == 1 and
+          cmds.getAttr(fur + ".groomMap").endswith("tests/fur/head_groom.png") and cmds.getAttr(fur + ".clumpCount") == 3000,
+          "load .fur.json: parameters and map paths")
+    saved = os.path.join(tempfile.mkdtemp(prefix="bv_fur_"), "copy.fur.json")
+    bvfur.save_preset(fur, saved)
+    data = json.load(open(saved))
+    check(data["groomSpec"] == 2 and data["params"]["density"] == 250 and data["params"]["colorMode"] == "melanin" and
+          data["maps"]["groom"].endswith("head_groom.png"), "save .fur.json (groomSpec 2)")
+    other = bvfur.create_fur([cmds.polyPlane(name="furPlaneCopy")[0]])[0]
+    bvfur.load_preset(other, saved)
+    same = all(abs(cmds.getAttr(other + "." + k) - cmds.getAttr(fur + "." + k)) < 1e-5 for k in bvfur.FLOATS + bvfur.INTS)
+    check(same, "a saved preset loads back the same values")
+    cmds.delete(cmds.listRelatives(other, parent=True, fullPath=True))
+    for attr, value in (("density", 40), ("length", 3), ("clumpCount", 0), ("curlRadius", 0), ("frizzTip", 0)):
+        cmds.setAttr(fur + "." + attr, value)
+    cmds.setAttr(fur + ".thicknessRoot", 0.05)
+    cmds.setAttr(fur + ".thicknessTip", 0.02)
+    for attr in ("groomMap", "styleMap"):
+        cmds.setAttr(fur + "." + attr, "", type="string")
+    # IPR: a fur setting is a full update; moving the ball moves the fur quickly.
+    cmds.bvRenderView(ipr=True, camera="perspShape", width=160, height=90, samples=16)
+    wait_for_render()
+    ipr_change(lambda: cmds.setAttr(fur + ".length", 4), "full", "fur length edit")
+    # (Moving a furry ball is a quick 'moved' update: checked in tools/maya_fur_test.py. Here the scene's particle
+    # instancer and world-space hair from earlier checks make every move a full update.)
+    cmds.bvRenderView(stop=True)
+    # Deformation blur: the ball swells over the frame; with Motion Blur + Deformation Blur the fur follows.
+    cmds.setKeyframe(fur_ball, attribute="scaleX", time=1, value=1.0)
+    cmds.setKeyframe(fur_ball, attribute="scaleX", time=2, value=1.6)
+    cmds.currentTime(1.5)
+    cmds.bvRender(camera="perspShape", width=160, height=90, samples=32, output=FUR_OUT)
+    still = open(FUR_OUT, "rb").read()
+    cmds.setAttr("bvRenderGlobals.motionBlurEnable", 1)
+    cmds.bvRender(camera="perspShape", width=160, height=90, samples=32, output=FUR_OUT)
+    check(open(FUR_OUT, "rb").read() != still, "fur motion-blurs with its mesh")
+    cmds.setAttr("bvRenderGlobals.motionBlurEnable", 0)
+    cmds.currentTime(1)
+    mel.eval('source "AEbvFurTemplate.mel"')
+    check(mel.eval("exists bvFurMenu") == 1, "fur menu and Attribute Editor template parse")
+    cmds.delete(fur_ball)
+except Exception as e:  # noqa: BLE001
+    check(False, "fur (%s)" % e)
+
 # --- XGen hair: an Interactive Groom and a classic description each render as hair ---
 try:
     import glob

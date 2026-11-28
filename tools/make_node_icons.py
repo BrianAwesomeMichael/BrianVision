@@ -101,6 +101,9 @@ GLYPHS = {
     "bvVolume": f'''<circle cx="24" cy="38" r="11" {F}/><circle cx="38" cy="34" r="13" {F}/><circle cx="31" cy="22" r="10" {F}/>''',
     # Volume shape: a smoke puff inside a box outline.
     "bvVolumeShape": f'''<rect x="10" y="10" width="44" height="44" {W} stroke-width="3"/><circle cx="26" cy="38" r="8" {F}/><circle cx="37" cy="34" r="9" {F}/><circle cx="32" cy="25" r="7" {F}/>''',
+    # Fur: a curved surface with a row of leaning hairs.
+    "bvFur": f'''<path d="M 8 50 Q 32 40 56 50" {W} stroke-width="4"/>
+      <path d="M 14 47 Q 14 32 22 22 M 24 44 Q 25 28 33 18 M 34 43 Q 36 28 44 19 M 44 45 Q 47 31 54 24" {W} stroke-width="3"/>''',
     # Round corners: a box with one rounded corner.
     "bvRoundCorners": f'''<path d="M 16 48 L 16 30 Q 16 16 30 16 L 48 16" {W} stroke-width="6"/>''',
     # Incandescent: a light bulb.

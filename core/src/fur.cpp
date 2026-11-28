@@ -289,10 +289,11 @@ void groomAt(const FurMaps& maps, bool hasUvs, Vec2 uv, float g[4], float s[4])
         maps.style.sample(uv.x, uv.y, s);
 }
 
-// Estimated GPU memory of one hair of n segments: points (+2 end points) as float4, per segment an index,
-// the segment info (float4), two per-strand colours spread per segment (2 x float4), and the curve BVH
-// (~64 bytes per segment, a guess from OptiX's sizes for round curves).
-size_t bytesPerHair(uint32_t n) { return size_t(n + 3) * 16 + size_t(n) * (4 + 16 + 32 + 64); }
+// Estimated GPU memory of one hair of n segments, at its peak while the curve structure is built: ~215 bytes per
+// segment, measured on the RTX 4080 (fur-head at 180k / 500k / 1.8M hairs: 225 / 200 / 213 bytes per segment above the
+// renderer's own memory). Points, segment data, per-segment colours ~70 bytes; the rest is the curve BVH and its build.
+constexpr size_t kBytesPerSegment = 215;
+size_t bytesPerHair(uint32_t n) { return size_t(n) * kBytesPerSegment; }
 
 unsigned threadCount()
 {
@@ -1128,7 +1129,7 @@ void growFur(const Mesh& mesh, const Mesh& rest, const std::vector<FurRoot>& roo
     out.attributes.push_back(std::move(tipAttr));
     stats.hairs = hairs;
     stats.points = points;
-    stats.estimatedBytes = points * 16 + (points - std::min(points, hairs)) * (4 + 16 + 32 + 64) + hairs * 32;
+    stats.estimatedBytes = (points - std::min(points, hairs)) * kBytesPerSegment;
     stats.growSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 

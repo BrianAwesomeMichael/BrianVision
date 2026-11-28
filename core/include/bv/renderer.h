@@ -76,6 +76,9 @@ struct RenderResult
     std::vector<CryptoImage> crypto; // the Cryptomatte types asked for, in cryptoList order
     double seconds = 0;        // GPU render time, measured
     double sceneBuildSeconds = 0;
+    // GPU memory the scene upload took (MB): kept for rendering, and at its peak while acceleration structures were
+    // built. Measured as the drop in the device's free memory (other programs on the GPU at the same time count too).
+    double sceneMemoryMb = 0, sceneMemoryPeakMb = 0;
 };
 
 struct GpuInfo

@@ -20,6 +20,7 @@ add_library(BrianVisionMaya SHARED
     src/ObjectSettingsNode.cpp
     src/XGenReader.cpp
     src/VolumeNodes.cpp
+    src/FurNode.cpp
 )
 set_target_properties(BrianVisionMaya PROPERTIES
     OUTPUT_NAME BrianVision

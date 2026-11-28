@@ -288,7 +288,8 @@ int main(int argc, char** argv)
         });
 
         const double paths = double(r.width) * r.height * settings.samples;
-        std::printf("Scene build: %.3f s\n", r.sceneBuildSeconds);
+        std::printf("Scene build: %.3f s (GPU memory %.0f MB, %.0f MB at the peak of the build)\n", r.sceneBuildSeconds, r.sceneMemoryMb,
+                    r.sceneMemoryPeakMb);
         std::printf("Render:      %.3f s  (%.1f million camera paths per second)\n", r.seconds, paths / r.seconds / 1e6);
 
         const fs::path outPath = fs::absolute(out);

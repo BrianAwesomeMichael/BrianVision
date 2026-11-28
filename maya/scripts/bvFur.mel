@@ -1,0 +1,37 @@
+// BrianVision Fur (bvFur): procedural fur on meshes from Groom / Style maps (docs/fur). Python side:
+// brianvision/fur.py (create, .fur.json presets).
+
+global proc string[] bvCreateFur()
+{
+    return python("import brianvision.fur as _f; _f.create_fur()");
+}
+
+global proc bvFurMenu(string $parent)
+{
+    menuItem -label "Fur" -subMenu true -tearOff true -parent $parent;
+        menuItem -label "Create Fur on Selected Meshes" -image "bvFur.png"
+            -annotation "Grows procedural fur on the selected meshes (Groom / Style maps, .fur.json presets)"
+            -command "bvCreateFur";
+        menuItem -label "Load Fur Preset (.fur.json)..." -command "python(\"import brianvision.fur as _f; _f.load_preset_dialog()\")";
+        menuItem -label "Save Fur Preset (.fur.json)..." -command "python(\"import brianvision.fur as _f; _f.save_preset_dialog()\")";
+    setParent -menu ..;
+}
+
+// --- Attribute Editor pieces ----------------------------------------------------------------------
+
+global proc bvAEFurPresetNew(string $plug)
+{
+    rowLayout -numberOfColumns 3 -columnWidth3 145 110 110 bvAEFurPresetRow;
+        text -label "";
+        button -label "Load Preset..." -width 105 bvAEFurPresetLoad;
+        button -label "Save Preset..." -width 105 bvAEFurPresetSave;
+    setParent ..;
+    bvAEFurPresetReplace $plug;
+}
+
+global proc bvAEFurPresetReplace(string $plug)
+{
+    string $node = `plugNode $plug`;
+    button -edit -command ("python(\"import brianvision.fur as _f; _f.load_preset_dialog('" + $node + "')\")") bvAEFurPresetLoad;
+    button -edit -command ("python(\"import brianvision.fur as _f; _f.save_preset_dialog('" + $node + "')\")") bvAEFurPresetSave;
+}

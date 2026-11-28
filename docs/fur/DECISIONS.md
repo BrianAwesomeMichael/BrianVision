@@ -86,8 +86,9 @@ Choices made while building without being able to ask. Each says what was chosen
 
 25. **Max Hair Count and the memory budget** thin the fur to a stable random subset (each hair has its own
     "keep" number; the same hairs survive every frame) and thicken the survivors by 1 / sqrt(kept share) so the
-    fur covers about as much. Memory is estimated at ~132 bytes per segment (points, segment data, colours,
-    curve BVH); not measured per scene on the GPU.
+    fur covers about as much. The budget is checked against the **peak** GPU memory while the curve structure is
+    built (215 bytes per segment, measured: see STATUS phase 5); after the build about 90 bytes per segment stay.
+    The first estimate (132 bytes) was a guess and 35% low; the default 4096 MB now thins a 1.8M-hair head to 69%.
 26. **Ribbons** (flat camera-facing strips): not built. OptiX's flat curves are oriented by normals, not
     towards the camera, and would need their own hit program; round tubes are used and a warning says so.
 
@@ -97,3 +98,30 @@ Choices made while building without being able to ask. Each says what was chosen
     "params": {...}}`. Parameter keys are the camelCase names of docs/fur/GROOM_SPEC.md (also the Maya
     attribute names). Map paths may be relative to the preset's folder. A file without `"groomSpec": 2` is
     refused. Michelangelo has no groom code yet, so this layout is a proposal it should follow.
+
+## Phase 5: performance, motion blur, Maya
+
+28. **"Lazy per-patch generation"**: generation runs in patches (2048 hairs, or 4096 triangles while scattering) on
+    every CPU core, merged in order so the result is the same on any machine. Nothing is generated *on demand*
+    (when a ray first reaches a patch): OptiX needs every curve before rendering starts, and on-demand hair would
+    need custom intersection programs. Patches outside the camera are not skipped either: off-screen hair still
+    casts shadows and shows in reflections. Measured instead: 1.8M hairs generate in 0.5 s, so it isn't needed yet.
+29. **Auto LOD** (off by default): segments from the hair's size on screen (LOD Pixels per Segment, default 4),
+    never more than Segments. Measured: it saves memory but at coarse settings renders *slower* (longer, curvier
+    segments have bigger bounding boxes): 20 px per segment cut points 57% and took 7.1 s instead of 4.3 s.
+30. **Deformation blur**: the hair is grown twice from the same roots, on the mesh at shutter open and at close,
+    and becomes a two-key curve structure (OptiX motion curves). Object motion (the transform) blurs as for meshes.
+31. **Maya node (bvFur)**: a locator shape parented under the mesh's transform, the mesh's `outMesh` (object space)
+    into `inMesh`, so the fur moves and deforms with it and IPR moves are quick. Rest Frame defaults to the
+    playback start when created (Use Rest Frame on). Smooth Surface Levels (default 0): fur grows on the mesh as
+    Maya hands it over; a mesh rendered smoothed needs 1-2 here or the roots sit on the cage, off the surface.
+32. **Hair Shader (override)**: a message input; a shader plugged in replaces the node's own shading.
+33. **IPR**: any fur setting reads the scene again. Moving or scaling the mesh is a quick update (judged by the mesh's
+    points as for other meshes). The fur's own material is rebuilt from the fur node in quick updates (without this
+    a quick update replaced it with a plain grey material and asked for a full update).
+34. **Viewport**: Display % of the hairs (default 10%) as lines, at most 200,000 strands drawn; Guides Only draws the
+    clump centre hairs (200 sample hairs when there are no clumps). The memory budget doesn't thin the preview.
+    The rest mesh is cached per node (evaluating a rig at another frame on every redraw would be slow).
+35. **GPU memory measurement** (new, `RenderResult::sceneMemoryMb / sceneMemoryPeakMb`, printed by bvrender): the drop
+    in the device's free memory during the scene upload, at its end and at its lowest. Added to calibrate the budget,
+    because sampling nvidia-smi from outside kept missing the short peak while the structure is built.

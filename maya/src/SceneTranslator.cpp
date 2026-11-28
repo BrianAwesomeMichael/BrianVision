@@ -1,3 +1,4 @@
+#include "FurNode.h"
 #include "SceneTranslator.h"
 #include "VolumeNodes.h"
 #include "XGenReader.h"
@@ -3122,6 +3123,7 @@ public:
         bv::CurveSet set;
         Instance instance;
         MDagPath path;
+        bool objectSpace = false; // strands in the shape's own space (fur): IPR moves can use the path
     };
     std::vector<PendingCurves> pendingCurves_;
     std::map<std::pair<std::string, uint32_t>, size_t> curveGroups_;
@@ -3647,6 +3649,133 @@ public:
         out_.scene.volumes.push_back(std::move(v));
     }
 
+    // A bvFur shape: hair grown on the mesh plugged into its inMesh (core generator, bv/fur.h), in the fur shape's own
+    // space (it sits under the mesh's transform). Roots come from the mesh at the Rest Frame; with deformation blur the
+    // hair is grown on the mesh at shutter open and close from the same roots.
+    void fur(const MDagPath& path)
+    {
+        MFnDependencyNode fn(path.node());
+        const std::string nodeName = path.partialPathName().asChar();
+        bvmaya::FurNodeSettings s = bvmaya::furSettings(fn);
+        const MPlug inMesh = fn.findPlug("inMesh", true);
+        bv::Mesh mesh;
+        std::string error;
+        const MTime now = MAnimControl::currentTime();
+        const bool blur = out_.scene.motionBlur && out_.scene.deformationBlur && sampleDeformation;
+        bv::Mesh closeMesh;
+        bool deforming = false;
+        if (blur)
+        {
+            // Shutter open (the generator's mesh) and close.
+            const MTime open = now + MTime(motionOpen, MTime::uiUnit()), close = now + MTime(motionClose, MTime::uiUnit());
+            std::string e2;
+            if (!bvmaya::furSurface(inMesh, &open, s.uvSet, s.smoothLevels, mesh, error))
+            {
+                warn("Fur '" + nodeName + "': " + error + ".");
+                return;
+            }
+            if (bvmaya::furSurface(inMesh, &close, s.uvSet, s.smoothLevels, closeMesh, e2) &&
+                closeMesh.positions.size() == mesh.positions.size() && closeMesh.indices == mesh.indices)
+                for (size_t i = 0; i < mesh.positions.size() && !deforming; ++i)
+                    deforming = std::fabs(mesh.positions[i].x - closeMesh.positions[i].x) +
+                                    std::fabs(mesh.positions[i].y - closeMesh.positions[i].y) +
+                                    std::fabs(mesh.positions[i].z - closeMesh.positions[i].z) > 1e-6f;
+        }
+        if (!deforming && !bvmaya::furSurface(inMesh, nullptr, s.uvSet, s.smoothLevels, mesh, error))
+        {
+            warn("Fur '" + nodeName + "': " + error + ".");
+            return;
+        }
+        if (!error.empty())
+            warn("Fur '" + nodeName + "': " + error + ".");
+        // Rest pose for the roots.
+        bv::Mesh rest;
+        const bool useRest = s.useRestFrame && std::fabs(now.asUnits(MTime::uiUnit()) - s.restFrame) > 1e-6;
+        if (useRest)
+        {
+            const MTime at(s.restFrame, MTime::uiUnit());
+            std::string e3;
+            if (!bvmaya::furSurface(inMesh, &at, s.uvSet, s.smoothLevels, rest, e3))
+                warn("Fur '" + nodeName + "': no mesh at the Rest Frame; roots placed on the current mesh.");
+        }
+        // World down and the camera in the fur's own space (gravity, auto LOD).
+        const MMatrix world = path.inclusiveMatrix(), inverse = world.inverse();
+        const MVector down = MVector(0, -1, 0) * inverse;
+        s.params.gravityDirection = {float(down.x), float(down.y), float(down.z)};
+        if (s.params.autoLod && pixelsPerCmAt1cm_ > 0.0f)
+        {
+            const bv::Vec3 c = out_.scene.camera.position;
+            const MPoint cam = MPoint(c.x, c.y, c.z) * inverse;
+            s.params.lodCamera = {float(cam.x), float(cam.y), float(cam.z)};
+            // (A non-uniformly scaled fur shape: the average scale.)
+            const double scale = std::cbrt(std::fabs(world.det3x3()));
+            s.params.lodPixelAngle = float(1.0 / (pixelsPerCmAt1cm_ * std::max(scale, 1e-6)));
+        }
+        bv::FurMaps maps;
+        std::vector<std::string> mapWarnings;
+        bv::loadFurMaps(s.maps, maps, mapWarnings);
+        for (const std::string& w : mapWarnings)
+            warn("Fur '" + nodeName + "': " + w);
+
+        PendingCurves pending;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bv::FurStats st = bv::generateFur(mesh, s.params, maps, pending.set, rest.indices.empty() ? nullptr : &rest,
+                                                deforming ? &closeMesh : nullptr);
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        for (const std::string& w : st.warnings)
+            warn("Fur '" + nodeName + "': " + w);
+        MGlobal::displayInfo(MString("BrianVision: fur '") + nodeName.c_str() + "': " + unsigned(st.hairs) + " hairs, " +
+                             unsigned(st.points) + " points, " + unsigned(st.clumps) + " clumps, generated in " + took +
+                             " s, ~" + int(double(st.estimatedBytes) / (1024.0 * 1024.0) + 0.5) + " MB on the GPU" +
+                             (deforming ? " (deformation blur)" : ""));
+        if (pending.set.strandStarts.empty())
+            return;
+
+        // Material: a shader plugged into Hair Shader, else the node's own hair settings.
+        const MPlug shaderPlug = fn.findPlug("hairShader", true);
+        const MPlug shaderSource = shaderPlug.isNull() ? MPlug() : shaderPlug.source();
+        if (!shaderSource.isNull())
+            pending.set.materialId = materialIndexFor(shaderSource.node());
+        else
+        {
+            bv::Material m = bv::furMaterial(s.params, out_.scene.shaderNodes, nodeName);
+            out_.scene.materials.push_back(std::move(m));
+            out_.materialNodes.push_back(MObjectHandle(path.node())); // (IPR quick updates rebuild it: translateMaterial)
+            pending.set.materialId = uint32_t(out_.scene.materials.size() - 1);
+        }
+
+        const ObjectSettings settings = objectSettings(path);
+        MDagPath xfPath = path;
+        xfPath.pop();
+        Instance& inst = pending.instance;
+        inst.transform = toTransform(world);
+        if (motionVectors)
+        {
+            const MPlug wm = worldMatrixPlug(path);
+            const MMatrix a = matrixAt(wm, now + MTime(motionOpen, MTime::uiUnit())), b = matrixAt(wm, now + MTime(motionClose, MTime::uiUnit()));
+            if (!a.isEquivalent(b))
+            {
+                inst.motionStart = toTransform(a);
+                inst.motionEnd = toTransform(b);
+            }
+        }
+        inst.name = xfPath.partialPathName().asChar();
+        inst.visibleToCamera = settings.camera;
+        inst.castsShadows = settings.shadowCaster;
+        inst.receivesShadows = settings.shadowReceiver;
+        inst.visibleInReflections = settings.reflections && settings.secondary;
+        inst.visibleInRefractions = settings.refractions && settings.secondary;
+        inst.visibleToGI = settings.gi && settings.secondary;
+        inst.visibleToAO = settings.ao;
+        inst.matte = settings.matte;
+        inst.matteSecondary = settings.matteSecondary;
+        inst.matteShowBackground = settings.matteBackground;
+        inst.matteAlpha = settings.matteAlpha;
+        pending.path = path;
+        pending.objectSpace = true;
+        pendingCurves_.push_back(std::move(pending));
+    }
+
     // Curve sets come after the sphere sets in the renderer's numbering.
     void finishCurves()
     {
@@ -3657,7 +3786,8 @@ public:
             p.instance.geometry = uint32_t(out_.scene.meshes.size() + out_.scene.sphereSets.size() + out_.scene.curveSets.size());
             out_.scene.curveSets.push_back(std::move(p.set));
             out_.scene.instances.push_back(p.instance);
-            out_.instancePaths.push_back(MDagPath()); // (world-space strands: IPR can't simply move them)
+            // World-space strands: IPR can't simply move them. Fur is in its shape's own space: it can.
+            out_.instancePaths.push_back(p.objectSpace ? p.path : MDagPath());
         }
         pendingCurves_.clear();
         curveGroups_.clear();
@@ -4836,6 +4966,8 @@ bv::Material translateMaterial(const MObject& shader, TranslatedScene& into)
     Translator t(into);
     MFnDependencyNode fn(shader);
     const std::string type = fn.typeName().asChar();
+    if (type == "bvFur") // fur's own shading (its material's source node is the fur node)
+        return bv::furMaterial(bvmaya::furSettings(fn).params, into.scene.shaderNodes, fn.name().asChar());
     MStatus s;
     const MPlug out = fn.findPlug("outColor", true, &s);
     const bool texture = s && type != "bvStandardMaterial" && type.rfind("RedshiftStandard", 0) != 0 &&
@@ -4990,6 +5122,8 @@ bool translateMayaScene(const MDagPath& cameraPath, uint32_t width, uint32_t hei
             t.volumeShape(path);
         else if (includeMeshes && type == "fluidShape" && inLayer(path))
             t.volumeShape(path, true);
+        else if (includeMeshes && type == "bvFur" && inLayer(path))
+            t.fur(path);
     }
     t.finishMeshLights(includeMeshes);
     t.finishSpheres();

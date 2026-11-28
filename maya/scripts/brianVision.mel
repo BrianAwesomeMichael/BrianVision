@@ -331,6 +331,7 @@ global proc bvCreateMenu()
         bvCameraSettingsMenu("bvMainMenu");
         bvHairMenu("bvMainMenu");
         bvVolumeMenu("bvMainMenu");
+        bvFurMenu("bvMainMenu");
         menuItem -label "Convert Scene from Redshift" -subMenu true -tearOff true -parent "bvMainMenu";
             menuItem -label "Convert Everything" -annotation "Render settings, AOVs, materials and lights become BrianVision nodes (originals kept)"
                 -command "python(\"import brianvision.convert as c; c.convert()\")";
@@ -353,6 +354,7 @@ global proc bvOnPluginLoad()
     source "bvCameraSettings.mel";
     source "bvHair.mel";
     source "bvVolume.mel";
+    source "bvFur.mel";
     bvRegisterRenderer();
     if (!`about -batch`)
     {

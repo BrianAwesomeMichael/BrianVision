@@ -69,6 +69,8 @@ global proc string[] bvNotBuilt(string $nodeType)
         $list = stringToStringArray("scatter_ramp absorption_ramp emission_mode blackbody_offset", " ");
     else if ($nodeType == "bvVolumeShape")
         $list = stringToStringArray("keepPointsInMemory", " ");
+    else if ($nodeType == "bvFur")
+        $list = stringToStringArray("ribbons", " ");
 
     return $list;
 }

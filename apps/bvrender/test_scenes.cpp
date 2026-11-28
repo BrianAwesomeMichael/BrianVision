@@ -1870,7 +1870,7 @@ Scene texFloorScene(const std::string& tex)
 //               phase 4; on the head: the preset's values).
 // BV_FUR_SPEC / BV_FUR_TT / BV_FUR_ROUGH (Specular Strength, Transmission, Longitudinal Roughness), BV_FUR_DENSITY (hairs / cm^2), BV_FUR_PRESET (.fur.json: replaces the scene's parameters and maps),
 // BV_FUR_MOTION=1 (the mesh moves 0.5 cm along +X and swells 10% over the shutter: deformation blur; needs
-// --motion-blur), BV_FUR_LOD=1 (auto LOD from the camera), BV_FUR_BUDGET (MB), BV_FUR_MAX (max hairs).
+// --motion-blur), BV_FUR_LOD=1 (auto LOD from the camera; a value > 1 = pixels per segment), BV_FUR_BUDGET (MB), BV_FUR_MAX (max hairs).
 float furEnv(const char* n, float d)
 {
     char* v = nullptr;
@@ -2025,6 +2025,8 @@ Scene furScene(const std::string& kind, const std::string& tex)
         p.autoLod = true;
         p.lodCamera = {s.camera.position.x, s.camera.position.y - lift, s.camera.position.z};
         p.lodPixelAngle = s.camera.horizontalFilmApertureMm / s.camera.focalLengthMm / 1280.0f;
+        if (furEnv("BV_FUR_LOD", 0.0f) > 1.0f)
+            p.lodPixelsPerSegment = furEnv("BV_FUR_LOD", 4.0f); // coarser: stands in for a camera further away
     }
 
     CurveSet fur;

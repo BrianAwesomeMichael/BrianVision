@@ -1,4 +1,4 @@
-# BrianVision — session handoff and working rules
+# BrianVision â€” session handoff and working rules
 
 A photoreal GPU renderer for the team's anatomy and medical animation work. Built
 in-house, NVIDIA only (CUDA + OptiX), internal use only. Maya first. Interface modelled
@@ -1276,3 +1276,13 @@ GUI not seen by the user.
   random even pick, cached per file + settings). Only compiled: VP2 doesn't run in mayapy.
 - Volume list left: Redshift comparisons (impossible here), scatter / absorption ramps and emission Color Mode (meaning
   unknown), blackbody table (4%, not worth it yet), Maya fluid shading (colour / opacity / incandescence ramps).
+
+2026-11-28, session 14 (user away, autonomous brief): **procedural Fur node**, on branch `feature/fur-node` (main untouched;
+the first commit on the branch is a baseline snapshot of sessions 2-13). Everything is in `docs/fur/`: PLAN, DECISIONS (35
+numbered choices), GROOM_SPEC (Shared Groom Map Spec v2 + `.fur.json` keys, for Michelangelo), STATUS (results, what to check
+first), renders/. Core generator `core/src/fur.cpp` (bv/fur.h), tests `fur_tests.exe` (52 OK), bvrender scenes `fur-sphere`,
+`fur-plane`, `fur-head` (BV_FUR_PHASE 1-4, BV_FUR_STYLE, BV_FUR_PRESET, BV_FUR_MOTION, BV_FUR_LOD, BV_FUR_BUDGET), test maps
+`python -I tools/make_fur_test_maps.py` -> tests/fur, `tools/exr_to_png.py`. Maya: `bvFur` (0x00143502, claimed in NODE_IDS.csv),
+BrianVision > Fur menu, `brianvision/fur.py`; `mayapy tools/maya_fur_test.py` (clean-scene fur + IPR checks). Renderer: curve sets
+with `CurveSet::motion` build two-key curves (deformation blur); `RenderResult::sceneMemoryMb / sceneMemoryPeakMb` (bvrender prints
+them). Maya smoke test 166 OK. GUI not seen by the user.

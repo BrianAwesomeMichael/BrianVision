@@ -1,0 +1,45 @@
+// Attribute Editor layout for bvFur (procedural fur; docs/fur). Greyed settings aren't built yet.
+
+global proc AEbvFurTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Fur grown on the mesh above (plugged into inMesh). Groom Map: R / G = comb direction along U / V (0.5 = none), B = length, A = density. Style Map: R = flatness (x Max Lean), G = curl, B = clump, A = frizz. Each map value multiplies its parameter; a missing map is 1 everywhere (no direction). Hair is generated when you render; the viewport shows Display % of it. Units: cm, degrees.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Maps" -collapse false;
+        bvAEAdd("groomMap styleMap colorMap tipColorMap uvSet presetFile");
+        editorTemplate -callCustom "bvAEFurPresetNew" "bvAEFurPresetReplace" "presetFile";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Generation" -collapse false;
+        bvAEAdd("density maxHairCount seed length lengthVariance thicknessRoot thicknessTip segments autoLod lodPixelsPerSegment");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Direction" -collapse false;
+        bvAEAdd("defaultDirection gravityWhenNoDirection maxLean directionNoise directionNoiseScale gravity");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Curl" -collapse true;
+        bvAEAdd("curlRadius curlFrequency curlRandomness curlStart");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Clump" -collapse true;
+        bvAEAdd("clumpCount clumpAmount clumpShape");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Frizz" -collapse true;
+        bvAEAdd("frizzRoot frizzTip frizzFrequency");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Color" -collapse false;
+        bvAEAdd("colorMode defaultColor tipTint rootTipBlend hueVariation valueVariation");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Shading (Chiang hair)" -collapse true;
+        bvAEAdd("melanin pheomelanin dyeColor specularStrength specularTint longitudinalRoughness azimuthalRoughness cuticleTilt ior transmission hairShader");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Surface" -collapse true;
+        bvAEAdd("useRestFrame restFrame smoothLevels");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Viewport and Memory" -collapse true;
+        bvAEAdd("displayPercent guidesOnly memoryBudgetMb ribbons");
+    editorTemplate -endLayout;
+    editorTemplate -suppress "inMesh";
+    editorTemplate -suppress "furStamp";
+    AElocatorCommon $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

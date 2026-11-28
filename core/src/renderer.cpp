@@ -919,6 +919,14 @@ struct Renderer::Impl
     OptixTraversableHandle sceneHandle = 0;
     Camera camera;
     double sceneBuildSeconds = 0;
+    // GPU memory the last scene upload took (free memory when it began, at its lowest, at its end).
+    size_t memFreeStart = 0, memFreeLowest = 0, memFreeEnd = 0;
+    void noteMemory()
+    {
+        size_t freeBytes = 0, total = 0;
+        if (cudaMemGetInfo(&freeBytes, &total) == cudaSuccess && freeBytes < memFreeLowest)
+            memFreeLowest = freeBytes;
+    }
     uint32_t materialCount = 0;
     // Shader-node graphs, attribute names they read, per-instance user data and motion.
     DeviceBuffer shaderOps, shaderTable, instanceAttributes, instanceMotion;
@@ -1524,6 +1532,7 @@ OptixTraversableHandle Renderer::Impl::buildAccel(const OptixBuildInput& input, 
     BV_OPTIX(optixAccelBuild(context, stream, &options, &input, 1, temp.d(), temp.size(), built.d(), built.size(),
                              &handle, compact ? &emit : nullptr, compact ? 1 : 0));
     BV_CUDA(cudaStreamSynchronize(stream));
+    noteMemory(); // (the build's temporary memory is still held: the upload's peak)
 
     if (compact)
     {
@@ -1560,6 +1569,11 @@ void Renderer::setScene(const Scene& scene)
     m.motionKeySpan = scene.motionKeySpan > 0.0f ? scene.motionKeySpan : 1.0f;
     m.geometryData.clear();
     m.gasBuffers.clear();
+    {
+        size_t total = 0;
+        cudaMemGetInfo(&m.memFreeStart, &total);
+        m.memFreeLowest = m.memFreeEnd = m.memFreeStart;
+    }
     m.camera = scene.camera;
     m.textures.clear();
     m.warnings.clear();
@@ -1791,6 +1805,10 @@ void Renderer::setScene(const Scene& scene)
         std::vector<float4> segInfo;
         const size_t strandCount = set.strandStarts.size();
         points.reserve(set.points.size() + 2 * strandCount);
+        // Deformation blur (fur on a deforming mesh): the points at shutter open and close (CurveSet::motion =
+        // end - start), each strand with its own end points, as a two-key curve GAS.
+        const bool moving = scene.motionBlur && scene.deformationBlur && set.motion.size() == set.points.size();
+        std::vector<float4> keyPoints[2];
         uint32_t rng = 0x9E3779B9u;
         for (size_t s = 0; s < strandCount; ++s)
         {
@@ -1811,6 +1829,21 @@ void Renderer::setScene(const Scene& scene)
             for (size_t i = 0; i < n; ++i)
                 points.push_back(pt(i));
             points.push_back(make_float4(2 * pl.x - pk.x, 2 * pl.y - pk.y, 2 * pl.z - pk.z, pl.w));
+            if (moving)
+                for (int key = 0; key < 2; ++key)
+                {
+                    const float side = key == 0 ? -0.5f : 0.5f;
+                    auto kp = [&](size_t i) {
+                        const float4 q = pt(i);
+                        const Vec3 m = set.motion[a + i];
+                        return make_float4(q.x + side * m.x, q.y + side * m.y, q.z + side * m.z, q.w);
+                    };
+                    const float4 k0 = kp(0), k1 = kp(1), kl = kp(n - 1), kk = kp(n - 2);
+                    keyPoints[key].push_back(make_float4(2 * k0.x - k1.x, 2 * k0.y - k1.y, 2 * k0.z - k1.z, k0.w));
+                    for (size_t i = 0; i < n; ++i)
+                        keyPoints[key].push_back(kp(i));
+                    keyPoints[key].push_back(make_float4(2 * kl.x - kk.x, 2 * kl.y - kk.y, 2 * kl.z - kk.z, kl.w));
+                }
             uint32_t strandBits;
             const uint32_t strand = uint32_t(s);
             std::memcpy(&strandBits, &strand, 4);
@@ -1824,12 +1857,15 @@ void Renderer::setScene(const Scene& scene)
         }
         if (segments.empty())
             throw std::runtime_error("A curve set has no strand with two or more points.");
-        DeviceBuffer pointBuf, indexBuf, infoBuf;
+        DeviceBuffer pointBuf, indexBuf, infoBuf, keyBuf[2];
         pointBuf.upload(points.data(), points.size());
         indexBuf.upload(segments.data(), segments.size());
         infoBuf.upload(segInfo.data(), segInfo.size());
-        const CUdeviceptr vertices[1] = {pointBuf.d()};
-        const CUdeviceptr widths[1] = {pointBuf.d() + 3 * sizeof(float)};
+        if (moving)
+            for (int key = 0; key < 2; ++key)
+                keyBuf[key].upload(keyPoints[key].data(), keyPoints[key].size());
+        const CUdeviceptr vertices[2] = {moving ? keyBuf[0].d() : pointBuf.d(), keyBuf[1].d()};
+        const CUdeviceptr widths[2] = {(moving ? keyBuf[0].d() : pointBuf.d()) + 3 * sizeof(float), keyBuf[1].d() + 3 * sizeof(float)};
         OptixBuildInput input = {};
         input.type = OPTIX_BUILD_INPUT_TYPE_CURVES;
         input.curveArray.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
@@ -1845,8 +1881,11 @@ void Renderer::setScene(const Scene& scene)
         input.curveArray.endcapFlags = OPTIX_CURVE_ENDCAP_DEFAULT;
 
         DeviceBuffer gas;
-        gasHandles.push_back(m.buildAccel(input, gas, true, false, kCurveBuildFlags));
+        gasHandles.push_back(m.buildAccel(input, gas, true, moving, kCurveBuildFlags)); // still strands: one key
         m.gasBuffers.push_back(std::move(gas));
+        if (moving)
+            for (int key = 0; key < 2; ++key)
+                m.geometryData.push_back(std::move(keyBuf[key])); // the closest hit reads the keys (random vertex access)
 
         SbtRecord<HitGroupData> rec = {};
         rec.data.type = GeomType::Curves;
@@ -2027,6 +2066,11 @@ void Renderer::setScene(const Scene& scene)
     m.warnings.insert(m.warnings.end(), m.textures.warnings.begin(), m.textures.warnings.end());
 
     m.sceneBuildSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    {
+        size_t total = 0;
+        cudaMemGetInfo(&m.memFreeEnd, &total);
+        m.noteMemory();
+    }
     if (timing)
         std::printf("BV_TIMING rest (spheres, instances, lights, dome) %.2f s; upload total %.2f s\n", since(tStage),
                     m.sceneBuildSeconds);
@@ -3353,6 +3397,8 @@ RenderResult Renderer::finishRender(std::chrono::steady_clock::time_point start,
     RenderResult result;
     result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     result.sceneBuildSeconds = m.sceneBuildSeconds;
+    result.sceneMemoryMb = double(m.memFreeStart > m.memFreeEnd ? m.memFreeStart - m.memFreeEnd : 0) / (1024.0 * 1024.0);
+    result.sceneMemoryPeakMb = double(m.memFreeStart > m.memFreeLowest ? m.memFreeStart - m.memFreeLowest : 0) / (1024.0 * 1024.0);
     result.width = w;
     result.height = h;
 

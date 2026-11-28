@@ -117,6 +117,29 @@ void onDirty(MObject& node, MPlug& plug, void* data)
         g_fromMesh = false;
         return;
     }
+    if (change == Geometry && !g_locked && MFnDependencyNode(node).typeName() == "bvFur")
+    {
+        // Fur: its inMesh (and the stamp it drives) go dirty with its mesh, which Maya also does when the mesh is only
+        // moved. Judged by the mesh (above): its points unchanged = moved. Any other fur setting reads everything again.
+        const std::string attr = plug.partialName(false, false, false, false, false, true).asChar();
+        if (attr == "inMesh" || attr == "furStamp")
+        {
+            const MPlug source = MFnDependencyNode(node).findPlug("inMesh", true).source();
+            if (!source.isNull() && source.node().hasFn(MFn::kMesh))
+            {
+                const MObjectHandle handle(source.node());
+                bool known = false;
+                for (const MObjectHandle& h : g_dirtyMeshes)
+                    known = known || h == handle;
+                if (!known)
+                    g_dirtyMeshes.push_back(handle);
+                g_fromMesh = true;
+                note(change);
+                g_fromMesh = false;
+                return;
+            }
+        }
+    }
     note(change);
     (void)node;
 }
@@ -207,13 +230,22 @@ void watchAll()
         // (Hair: curves, hair systems and XGen, read again in full. Interactive Groom edits reach its
         // description through Maya's graph; classic XGen edits made in XGen's own editor don't tell Maya.)
         if (node.hasFn(MFn::kMesh) || node.hasFn(MFn::kNurbsCurve) || type == "hairSystem" || type == "pfxHair" ||
-            type == "xgmSplineDescription" || type == "xgmDescription" || type == "RedshiftVolumeShape" || type == "bvVolumeShape" || type == "fluidShape")
+            type == "xgmSplineDescription" || type == "xgmDescription" || type == "RedshiftVolumeShape" || type == "bvVolumeShape" || type == "fluidShape" ||
+            type == "bvFur")
             classifyPath(path, Geometry);
         if (type == "bvVolumeShape")
         {
             // Its shader plugs into volumeShader (no shading group): edits to it read the scene again.
             MPlugArray from;
             MFnDependencyNode(node).findPlug("volumeShader", true).connectedTo(from, true, false);
+            if (from.length())
+                classify(from[0].node(), Geometry);
+        }
+        else if (type == "bvFur")
+        {
+            // Fur: any edit grows the hair again (full read); a shader plugged into Hair Shader too.
+            MPlugArray from;
+            MFnDependencyNode(node).findPlug("hairShader", true).connectedTo(from, true, false);
             if (from.length())
                 classify(from[0].node(), Geometry);
         }

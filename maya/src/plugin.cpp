@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include "BrianVisionPlugin.h"
+#include "FurNode.h"
 #include "LightNodes.h"
 #include "ObjectSettingsNode.h"
 #include "IprTracker.h"
@@ -95,6 +96,12 @@ PLUGIN_EXPORT MStatus initializePlugin(MObject obj)
         return s;
     MHWRender::MDrawRegistry::registerDrawOverrideCreator(VolumeShapeNode::drawDbClassification, VolumeDrawOverride::registrantId,
                                                           VolumeDrawOverride::creator);
+    s = plugin.registerNode(FurNode::typeName, FurNode::id, FurNode::creator, FurNode::initialize, MPxNode::kLocatorNode,
+                            &FurNode::classification);
+    if (!s)
+        return s;
+    MHWRender::MDrawRegistry::registerDrawOverrideCreator(FurNode::drawDbClassification, FurDrawOverride::registrantId,
+                                                          FurDrawOverride::creator);
     s = plugin.registerNode(RenderGlobalsNode::typeName, RenderGlobalsNode::id, RenderGlobalsNode::creator,
                             RenderGlobalsNode::initialize);
     if (!s)
@@ -135,6 +142,8 @@ PLUGIN_EXPORT MStatus uninitializePlugin(MObject obj)
     plugin.deregisterNode(ObjectSettingsNode::id);
     deregisterShaderNodes(plugin);
     plugin.deregisterNode(RenderGlobalsNode::id);
+    MHWRender::MDrawRegistry::deregisterDrawOverrideCreator(FurNode::drawDbClassification, FurDrawOverride::registrantId);
+    plugin.deregisterNode(FurNode::id);
     MHWRender::MDrawRegistry::deregisterDrawOverrideCreator(VolumeShapeNode::drawDbClassification, VolumeDrawOverride::registrantId);
     plugin.deregisterNode(VolumeShapeNode::id);
     for (const MString* db : {&DomeLightNode::drawDbClassification, &PhysicalLightNode::drawDbClassification})
