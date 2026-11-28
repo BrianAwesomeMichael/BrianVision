@@ -303,6 +303,9 @@ struct CurveSet
     std::vector<uint32_t> strandStarts;       // index of each strand's first point (it ends where the next starts)
     uint32_t materialId = 0;
     std::vector<AttributeSet> attributes;     // per strand (one value each)
+    // Deformation blur: how far each point moves over the shutter (end - start, cm; the points are half way).
+    // Empty = still.
+    std::vector<Vec3> motion;
 };
 
 // Row-major 3x4 object-to-world matrix (the last row 0 0 0 1 is implied).

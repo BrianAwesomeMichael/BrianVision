@@ -1,8 +1,10 @@
 #include "test_scenes.h"
 
 #include "bv/exr.h"
+#include "bv/fur.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -1858,11 +1860,237 @@ Scene texFloorScene(const std::string& tex)
     return s;
 }
 
+// --- fur (the Fur node's generator, bv/fur.h) ----------------------------------------------------
+//
+// fur-sphere: radial comb on a ball. fur-plane: striped density / length maps. fur-head: a head stand-in
+// with a part line. Maps from tests/fur (tools/make_fur_test_maps.py).
+// BV_FUR_PHASE: 1 = roots only, as dots coloured by the Groom map's density (blue 0 .. red 1);
+//               2 = grown hair, flat colour (plain diffuse); 3 (default) = hair shader + colours.
+// BV_FUR_STYLE: none (default for phases 1-3 on sphere / plane) | curl | clump | frizz | all (curl + clump + frizz,
+//               the default from phase 4 and always for the head preset).
+// BV_FUR_DENSITY (hairs / cm^2), BV_FUR_PRESET (.fur.json: replaces the scene's parameters and maps),
+// BV_FUR_MOTION=1 (the mesh moves 0.5 cm along +X and swells 10% over the shutter: deformation blur; needs
+// --motion-blur), BV_FUR_LOD=1 (auto LOD from the camera), BV_FUR_BUDGET (MB), BV_FUR_MAX (max hairs).
+float furEnv(const char* n, float d)
+{
+    char* v = nullptr;
+    size_t k = 0;
+    float r = d;
+    if (_dupenv_s(&v, &k, n) == 0 && v)
+        r = float(std::atof(v));
+    free(v);
+    return r;
+}
+std::string furEnvText(const char* n, const std::string& d)
+{
+    char* v = nullptr;
+    size_t k = 0;
+    std::string r = d;
+    if (_dupenv_s(&v, &k, n) == 0 && v)
+        r = v;
+    free(v);
+    return r;
+}
+
+Scene furScene(const std::string& kind, const std::string& tex)
+{
+    const std::string folder = (fs::path(tex).parent_path() / "fur").string() + "/";
+    const int phase = int(furEnv("BV_FUR_PHASE", 3.0f));
+    std::string style = furEnvText("BV_FUR_STYLE", phase >= 4 || kind == "head" ? "all" : "none");
+
+    Scene s;
+    Material skin = diffuse("skin", {0.55f, 0.38f, 0.3f}, 0.5f);
+    Material floor = diffuse("floor", {0.5f, 0.5f, 0.5f}, 0.5f);
+    s.materials = {skin, floor};
+    Mesh surface;
+    FurParams p;
+    FurMapPaths paths;
+    p.memoryBudgetMb = furEnv("BV_FUR_BUDGET", 4096.0f);
+    if (kind == "sphere")
+    {
+        surface = makeSphereMesh(5.0f, 64, 128, 0);
+        paths.groom = folder + "sphere_groom.png";
+        paths.style = folder + "sphere_style.png";
+        p.density = 400.0f;
+        p.length = 1.6f;
+        p.segments = 8;
+        p.thicknessRoot = 0.012f;
+        p.thicknessTip = 0.004f;
+        p.defaultColor = {0.45f, 0.28f, 0.12f};
+        p.tipTint = {1.8f, 1.6f, 1.3f};
+        p.rootTipBlend = 0.6f;
+        p.hueVariation = 6.0f;
+        p.valueVariation = 0.25f;
+        p.gravity = 0.3f;
+    }
+    else if (kind == "plane")
+    {
+        surface = makeFloor(10.0f, 0);
+        paths.groom = folder + "plane_groom.png";
+        paths.style = folder + "plane_style.png";
+        p.density = 150.0f;
+        p.length = 2.0f;
+        p.segments = 12;
+        p.thicknessRoot = 0.012f;
+        p.thicknessTip = 0.004f;
+        p.defaultColor = {0.6f, 0.6f, 0.62f};
+        p.valueVariation = 0.2f;
+    }
+    else // head
+    {
+        surface = makeSphereMesh(9.0f, 96, 192, 0);
+        std::string error;
+        if (!loadFurPreset(folder + "head.fur.json", p, paths, error))
+            std::printf("fur-head: %s\n", error.c_str());
+        p.memoryBudgetMb = furEnv("BV_FUR_BUDGET", 4096.0f);
+    }
+    const std::string preset = furEnvText("BV_FUR_PRESET", "");
+    if (!preset.empty())
+    {
+        std::string error;
+        paths = FurMapPaths();
+        if (!loadFurPreset(preset, p, paths, error))
+            std::printf("BV_FUR_PRESET: %s\n", error.c_str());
+    }
+    p.density = furEnv("BV_FUR_DENSITY", p.density);
+    p.maxHairs = uint32_t(furEnv("BV_FUR_MAX", float(p.maxHairs)));
+    if (kind != "head" && preset.empty())
+    {
+        if (style == "curl" || style == "all")
+            p.curlRadius = 0.12f, p.curlFrequency = 1.5f, p.curlRandomness = 0.3f, p.curlStart = 0.2f, p.segments = 24;
+        if (style == "clump" || style == "all")
+            p.clumpCount = kind == "sphere" ? 1500 : 600, p.clumpAmount = 0.7f, p.clumpShape = 1.0f;
+        if (style == "frizz" || style == "all")
+            p.frizzRoot = 0.0f, p.frizzTip = 0.12f, p.frizzFrequency = 3.0f;
+    }
+
+    FurMaps maps;
+    std::vector<std::string> warnings;
+    loadFurMaps(paths, maps, warnings);
+    for (const std::string& w : warnings)
+        std::printf("fur: %s\n", w.c_str());
+
+    // Shutter: the mesh moves 0.5 cm along +X and swells 10% (open = as built, close = moved).
+    std::unique_ptr<Mesh> closeMesh;
+    if (furEnv("BV_FUR_MOTION", 0.0f) > 0.0f)
+    {
+        closeMesh = std::make_unique<Mesh>(surface);
+        for (Vec3& v : closeMesh->positions)
+            v = {v.x * 1.1f + 0.5f, v.y * 1.1f, v.z * 1.1f};
+        surface.motion.resize(surface.positions.size());
+        for (size_t i = 0; i < surface.positions.size(); ++i)
+        {
+            const Vec3 a = surface.positions[i], b = closeMesh->positions[i];
+            surface.motion[i] = {b.x - a.x, b.y - a.y, b.z - a.z};
+        }
+        s.motionBlur = true;
+    }
+
+    // Placement: the ball and head sit on the floor; the plane is the floor.
+    const float lift = kind == "sphere" ? 5.0f : kind == "head" ? 9.0f : 0.0f;
+    if (kind == "sphere")
+        s.camera.position = {0, 9.0f, 22.0f}, s.camera.target = {0, 5.0f, 0}, s.camera.focalLengthMm = 45.0f;
+    else if (kind == "plane")
+        s.camera.position = {0, 22.0f, 20.0f}, s.camera.target = {0, 0, 0}, s.camera.focalLengthMm = 40.0f;
+    else
+        s.camera.position = {22.0f, 16.0f, 34.0f}, s.camera.target = {0, 10.0f, 0}, s.camera.focalLengthMm = 50.0f;
+    if (furEnv("BV_FUR_LOD", 0.0f) > 0.0f)
+    {
+        // Camera in the mesh's own space; a pixel's angle at 1280 pixels across.
+        p.autoLod = true;
+        p.lodCamera = {s.camera.position.x, s.camera.position.y - lift, s.camera.position.z};
+        p.lodPixelAngle = s.camera.horizontalFilmApertureMm / s.camera.focalLengthMm / 1280.0f;
+    }
+
+    CurveSet fur;
+    FurStats st;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (phase <= 1)
+    {
+        // Roots only: a small ball per root, coloured by the Groom map's density there.
+        st = FurStats();
+        std::vector<FurRoot> roots = scatterFurRoots(surface, p, FurMaps{}, st); // every candidate (no density thinning)
+        SphereSet dots;
+        dots.materialId = 2;
+        AttributeSet colour;
+        colour.name = "furDensity";
+        for (const FurRoot& r : roots)
+        {
+            const uint32_t i0 = surface.indices[r.triangle * 3], i1 = surface.indices[r.triangle * 3 + 1],
+                           i2 = surface.indices[r.triangle * 3 + 2];
+            const float b0 = 1.0f - r.b1 - r.b2;
+            const Vec3 q{surface.positions[i0].x * b0 + surface.positions[i1].x * r.b1 + surface.positions[i2].x * r.b2,
+                         surface.positions[i0].y * b0 + surface.positions[i1].y * r.b1 + surface.positions[i2].y * r.b2,
+                         surface.positions[i0].z * b0 + surface.positions[i1].z * r.b1 + surface.positions[i2].z * r.b2};
+            float g[4] = {0.5f, 0.5f, 1, 1};
+            if (maps.groom.valid())
+                maps.groom.sample(surface.uvs[i0].x * b0 + surface.uvs[i1].x * r.b1 + surface.uvs[i2].x * r.b2,
+                                  surface.uvs[i0].y * b0 + surface.uvs[i1].y * r.b1 + surface.uvs[i2].y * r.b2, g);
+            dots.spheres.push_back({q.x, q.y + lift, q.z, 0.035f});
+            colour.values.push_back({g[3], 0.15f, 1.0f - g[3], 1.0f});
+        }
+        dots.attributes.push_back(colour);
+        Material dot = diffuse("root dots", {1, 1, 1}, 0.6f);
+        ShaderNode a;
+        a.name = "density colour";
+        a.op = OpAttribute;
+        a.attribute = "furDensity";
+        a.i = {-1, 0, 0, 0};
+        a.in[0].set(1, 0, 1, 1);
+        a.in[1].set(1.0f);
+        a.in[2].set(0.0f);
+        a.f[0] = 1.0f;
+        s.shaderNodes.push_back(a);
+        dot.baseColorTexture.node = 0;
+        s.materials.push_back(dot);
+        st.hairs = dots.spheres.size();
+        s.sphereSets.push_back(std::move(dots));
+    }
+    else
+    {
+        st = generateFur(surface, p, maps, fur, nullptr, closeMesh.get());
+        if (phase == 2)
+            s.materials.push_back(diffuse("flat fur", {0.75f, 0.5f, 0.25f}, 0.6f));
+        else
+            s.materials.push_back(furMaterial(p, s.shaderNodes));
+        fur.materialId = 2;
+        for (auto& q : fur.points)
+            q[1] += lift;
+    }
+    const double genSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("fur-%s: %zu hairs, %zu points, %zu clumps, thinning %.3f, generation %.3f s (scatter %.3f, grow %.3f), "
+                "estimated GPU memory %.1f MB\n",
+                kind.c_str(), st.hairs, st.points, st.clumps, st.thinning, genSeconds, st.scatterSeconds, st.growSeconds,
+                double(st.estimatedBytes) / (1024.0 * 1024.0));
+    for (const std::string& w : st.warnings)
+        std::printf("fur: %s\n", w.c_str());
+
+    // Surface, floor, fur.
+    Transform place = translate(0, lift, 0);
+    s.meshes.push_back(surface);
+    s.instances.push_back({0, place});
+    if (kind != "plane")
+    {
+        s.meshes.push_back(makeFloor(60.0f, 1));
+        s.instances.push_back({1, identityTransform()});
+    }
+    if (!fur.strandStarts.empty())
+    {
+        s.curveSets.push_back(std::move(fur));
+        s.instances.push_back({uint32_t(s.meshes.size() + s.sphereSets.size()), identityTransform()});
+    }
+    if (!s.sphereSets.empty())
+        s.instances.push_back({uint32_t(s.meshes.size()), identityTransform()});
+
+    s.lights = {domeLight(dayGradient(), 0.6f), sunLight({0.5f, 0.8f, 0.6f}, 3.0f)};
+    return s;
+}
+
 } // namespace
 
 std::vector<std::string> testSceneNames()
 {
-    return {"materials", "textures", "lights", "lightshapes", "cells", "basic", "furnace", "furnace-mesh", "bumptest", "nodes", "motion", "glassbox", "texfloor", "nested", "cup", "hair", "furnace-hair", "caustics", "volume", "volume-check"};
+    return {"materials", "textures", "lights", "lightshapes", "cells", "basic", "furnace", "furnace-mesh", "bumptest", "nodes", "motion", "glassbox", "texfloor", "nested", "cup", "hair", "furnace-hair", "caustics", "volume", "volume-check", "fur-sphere", "fur-plane", "fur-head"};
 }
 
 bool makeTestScene(const std::string& name, const std::string& textureFolder, Scene& out)
@@ -1887,6 +2115,7 @@ bool makeTestScene(const std::string& name, const std::string& textureFolder, Sc
     else if (name == "hair") out = hairScene(textureFolder);
     else if (name == "furnace-hair") out = hairFurnaceScene();
     else if (name == "caustics") out = causticsScene();
+    else if (name.rfind("fur-", 0) == 0 && (name == "fur-sphere" || name == "fur-plane" || name == "fur-head")) out = furScene(name.substr(4), textureFolder);
     else return false;
     return true;
 }

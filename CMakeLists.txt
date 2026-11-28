@@ -64,6 +64,7 @@ add_library(bv_core STATIC
     core/src/postfx.cpp
     core/src/vdb_reader.cpp
     core/src/volumes.cpp
+    core/src/fur.cpp
 )
 target_include_directories(bv_core
     PUBLIC core/include
@@ -197,3 +198,7 @@ add_executable(bvrender apps/bvrender/main.cpp apps/bvrender/test_scenes.cpp)
 target_link_libraries(bvrender PRIVATE bv_core)
 target_compile_definitions(bvrender PRIVATE BV_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 bv_add_optix_programs(bvrender)
+
+# --- fur generator tests (no GPU needed): exit code 0 = all passed ------------------------------
+add_executable(fur_tests tests/fur_tests.cpp)
+target_link_libraries(fur_tests PRIVATE bv_core)

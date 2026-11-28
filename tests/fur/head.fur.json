@@ -1,0 +1,41 @@
+{
+  "groomSpec": 2,
+  "name": "head",
+  "maps": {
+    "groom": "head_groom.png",
+    "style": "head_style.png",
+    "uvSet": "map1"
+  },
+  "params": {
+    "density": 250,
+    "length": 7.0,
+    "lengthVariance": 0.2,
+    "thicknessRoot": 0.008,
+    "thicknessTip": 0.003,
+    "segments": 16,
+    "defaultDirection": 270,
+    "maxLean": 90,
+    "directionNoise": 8,
+    "directionNoiseScale": 2.0,
+    "gravity": 0.25,
+    "curlRadius": 0.15,
+    "curlFrequency": 0.8,
+    "curlRandomness": 0.4,
+    "curlStart": 0.3,
+    "clumpCount": 3000,
+    "clumpAmount": 0.5,
+    "clumpShape": 1.5,
+    "frizzRoot": 0.0,
+    "frizzTip": 0.1,
+    "frizzFrequency": 1.5,
+    "colorMode": "melanin",
+    "melanin": 0.55,
+    "pheomelanin": 0.35,
+    "longitudinalRoughness": 0.25,
+    "azimuthalRoughness": 0.4,
+    "cuticleTilt": 3.0,
+    "ior": 1.55,
+    "valueVariation": 0.3,
+    "seed": 3
+  }
+}
