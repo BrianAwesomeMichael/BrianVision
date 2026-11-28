@@ -1868,7 +1868,7 @@ Scene texFloorScene(const std::string& tex)
 //               2 = grown hair, flat colour (plain diffuse); 3 (default) = hair shader + colours.
 // BV_FUR_STYLE: none (default for phases 1-3) | curl | clump | frizz | all (curl + clump + frizz, the default from
 //               phase 4; on the head: the preset's values).
-// BV_FUR_DENSITY (hairs / cm^2), BV_FUR_PRESET (.fur.json: replaces the scene's parameters and maps),
+// BV_FUR_SPEC / BV_FUR_TT / BV_FUR_ROUGH (Specular Strength, Transmission, Longitudinal Roughness), BV_FUR_DENSITY (hairs / cm^2), BV_FUR_PRESET (.fur.json: replaces the scene's parameters and maps),
 // BV_FUR_MOTION=1 (the mesh moves 0.5 cm along +X and swells 10% over the shutter: deformation blur; needs
 // --motion-blur), BV_FUR_LOD=1 (auto LOD from the camera), BV_FUR_BUDGET (MB), BV_FUR_MAX (max hairs).
 float furEnv(const char* n, float d)
@@ -1922,6 +1922,13 @@ Scene furScene(const std::string& kind, const std::string& tex)
         p.hueVariation = 6.0f;
         p.valueVariation = 0.25f;
         p.gravity = 0.3f;
+        if (phase >= 3)
+        {
+            // Colour maps: root colour in bands around the ball, paler tips.
+            paths.color = folder + "sphere_color.png";
+            paths.tipColor = folder + "sphere_tipcolor.png";
+            p.tipTint = {1, 1, 1};
+        }
     }
     else if (kind == "plane")
     {
@@ -1935,6 +1942,11 @@ Scene furScene(const std::string& kind, const std::string& tex)
         p.thicknessTip = 0.004f;
         p.defaultColor = {0.6f, 0.6f, 0.62f};
         p.valueVariation = 0.2f;
+        // Melanin mode, dyed pink.
+        p.colorMode = 1;
+        p.melanin = 0.15f;
+        p.pheomelanin = 0.3f;
+        p.dyeColor = {1.0f, 0.65f, 0.7f};
     }
     else // head
     {
@@ -1953,6 +1965,9 @@ Scene furScene(const std::string& kind, const std::string& tex)
             std::printf("BV_FUR_PRESET: %s\n", error.c_str());
     }
     p.density = furEnv("BV_FUR_DENSITY", p.density);
+    p.specularStrength = furEnv("BV_FUR_SPEC", p.specularStrength);
+    p.transmission = furEnv("BV_FUR_TT", p.transmission);
+    p.longitudinalRoughness = furEnv("BV_FUR_ROUGH", p.longitudinalRoughness);
     p.maxHairs = uint32_t(furEnv("BV_FUR_MAX", float(p.maxHairs)));
     if (style == "none" || style == "curl" || style == "clump" || style == "frizz")
     {

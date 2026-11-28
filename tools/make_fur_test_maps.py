@@ -74,6 +74,23 @@ def main():
     write_png16(os.path.join(OUT, "sphere_groom.png"), 64, 32, lambda x, y: (0.5, 0.0, 1.0, 1.0))
     write_png16(os.path.join(OUT, "sphere_style.png"), 8, 8, lambda x, y: (0.6, 1.0, 1.0, 1.0))
 
+    # Colour maps (sRGB, read as colours): root colour in six muted bands around U; tips a pale version.
+    bands = [(0.45, 0.25, 0.12), (0.20, 0.12, 0.08), (0.55, 0.42, 0.25), (0.35, 0.12, 0.06), (0.10, 0.09, 0.08),
+             (0.60, 0.55, 0.50)]
+
+    def sphere_color(x, y):
+        u, _ = uv_of(x, y, 192, 8)
+        r, g, b = bands[min(5, int(u * 6))]
+        return r, g, b, 1.0
+
+    def sphere_tip(x, y):
+        u, _ = uv_of(x, y, 192, 8)
+        r, g, b = bands[min(5, int(u * 6))]
+        return min(1.0, r * 1.6 + 0.25), min(1.0, g * 1.6 + 0.22), min(1.0, b * 1.6 + 0.18), 1.0
+
+    write_png16(os.path.join(OUT, "sphere_color.png"), 192, 8, sphere_color)
+    write_png16(os.path.join(OUT, "sphere_tipcolor.png"), 192, 8, sphere_tip)
+
     def plane_groom(x, y):
         u, v = uv_of(x, y, 256, 256)
         density = (1.0, 0.25, 1.0, 0.0)[min(3, int(u * 4))]

@@ -36,3 +36,27 @@
 | fur-sphere | 125,693 | 1,131,237 | 0.09 s | 132 MB | 1.38 s |
 | fur-plane | 33,836 | 439,868 | 0.01 s | 53 MB | 0.72 s |
 | fur-head | 181,575 | 3,086,775 | 0.20 s | 374 MB | 1.33 s |
+
+## Phase 3: hair shader, colour maps, specular controls
+
+- Built: `furMaterial()` turns the node's shading parameters into the existing Chiang 2016 hair material
+  (`core/device/hair.h`, white furnace 0.9997-1.0 since session 13; no GPU code changed in this phase). Color
+  mode: per-strand root / tip colours (Color Map / Tip Color Map / Default Color x Tip Tint, hue / value
+  variation) blended along the hair by a small node graph (attribute -> set range on v -> mix). Melanin mode:
+  melanin, pheomelanin, dye. Specular Strength x Tint -> R lobe; Transmission -> TT lobe.
+- New test maps: `sphere_color.png` (six root colours around U), `sphere_tipcolor.png` (paler tips).
+- Renders (`renders/phase3_*.png`, 960x540, 256 spp): sphere shows the six bands with paler tips; head is the
+  preset's melanin 0.55 brown; plane is melanin 0.15 / pheomelanin 0.3 with a pink dye.
+- Measured (fur-sphere, 480x270, 128 spp, mean of a box of fur in the middle of the ball, vs the default):
+
+| Change | Fur brightness |
+|---|---|
+| Specular Strength 0 | 0.42 x |
+| Specular Strength 2 | 1.80 x |
+| Transmission 0 | 0.39 x |
+
+| Scene | Hairs | Generation | Render (960x540, 256 spp) |
+|---|---|---|---|
+| fur-sphere | 125,693 | 0.09 s | 7.30 s |
+| fur-plane | 33,836 | 0.01 s | 2.58 s |
+| fur-head | 181,575 | 0.20 s | 3.71 s |
