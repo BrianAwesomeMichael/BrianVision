@@ -19,7 +19,10 @@ Choices made while building without being able to ask. Each says what was chosen
 ## Maps (Shared Groom Map Spec v2)
 
 5. **Image orientation**: v = 0 is the bottom row of the image, v = 1 the top, as every other texture in the
-   renderer (and Maya / Substance). Texel centres at (i + 0.5) / size; bilinear filtering; wrap-around.
+   renderer (and Maya / Substance). Texel centres at (i + 0.5) / size; bilinear filtering; **clamped at the
+   edges**, not repeated: the first plane render grew stray hairs at u = 1 where the map is bald, because the
+   filter blended in the u = 0 column (density 1). Groom maps are painted in 0..1, so nothing should bleed
+   across the UV border. UDIM tiles are not read (everything outside 0..1 takes the edge value).
 6. **Data vs colour**: Groom and Style maps are read as stored (8-bit and 16-bit PNG divided by 255 /
    65535, EXR as is): no sRGB decoding, as the spec says "linear (non-color) data". Color and Tip Color maps
    are colours: 8- and 16-bit files are sRGB-decoded, EXR / HDR taken as linear.

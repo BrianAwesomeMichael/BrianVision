@@ -759,7 +759,9 @@ void FurImage::sample(float u, float v, float out[4]) const
     const float x = u * float(width) - 0.5f, y = (1.0f - v) * float(height) - 0.5f;
     const float fx = std::floor(x), fy = std::floor(y);
     const float tx = x - fx, ty = y - fy;
-    auto wrap = [](int a, int n) { return ((a % n) + n) % n; };
+    // Clamped at the edges (not repeated): a groom map painted in 0..1 must not bleed across the UV border
+    // (density 1 at u = 0 grew hair at u = 1 in the first plane render).
+    auto wrap = [](int a, int n) { return std::clamp(a, 0, n - 1); };
     const int x0 = wrap(int(fx), width), x1 = wrap(int(fx) + 1, width), y0 = wrap(int(fy), height), y1 = wrap(int(fy) + 1, height);
     const float* a = &rgba[(size_t(y0) * width + x0) * 4];
     const float* b = &rgba[(size_t(y0) * width + x1) * 4];

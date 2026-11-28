@@ -1866,8 +1866,8 @@ Scene texFloorScene(const std::string& tex)
 // with a part line. Maps from tests/fur (tools/make_fur_test_maps.py).
 // BV_FUR_PHASE: 1 = roots only, as dots coloured by the Groom map's density (blue 0 .. red 1);
 //               2 = grown hair, flat colour (plain diffuse); 3 (default) = hair shader + colours.
-// BV_FUR_STYLE: none (default for phases 1-3 on sphere / plane) | curl | clump | frizz | all (curl + clump + frizz,
-//               the default from phase 4 and always for the head preset).
+// BV_FUR_STYLE: none (default for phases 1-3) | curl | clump | frizz | all (curl + clump + frizz, the default from
+//               phase 4; on the head: the preset's values).
 // BV_FUR_DENSITY (hairs / cm^2), BV_FUR_PRESET (.fur.json: replaces the scene's parameters and maps),
 // BV_FUR_MOTION=1 (the mesh moves 0.5 cm along +X and swells 10% over the shutter: deformation blur; needs
 // --motion-blur), BV_FUR_LOD=1 (auto LOD from the camera), BV_FUR_BUDGET (MB), BV_FUR_MAX (max hairs).
@@ -1896,7 +1896,7 @@ Scene furScene(const std::string& kind, const std::string& tex)
 {
     const std::string folder = (fs::path(tex).parent_path() / "fur").string() + "/";
     const int phase = int(furEnv("BV_FUR_PHASE", 3.0f));
-    std::string style = furEnvText("BV_FUR_STYLE", phase >= 4 || kind == "head" ? "all" : "none");
+    std::string style = furEnvText("BV_FUR_STYLE", phase >= 4 ? "all" : "none");
 
     Scene s;
     Material skin = diffuse("skin", {0.55f, 0.38f, 0.3f}, 0.5f);
@@ -1954,6 +1954,16 @@ Scene furScene(const std::string& kind, const std::string& tex)
     }
     p.density = furEnv("BV_FUR_DENSITY", p.density);
     p.maxHairs = uint32_t(furEnv("BV_FUR_MAX", float(p.maxHairs)));
+    if (style == "none" || style == "curl" || style == "clump" || style == "frizz")
+    {
+        // Only what was asked for (the head preset has all three).
+        if (style != "curl")
+            p.curlRadius = 0.0f;
+        if (style != "clump")
+            p.clumpCount = 0, p.clumpAmount = 0.0f;
+        if (style != "frizz")
+            p.frizzRoot = p.frizzTip = 0.0f;
+    }
     if (kind != "head" && preset.empty())
     {
         if (style == "curl" || style == "all")
@@ -1993,7 +2003,7 @@ Scene furScene(const std::string& kind, const std::string& tex)
     else if (kind == "plane")
         s.camera.position = {0, 22.0f, 20.0f}, s.camera.target = {0, 0, 0}, s.camera.focalLengthMm = 40.0f;
     else
-        s.camera.position = {22.0f, 16.0f, 34.0f}, s.camera.target = {0, 10.0f, 0}, s.camera.focalLengthMm = 50.0f;
+        s.camera.position = {26.0f, 18.0f, 40.0f}, s.camera.target = {0, 9.0f, 0}, s.camera.focalLengthMm = 35.0f;
     if (furEnv("BV_FUR_LOD", 0.0f) > 0.0f)
     {
         // Camera in the mesh's own space; a pixel's angle at 1280 pixels across.

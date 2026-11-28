@@ -1,4 +1,4 @@
-﻿// Automated tests of the fur generator (core/src/fur.cpp) against the Shared Groom Map Spec v2.
+// Automated tests of the fur generator (core/src/fur.cpp) against the Shared Groom Map Spec v2.
 // No GPU needed. Run: C:\build\BrianVision\RelWithDebInfo\fur_tests.exe  (exit code 0 = all passed)
 
 #include "bv/fur.h"
@@ -234,9 +234,9 @@ int main()
         size_t left = 0;
         for (size_t h = 0; h < c.strandStarts.size(); ++h)
             left += pt(c, c.strandStarts[h]).x < 0.0f ? 1 : 0;
-        // Bilinear: A falls from 1 at u=0.25 to 0 at u=0.75 (and wraps): about 3/4 of the hairs on the left.
-        check(c.strandStarts.size() > 0 && double(left) / double(c.strandStarts.size()) > 0.7, "striped density: hair where A is high",
-              double(left) / double(c.strandStarts.size()), 0.75);
+        // Bilinear, clamped: A is 1 up to u=0.25, falls to 0 at u=0.75: about 7/8 of the hairs on the left.
+        check(c.strandStarts.size() > 0 && near(double(left) / double(c.strandStarts.size()), 0.875, 0.02), "striped density: hair where A is high",
+              double(left) / double(c.strandStarts.size()), 0.875);
         // Length variance: lengths within [L (1 - v), L].
         p.lengthVariance = 0.5f;
         maps.groom = constant(0.5f, 0.5f, 1.0f, 1.0f);

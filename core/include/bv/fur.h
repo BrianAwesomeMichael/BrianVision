@@ -18,7 +18,7 @@
 namespace bv
 {
 
-// An image as float RGBA, sampled bilinearly with wrap-around (repeat). Row 0 is the top of the image,
+// An image as float RGBA, sampled bilinearly, clamped at the edges (0..1 UV space; no UDIM tiles). Row 0 is the top of the image,
 // so v = 0 is the bottom row (as the renderer's textures).
 struct FurImage
 {
