@@ -60,3 +60,23 @@
 | fur-sphere | 125,693 | 0.09 s | 7.30 s |
 | fur-plane | 33,836 | 0.01 s | 2.58 s |
 | fur-head | 181,575 | 0.20 s | 3.71 s |
+
+## Phase 4: curl, clump, frizz, variance
+
+- Built (in `Grower::grow`): clump (guides = Clump Count centre hairs, nearest by rest root, pull x Style B x
+  t^shape), curl (centred helix, frame carried along the hair, ramps in after Curl Start), frizz (smooth noise,
+  root to tip amplitude x Style A), length variance and the per-hair curl randomness.
+- Tests (in the 52): curl radius = Curl Radius x Style G (0.2 / 0.1 / 0 measured 0.200 / 0.100 / 0); clump tip
+  distance to the centre hair x (1 - amount x B) (0.20004 / 0.60001 vs 0.2 / 0.6); frizz displacement x Style A
+  (ratio 0.5 exact); roots stay on the surface with curl and frizz; length variance range.
+- Renders (`renders/phase4_*.png`, 960x540, 256 spp): sphere with curl / clump / frizz alone and all three;
+  plane with the Style map ramps (curl across U, clump along V: clumps grow towards the far edge); head preset.
+
+| Scene | Hairs | Points | Clumps | Generation | Est. GPU memory | Render |
+|---|---|---|---|---|---|---|
+| fur-sphere curl | 125,693 | 3,142,325 | 0 | 0.11 s | 386 MB | 8.41 s |
+| fur-sphere clump | 125,693 | 1,131,237 | 1,500 | 0.09 s | 132 MB | 7.57 s |
+| fur-sphere frizz | 125,693 | 1,131,237 | 0 | 0.09 s | 132 MB | 8.18 s |
+| fur-sphere all | 125,693 | 3,142,325 | 1,500 | 0.11 s | 386 MB | 8.59 s |
+| fur-plane all | 33,836 | 845,900 | 600 | 0.02 s | 104 MB | 2.84 s |
+| fur-head (preset) | 181,575 | 3,086,775 | 3,000 | 0.21 s | 374 MB | 4.29 s |
