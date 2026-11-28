@@ -1,0 +1,23 @@
+// Attribute Editor layout for bvCurvature (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvCurvatureTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Curvature (Redshift's Curvature node): bright on convex edges (or concave creases). Radius in cm.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Curvature" -collapse false;
+        bvAEAdd("mode radius numSamples sameObjectOnly");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Remap" -collapse false;
+        bvAEAdd("inputMin inputMax contrastVal contrastPivot bias gain outputMin outputMax");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Clamp" -collapse false;
+        bvAEAdd("clampEnable clampExpand clampMin clampMax");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

@@ -1,0 +1,102 @@
+// BrianVision volumes: OpenVDB files (bvVolumeShape) and their shader (bvVolume).
+// Menu: BrianVision > Create Volume (OpenVDB). Redshift Volume shapes in a scene render too (converter: BrianVision >
+// Convert Scene from Redshift).
+
+// A volume shape with a new bvVolume plugged into it; asks for a file. Returns the shape.
+global proc string bvCreateVolume()
+{
+    string $shape = `createNode bvVolumeShape`;
+    string $xf[] = `listRelatives -parent $shape`;
+    string $shader = bvCreateVolumeShaderFor($shape);
+    string $files[] = `fileDialog2 -fileMode 1 -caption "OpenVDB file for the volume" -fileFilter "OpenVDB (*.vdb);;All Files (*.*)"`;
+    if (size($files))
+        setAttr -type "string" ($shape + ".fileName") $files[0];
+    select -r $xf[0];
+    return $shape;
+}
+
+// A new bvVolume shader plugged into the shape (replacing what was there). Returns the shader.
+global proc string bvCreateVolumeShaderFor(string $shape)
+{
+    string $shader = `shadingNode -asShader bvVolume`;
+    setAttr -type "string" ($shader + ".density_name") "density";
+    // Ramps start black at 0, white at 1 (as Redshift's).
+    for ($r in {"scatter_ramp", "absorption_ramp", "emission_ramp"})
+    {
+        setAttr ($shader + "." + $r + "[0]." + $r + "_Position") 0;
+        setAttr ($shader + "." + $r + "[0]." + $r + "_Color") 0 0 0;
+        setAttr ($shader + "." + $r + "[0]." + $r + "_Interp") 1;
+        setAttr ($shader + "." + $r + "[1]." + $r + "_Position") 1;
+        setAttr ($shader + "." + $r + "[1]." + $r + "_Color") 1 1 1;
+        setAttr ($shader + "." + $r + "[1]." + $r + "_Interp") 1;
+    }
+    connectAttr -force ($shader + ".message") ($shape + ".volumeShader");
+    return $shader;
+}
+
+// The shader plugged into a volume shape ("" if none).
+global proc string bvVolumeShaderOf(string $shape)
+{
+    string $from[] = `listConnections -source true -destination false ($shape + ".volumeShader")`;
+    return size($from) ? $from[0] : "";
+}
+
+global proc bvVolumeMenu(string $parent)
+{
+    menuItem -label "Create Volume (OpenVDB)" -parent $parent -image "bvVolumeShape.png"
+        -annotation "A volume shape reading an OpenVDB file (smoke, fire, clouds), with a volume shader"
+        -command "bvCreateVolume";
+}
+
+// --- Attribute Editor pieces ----------------------------------------------------------------------
+
+// Volume shape: the grids in its file, and its shader with buttons.
+global proc bvAEVolumeShapeNew(string $plug)
+{
+    string $node = plugNode($plug);
+    setUITemplate -pst attributeEditorTemplate;
+    columnLayout -adjustableColumn true bvAEVolumeShapeColumn;
+        textFieldGrp -label "Grids in the File" -editable false bvAEVolumeGrids;
+        rowLayout -numberOfColumns 4 -adjustableColumn 2 bvAEVolumeShaderRow;
+            text -label "Shader" -width 145 -align "right";
+            textField -editable false bvAEVolumeShaderName;
+            button -label "Select" -width 50 bvAEVolumeShaderSelect;
+            button -label "New" -width 40 bvAEVolumeShaderNew;
+        setParent ..;
+    setParent ..;
+    setUITemplate -ppt;
+    bvAEVolumeShapeReplace($plug);
+}
+
+global proc bvAEVolumeShapeReplace(string $plug)
+{
+    string $node = plugNode($plug);
+    string $grids[] = `getAttr ($node + ".gridNames")`;
+    textFieldGrp -edit -text (size($grids) ? stringArrayToString($grids, ", ") : "(no file, or nothing readable in it)") bvAEVolumeGrids;
+    string $shader = bvVolumeShaderOf($node);
+    textField -edit -text ($shader == "" ? "(none: default smoke)" : $shader) bvAEVolumeShaderName;
+    button -edit -enable ($shader != "") -command ("select -r \"" + $shader + "\"") bvAEVolumeShaderSelect;
+    button -edit -command ("bvCreateVolumeShaderFor \"" + $node + "\"; select -r \"" + $node + "\"") bvAEVolumeShaderNew;
+    scriptJob -replacePrevious -parent bvAEVolumeShapeColumn -attributeChange ($node + ".fileName")
+        ("bvAEVolumeShapeReplace \"" + $plug + "\"");
+}
+
+// Shader: the grids of the shapes it's plugged into, as a reminder for the channel names.
+global proc bvAEVolumeChannelsNew(string $plug)
+{
+    setUITemplate -pst attributeEditorTemplate;
+    textFieldGrp -label "Grids Available" -editable false bvAEVolumeChannels;
+    setUITemplate -ppt;
+    bvAEVolumeChannelsReplace($plug);
+}
+
+global proc bvAEVolumeChannelsReplace(string $plug)
+{
+    string $node = plugNode($plug);
+    string $shapes[] = `listConnections -source false -destination true -type bvVolumeShape ($node + ".message")`;
+    string $all[];
+    for ($s in $shapes)
+        $all = stringArrayCatenate($all, `getAttr ($s + ".gridNames")`);
+    $all = stringArrayRemoveDuplicates($all);
+    textFieldGrp -edit -text (size($all) ? stringArrayToString($all, ", ") : "(not plugged into a volume shape)") bvAEVolumeChannels;
+}

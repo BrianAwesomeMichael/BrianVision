@@ -1,0 +1,17 @@
+// Attribute Editor layout for bvFresnel (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvFresnelTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Fresnel (Redshift's Fresnel node): Facing Color looking straight at the surface, Perpendicular Color at its edges.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Fresnel" -collapse false;
+        bvAEAdd("facing_color perp_color - fresnel_useior ior fresnel_type extinction_coeff correct_intensity user_curve");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

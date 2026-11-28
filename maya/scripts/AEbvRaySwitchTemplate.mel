@@ -1,0 +1,26 @@
+// Attribute Editor layout for bvRaySwitch (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvRaySwitchTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"A different colour depending on what sees the surface: the camera, reflections, refraction or GI bounces. Use it as a material (it glows) or plug it into a material input.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Camera" -collapse false;
+        bvAEAdd("cameraSwitchFrontBack cameraColor cameraColorBack");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Reflection" -collapse false;
+        bvAEAdd("reflectionSwitch reflectionSwitchFrontBack reflectionColor reflectionColorBack");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Refraction" -collapse false;
+        bvAEAdd("refractionSwitch refractionSwitchFrontBack refractionColor refractionColorBack");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "GI" -collapse false;
+        bvAEAdd("giSwitch giSwitchFrontBack giColor giColorBack");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

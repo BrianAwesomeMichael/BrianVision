@@ -31,6 +31,7 @@ We can cancel Redshift when, on our own benchmark scenes (section 5):
 | Borrowing from Cycles | Allowed. Cycles is Apache 2.0. | Keep its licence text in `third_party/cycles/LICENSE` and mark each borrowed file at the top with where it came from. Copying is fine; hiding the source is not. |
 | GPU | NVIDIA only. CUDA + OptiX (hardware ray tracing). | Matches the farm. |
 | Lowest GPU | **RTX 2080 (Turing)**. 8 GB VRAM is the real limit. | Farm has 2080s and 3070s. 40-series features are optional speed-ups, switched on when found. |
+| CUDA version | **13.0**, with OptiX 9.1 | The CUDA version sets the oldest driver that can run our GPU programs. 13.0 needs driver R580 or newer on every render PC. |
 | Language | C++20 for the core and the Maya plugin. Python/MEL for Maya UI. | Same as Michaelangelo. The Maya UI side is the user's home ground and stays editable by them. |
 | First host | **Maya.** Then C4D, then Blender. Michaelangelo optional. | The team renders in Maya. |
 | Licence | Internal team use only. | Decides which libraries are allowed. |
@@ -111,13 +112,27 @@ Development happens on an RTX 4080. **Every speed number must also be measured o
 
 ## 6. Denoising
 
-The user has their own AI denoiser in After Effects, and they get poor results from
-OIDN and OptiX's denoiser. Common causes of that are worth ruling out fairly:
+The user's After Effects Denoiser effect is at
+`E:\Dropbox (Personal)\Art_Misc\scripts\AfterEffects\DEV\Plugins\BriansEffects\effects\Denoiser`.
+It offers non-local means (with a temporal option), AI models (SCUNet and NAFNet, run
+with ONNX Runtime and DirectML), and OIDN and OptiX fed with albedo and normal passes.
 
-- running them without the albedo and normal guide images
-- running them on a display-space or tonemapped image instead of linear
-- too few samples to begin with
-- no temporal (frame-to-frame) mode, so animation flickers
+**Its own notes explain why OIDN and OptiX disappoint on our renders.** They only remove
+noise that sits on single pixels. A pixel filter wider than one pixel (Gaussian,
+Blackman-Harris) spreads the noise across neighbours, and then they barely touch it.
+Redshift's default filter is that kind of filter. SCUNet copes because it was trained on
+real camera noise, which is spread out too.
+
+**BrianVision fixes this at the source.** The renderer keeps an unfiltered copy of the
+beauty (one pixel, box filter) plus albedo and normal from the same samples, and
+denoises that. The nice pixel filter is applied afterwards. Every denoiser then sees
+the noise it was built for.
+
+Other things to keep in mind:
+
+- run denoisers on linear 32-bit images, never tonemapped
+- start from enough samples
+- all three are single-frame, so animations can flicker; a temporal mode is the open problem
 
 **Plan:**
 1. The renderer writes everything a denoiser can use: beauty, albedo, normal, depth,
@@ -132,7 +147,7 @@ OIDN and OptiX's denoiser. Common causes of that are worth ruling out fairly:
 
 ## 7. Open questions
 
-1. **Where is the AE denoiser,** and how does it work (its own model, a plugin, a script)?
+1. ~~Where is the AE denoiser?~~ Answered, see section 6.
 2. **"Additive particles" in Cycles:** is that the Add Shader, emission on particles with
    additive blending, the Particle Info node, or something else? A screenshot of the
    node setup is enough.
@@ -174,7 +189,14 @@ big ones.
 ### Phase 2 — Maya, first usable version
 - Maya plugin (C++) that sends the scene to the renderer: meshes, transforms,
   instances, cameras, lights, materials, textures.
-- **Interactive render (IPR)** in Maya's Render View, updating as things change.
+- **BrianVision Render View**: our own render window (the team dislikes Maya's). Started
+  2026-11-22: Render/Stop, background rendering, RGB/R/G/B/A, exposure, zoom/pan, pixel
+  values, save EXR/PNG, **IPR**, denoised preview, render region, lock geometry, snapshots
+  with A/B wipe. Still to come: lens and post effects panel (exposure, white balance,
+  bloom/glare, vignette, LUT/OCIO view), AOV picker, transform-only IPR updates (moving an
+  object currently re-reads all geometry), freeze tessellation (with subdivision).
+- Hypershade integration: BrianVision section in the Create panel, live material swatches
+  rendered by BrianVision, icons shipped with the plugin (no separate icon pack).
 - **Render Settings tab laid out like Redshift's** (unified sampling, GI, trace
   depths, AOVs, output). UI in Python/MEL so the user can edit it.
 - Our own material and light nodes with Redshift-style attribute names. Before creating any Maya node or MTypeId,

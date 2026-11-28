@@ -1,0 +1,162 @@
+"""Writes the SVG icon sources for BrianVision's texture / utility / material nodes into maya/icons/.
+
+Every node gets the same badge (a rounded teal square, BrianVision's colour) with its own white
+symbol, the way Redshift marks its nodes with red badges. Add a node: add an entry to GLYPHS, run
+
+    python tools/make_node_icons.py
+    "C:\\Program Files\\Autodesk\\Maya2026\\bin\\mayapy.exe" tools\\make_icons.py
+
+and commit the SVGs and PNGs. Symbols are drawn in a 64 x 64 box; the badge leaves 10 px round.
+"""
+
+import os
+import re
+
+ICONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "maya", "icons")
+
+W = 'fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"'
+F = 'fill="#FFFFFF"'
+
+GLYPHS = {
+    # Ambient occlusion: a ball sitting in a dark contact shadow.
+    "bvAmbientOcclusion": f'''<ellipse cx="32" cy="46" rx="20" ry="5" fill="#062A35" opacity="0.8"/>
+      <circle cx="32" cy="30" r="13" {F}/>
+      <path d="M 19 30 A 13 13 0 0 0 45 30 A 13 7 0 0 1 19 30 Z" fill="#7FB8C4"/>''',
+    # Fresnel: a ball bright at its rim.
+    "bvFresnel": f'''<circle cx="32" cy="32" r="17" fill="#0B4F63"/>
+      <circle cx="32" cy="32" r="17" {W} stroke-width="6"/>''',
+    # Noise: wobbly lines.
+    "bvNoise": f'''<path d="M 14 24 q 6 -8 12 0 t 12 0 t 12 0" {W}/>
+      <path d="M 14 34 q 6 -8 12 0 t 12 0 t 12 0" {W} opacity="0.75"/>
+      <path d="M 14 44 q 6 -8 12 0 t 12 0 t 12 0" {W} opacity="0.5"/>''',
+    # Colour correction: red, green and blue circles overlapping.
+    "bvColorCorrection": '''<circle cx="26" cy="27" r="11" fill="#FF5A5A" opacity="0.9"/>
+      <circle cx="38" cy="27" r="11" fill="#5AE07A" opacity="0.9"/>
+      <circle cx="32" cy="38" r="11" fill="#5A8CFF" opacity="0.9"/>''',
+    # Colour layers: three stacked sheets.
+    "bvColorLayer": f'''<path d="M 32 16 L 50 25 L 32 34 L 14 25 Z" {F}/>
+      <path d="M 14 32 L 32 41 L 50 32" {W}/>
+      <path d="M 14 39 L 32 48 L 50 39" {W} opacity="0.7"/>''',
+    # User data (colour): a tag with a colour dot.
+    "bvUserDataColor": f'''<path d="M 14 20 L 34 20 L 50 32 L 34 44 L 14 44 Z" {W}/>
+      <circle cx="26" cy="32" r="6" fill="#FFB347"/>''',
+    # User data (number): a tag with a #.
+    "bvUserDataScalar": f'''<path d="M 14 20 L 34 20 L 50 32 L 34 44 L 14 44 Z" {W}/>
+      <path d="M 22 26 L 20 38 M 29 26 L 27 38 M 18 30 L 31 30 M 17 35 L 30 35" {W} stroke-width="2.5"/>''',
+    # Vertex colours: a triangle with coloured corners.
+    "bvVertexColor": f'''<path d="M 32 14 L 50 46 L 14 46 Z" {W} stroke-width="3"/>
+      <circle cx="32" cy="14" r="5" fill="#FF5A5A"/>
+      <circle cx="50" cy="46" r="5" fill="#5AE07A"/>
+      <circle cx="14" cy="46" r="5" fill="#5A8CFF"/>''',
+    # Jitter: a die.
+    "bvJitter": f'''<rect x="16" y="16" width="32" height="32" rx="6" {W}/>
+      <circle cx="24" cy="24" r="3.5" {F}/><circle cx="40" cy="24" r="3.5" {F}/>
+      <circle cx="32" cy="32" r="3.5" {F}/>
+      <circle cx="24" cy="40" r="3.5" {F}/><circle cx="40" cy="40" r="3.5" {F}/>''',
+    # Curvature: a bumpy surface with bright tops.
+    "bvCurvature": f'''<path d="M 12 42 C 18 22, 26 22, 32 36 C 38 22, 46 22, 52 42" {W}/>
+      <circle cx="22" cy="27" r="3" fill="#FFE07A"/><circle cx="42" cy="27" r="3" fill="#FFE07A"/>''',
+    # Tri-planar: a cube, three faces.
+    "bvTriPlanar": '''<path d="M 32 13 L 49 22 L 32 31 L 15 22 Z" fill="#FFFFFF"/>
+      <path d="M 15 22 L 32 31 L 32 51 L 15 42 Z" fill="#BFE6EE"/>
+      <path d="M 49 22 L 32 31 L 32 51 L 49 42 Z" fill="#7FB8C4"/>''',
+    # Normal map: a ball in normal-map colours.
+    "bvNormalMap": '''<circle cx="32" cy="32" r="18" fill="#8080FF"/>
+      <path d="M 32 14 A 18 18 0 0 1 50 32 L 32 32 Z" fill="#C080FF"/>
+      <path d="M 32 50 A 18 18 0 0 1 14 32 L 32 32 Z" fill="#4080C0"/>
+      <circle cx="32" cy="32" r="18" fill="none" stroke="#FFFFFF" stroke-width="3"/>''',
+    # Bump blender: two bump profiles stacked.
+    "bvBumpBlender": f'''<path d="M 12 28 q 5 -9 10 0 t 10 0 t 10 0 t 10 0" {W}/>
+      <path d="M 12 42 q 7 -11 14 0 t 14 0 t 14 0" {W} opacity="0.7"/>
+      <path d="M 32 31 L 32 38" {W} stroke-width="3"/>''',
+    # Attribute lookup: a magnifier.
+    "bvAttributeLookup": f'''<circle cx="28" cy="28" r="11" {W}/>
+      <path d="M 36 36 L 48 48" {W} stroke-width="6"/>''',
+    # Camera map: a camera.
+    "bvCameraMap": f'''<rect x="12" y="24" width="30" height="20" rx="3" {F}/>
+      <path d="M 42 30 L 52 24 L 52 44 L 42 38 Z" {F}/>
+      <circle cx="22" cy="20" r="5" {W} stroke-width="3"/><circle cx="33" cy="20" r="5" {W} stroke-width="3"/>''',
+    # Ray switch: one ray splitting into three.
+    "bvRaySwitch": f'''<path d="M 12 32 L 28 32 M 28 32 L 50 18 M 28 32 L 50 32 M 28 32 L 50 46" {W}/>
+      <circle cx="28" cy="32" r="4" {F}/>''',
+    # Randomized colour switch: three swatches, shuffled.
+    "bvRandomizedColorSwitch": '''<rect x="12" y="20" width="14" height="24" rx="3" fill="#FF8A5B"/>
+      <rect x="25" y="16" width="14" height="24" rx="3" fill="#FFE07A" transform="rotate(8 32 28)"/>
+      <rect x="38" y="20" width="14" height="24" rx="3" fill="#9FF3E6" transform="rotate(-8 45 32)"/>''',
+    # IOR to metal tints: a metal bar.
+    "bvIORToMetalTints": '''<path d="M 14 36 L 22 24 L 50 24 L 42 36 Z" fill="#E8E8F0"/>
+      <path d="M 14 36 L 42 36 L 42 44 L 14 44 Z" fill="#A8B0C0"/>
+      <path d="M 42 36 L 50 24 L 50 32 L 42 44 Z" fill="#7F8898"/>''',
+    # MatCap: a lit ball inside a frame.
+    "bvMatCap": f'''<rect x="12" y="12" width="40" height="40" rx="4" {W} stroke-width="3"/>
+      <circle cx="32" cy="32" r="13" fill="#C8E8F0"/><circle cx="27" cy="27" r="4" {F}/>''',
+    # State: an info sign.
+    "bvState": f'''<circle cx="32" cy="32" r="18" {W}/>
+      <circle cx="32" cy="23" r="3" {F}/><path d="M 32 30 L 32 43" {W}/>''',
+    # Hair material: three wavy strands.
+    "bvHairMaterial": f'''<path d="M 20 12 Q 14 24 20 34 Q 26 44 20 54" {W} stroke-width="3.5"/>
+      <path d="M 32 10 Q 26 22 32 32 Q 38 42 32 54" {W} stroke-width="3.5"/>
+      <path d="M 44 12 Q 38 24 44 34 Q 50 44 44 54" {W} stroke-width="3.5"/>''',
+    # Volume shader: a puff of smoke (three overlapping circles).
+    "bvVolume": f'''<circle cx="24" cy="38" r="11" {F}/><circle cx="38" cy="34" r="13" {F}/><circle cx="31" cy="22" r="10" {F}/>''',
+    # Volume shape: a smoke puff inside a box outline.
+    "bvVolumeShape": f'''<rect x="10" y="10" width="44" height="44" {W} stroke-width="3"/><circle cx="26" cy="38" r="8" {F}/><circle cx="37" cy="34" r="9" {F}/><circle cx="32" cy="25" r="7" {F}/>''',
+    # Round corners: a box with one rounded corner.
+    "bvRoundCorners": f'''<path d="M 16 48 L 16 30 Q 16 16 30 16 L 48 16" {W} stroke-width="6"/>''',
+    # Incandescent: a light bulb.
+    "bvIncandescent": f'''<circle cx="32" cy="27" r="12" {F}/>
+      <rect x="26" y="38" width="12" height="9" rx="2" fill="#BFE6EE"/>
+      <path d="M 32 7 L 32 11 M 14 27 L 10 27 M 50 27 L 54 27 M 19 14 L 16 11 M 45 14 L 48 11" {W} stroke-width="3"/>''',
+    # Sprite: a leaf cut out of a card.
+    "bvSprite": f'''<rect x="13" y="13" width="38" height="38" rx="3" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="4 3"/>
+      <path d="M 20 44 C 20 24, 34 18, 46 18 C 46 32, 38 44, 20 44 Z" {F}/>
+      <path d="M 20 44 L 38 26" stroke="#0E5A73" stroke-width="2.5"/>''',
+    # Displacement: a surface pushed up into bumps.
+    "bvDisplacement": f'''<path d="M 10 46 L 18 46 C 22 46, 22 26, 28 26 C 34 26, 34 46, 38 46 C 42 46, 42 34, 46 34 C 50 34, 50 46, 54 46" {W}/>
+      <path d="M 10 50 L 54 50" {W} stroke-width="2" opacity="0.6"/>''',
+    # Object settings set: three objects in a dashed group with a gear dot.
+    "bvObjectSettings": f'''<rect x="11" y="15" width="42" height="34" rx="6" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-dasharray="5 3"/>
+      <circle cx="23" cy="34" r="6" {F}/><rect x="31" y="27" width="11" height="11" rx="2" {F}/>
+      <path d="M 44 42 L 50 30 L 38 30 Z" fill="#BFE6EE"/>''',
+    # Material blender: a ball split between two materials.
+    "bvMaterialBlender": '''<circle cx="32" cy="32" r="18" fill="#FFB347"/>
+      <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="#E8E8F0"/>
+      <circle cx="32" cy="32" r="18" fill="none" stroke="#FFFFFF" stroke-width="3"/>''',
+}
+
+BADGE = '''<?xml version="1.0" encoding="UTF-8"?>
+<!-- {name}: generated by tools/make_node_icons.py (edit the symbol there). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="badge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2EC4B6"/>
+      <stop offset="1" stop-color="#0E5A73"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="12" fill="url(#badge)" stroke="#06202F" stroke-width="2"/>
+  {glyph}
+</svg>
+'''
+
+
+def tidy(glyph):
+    # A symbol may override the default line width: keep only the last stroke-width in a tag.
+    def fix(tag):
+        t = tag.group(0)
+        widths = re.findall(r'stroke-width="[^"]*"', t)
+        for w in widths[:-1]:
+            t = t.replace(w + " ", "", 1)
+        return t
+    return re.sub(r"<[^>]+>", fix, glyph)
+
+
+def main():
+    for name, glyph in GLYPHS.items():
+        glyph = tidy(glyph)
+        with open(os.path.join(ICONS, name + ".svg"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(BADGE.format(name=name, glyph=glyph))
+        print("wrote", name + ".svg")
+
+
+if __name__ == "__main__":
+    main()

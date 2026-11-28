@@ -1,0 +1,17 @@
+// Attribute Editor layout for bvIORToMetalTints (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvIORToMetalTintsTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Turns a metal's measured IOR (n) and extinction (k) per channel into the Facing colour and Edge Tint that the Standard Material's metal uses.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Metal" -collapse false;
+        bvAEAdd("ior k");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

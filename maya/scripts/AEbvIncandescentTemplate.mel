@@ -1,0 +1,20 @@
+// Attribute Editor layout for bvIncandescent (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvIncandescentTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"A material that only glows (Redshift's Incandescent).\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Incandescent" -collapse false;
+        bvAEAdd("colorMode color temperature intensity doublesided alpha alphaMode");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Advanced" -collapse false;
+        bvAEAdd("transparentShadows additive_blend reflectScale refractScale GIScale affectEmissionAOV");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

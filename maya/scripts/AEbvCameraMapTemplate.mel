@@ -1,0 +1,20 @@
+// Attribute Editor layout for bvCameraMap (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvCameraMapTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"An image projected from the render camera onto the scene (for camera-projection matte paintings and screen-space effects).\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Camera Map" -collapse false;
+        bvAEAdd("tex0 tex0_colorSpace offscreen_color");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Adjustments" -collapse false;
+        bvAEAdd("exposure0 hue0 saturation0 gamma0 per_pixel_match offscreen_is_environment reflection_is_environment");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

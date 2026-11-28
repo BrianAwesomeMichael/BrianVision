@@ -1,0 +1,24 @@
+// Attribute Editor layout for bvVolumeShape (Redshift Volume Shape's names).
+// Greyed-out settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvVolumeShapeTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"An OpenVDB file (smoke, fire, clouds). For an image sequence put #### where the frame number goes (padded to that many digits); it follows the current frame, or Image Number with Use Image Sequence on. The file's units are taken as Maya's: scale the transform to fit. Its look comes from the bvVolume shader plugged in below.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "File" -collapse false;
+        bvAEAdd("fileName useFrameExtension frameExtension frameOffset");
+        editorTemplate -callCustom "bvAEVolumeShapeNew" "bvAEVolumeShapeReplace" "gridNames";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Motion Blur" -collapse true;
+        bvAEAdd("velocityGridX velocityGridY velocityGridZ velocityScale");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Display" -collapse true;
+        bvAEAdd("displayMode maxPoints pruneThreshold keepPointsInMemory");
+    editorTemplate -endLayout;
+    editorTemplate -suppress "volumeShader";
+    AElocatorCommon $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

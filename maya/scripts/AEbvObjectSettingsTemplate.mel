@@ -1,0 +1,29 @@
+// Attribute Editor layout for bvObjectSettings (BrianVision per-object settings set). Names as
+// Redshift's Mesh Parameters / Visibility / Matte sets. Greyed out: not used by the renderer yet.
+
+global proc AEbvObjectSettingsTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Objects (or groups) in this set render with these settings. Each section only applies when its Override is on (Matte: when Matte Enable is on). Outranks Redshift / Arnold / Maya attributes on the objects.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Tessellation & Displacement" -collapse false;
+        bvAEAdd("meshOverride - enableSubdivision screenSpaceAdaptive doSmoothSubdivision minTessellationLength maxTessellationSubdivs subdivisionRule - enableDisplacement displacementScale maxDisplacement autoBumpMap");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Visibility" -collapse false;
+        bvAEAdd("visibilityOverride - primaryRayVisible secondaryRayVisible shadowCaster shadowReceiver selfShadows reflectionCaster reflectionVisible refractionCaster refractionVisible giCaster giVisible aoCaster causticCaster");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Matte" -collapse false;
+        bvAEAdd("matteEnable matteApplyToSecondaryRays matteShowBackground matteAlpha matteShadowEnable");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Motion" -collapse true;
+        bvAEAdd("motionOverride motionVectorsEnable motionVectorScale motionBlurDeformationEnable");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Particle Instancing" -collapse true;
+        bvAEAdd("instanceOverride particleInstanceMode particleRadiusScale");
+    editorTemplate -endLayout;
+    editorTemplate -suppress "dagSetMembers";
+    editorTemplate -suppress "dnSetMembers";
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

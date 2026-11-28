@@ -1,0 +1,17 @@
+// Attribute Editor layout for bvVertexColor (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvVertexColorTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Vertex colours: a colour set by name (empty = the mesh's current colour set).\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Vertex Color" -collapse false;
+        bvAEAdd("vertexSet defaultColor colorGain colorOffset alphaGain alphaOffset alphaIsLuminance");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

@@ -1,0 +1,38 @@
+// Attribute Editor layout for bvHairMaterial (Redshift's Principled Hair: same names, defaults and order).
+// Greyed-out settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvHairMaterialTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Hair and fur (Redshift's Principled Hair). Colour comes from melanin (dark brown to black) and pheomelanin (red), or from Albedo with Albedo Mix at 1. Assign it to hair: a Redshift curve set, a Maya hair system (its rsHairShader / bvHairShader), or curves with BrianVision > Hair > Render Selected Curves. On a mesh (hair cards) the fibres follow the UVs' u direction.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "General" -collapse false;
+        bvAEAdd("tint roughness_l roughness_a alpha ior samples");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Color" -collapse false;
+        bvAEAdd("albedoMix albedo melanin pheomelanin");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Glints" -collapse true;
+        bvAEAdd("varSeed glintSize glintStrength");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Strays" -collapse true;
+        bvAEAdd("strayAlbedo strayFraction");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Variation" -collapse true;
+        bvAEAdd("melaninVar pheomelaninVar roughnessLVar roughnessAVar");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Diffuse" -collapse true;
+        bvAEAdd("diffuse_amount diffuse_albedo");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Lobe Tints (BrianVision)" -collapse true;
+        bvAEAdd("bv_r_tint bv_tt_tint bv_trt_tint");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Trace Depth" -collapse true;
+        bvAEAdd("depth_override refl_depth combined_depth");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

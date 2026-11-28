@@ -1,0 +1,383 @@
+// BrianVision's Render Settings tab, laid out like Redshift's (Advanced): Sampling, Globals,
+// Global Illumination, Caustics, AOV, Optimizations, System. Attribute names are Redshift's.
+// Greyed-out settings aren't used by the renderer yet; some grey out when another is off
+// (e.g. Trace Depth when Global Illumination is off).
+// Sourced by brianVision.mel; the settings live on the bvRenderGlobals node.
+
+// Controls made by the tab and when each is enabled: "" always, "-" never (not built yet),
+// otherwise an attribute that must be on (non-zero), e.g. "GIEnabled".
+global string $gBvRSControls[];
+global string $gBvRSRules[];
+
+// One setting. $rule as above.
+proc bvRSAdd(string $node, string $attr, string $rule)
+{
+    global string $gBvRSControls[];
+    global string $gBvRSRules[];
+    string $c = `attrControlGrp -attribute ($node + "." + $attr) -changeCommand "bvRSUpdate"`;
+    $gBvRSControls[size($gBvRSControls)] = $c;
+    $gBvRSRules[size($gBvRSRules)] = $rule;
+}
+
+// Several settings with the same rule: "attr attr attr".
+proc bvRSAddAll(string $node, string $attrs, string $rule)
+{
+    string $list[];
+    tokenize $attrs " " $list;
+    for ($a in $list)
+        bvRSAdd($node, $a, $rule);
+}
+
+proc bvRSSection(string $label, int $collapsed)
+{
+    frameLayout -label $label -collapsable true -collapse $collapsed -marginWidth 4 -marginHeight 2;
+    columnLayout -adjustableColumn true -rowSpacing 2;
+}
+
+proc bvRSEnd()
+{
+    setParent ..;
+    setParent ..;
+}
+
+proc bvRSNote(string $text)
+{
+    text -label $text -align "left" -font "smallObliqueLabelFont" -wordWrap true;
+}
+
+// Greys controls in and out (after any change).
+global proc bvRSUpdate()
+{
+    global string $gBvRSControls[];
+    global string $gBvRSRules[];
+    string $node = bvGlobalsNode();
+    for ($i = 0; $i < size($gBvRSControls); ++$i)
+    {
+        string $c = $gBvRSControls[$i];
+        if (!`control -exists $c`)
+            continue;
+        string $rule = $gBvRSRules[$i];
+        int $on = 1;
+        if ($rule == "-")
+            $on = 0;
+        else if ($rule != "")
+        {
+            string $parts[];
+            tokenize $rule "&" $parts;
+            for ($p in $parts)
+                if (!`getAttr ($node + "." + $p)`)
+                    $on = 0;
+        }
+        attrControlGrp -edit -enable $on $c;
+    }
+    bvRSAovRefresh();
+}
+
+// --- AOV tab: Available / Active lists, backed by the aov_<name> switches -------------------
+
+proc string[] bvRSAovAttrs()
+{
+    return `listAttr -string "aov_*" (bvGlobalsNode())`;
+}
+
+global proc bvRSAovRefresh()
+{
+    if (!`textScrollList -exists bvRSAovAvailable`)
+        return;
+    string $node = bvGlobalsNode();
+    textScrollList -edit -removeAll bvRSAovAvailable;
+    textScrollList -edit -removeAll bvRSAovActive;
+    for ($a in bvRSAovAttrs())
+    {
+        string $label = `attributeQuery -node $node -niceName $a`;
+        if (`getAttr ($node + "." + $a)`)
+            textScrollList -edit -append $label bvRSAovActive;
+        else
+            textScrollList -edit -append $label bvRSAovAvailable;
+    }
+    int $on = `getAttr ($node + ".aovGlobalEnableMode")` != 0;
+    textScrollList -edit -enable $on bvRSAovAvailable;
+    textScrollList -edit -enable $on bvRSAovActive;
+}
+
+// Turns the AOVs selected in a list on or off.
+global proc bvRSAovSet(string $list, int $on)
+{
+    string $node = bvGlobalsNode();
+    string $picked[] = `textScrollList -query -selectItem $list`;
+    for ($a in bvRSAovAttrs())
+    {
+        string $label = `attributeQuery -node $node -niceName $a`;
+        if (stringArrayContains($label, $picked))
+            setAttr ($node + "." + $a) $on;
+    }
+    bvRSAovRefresh();
+}
+
+global proc bvRSAovAll(int $on)
+{
+    string $node = bvGlobalsNode();
+    for ($a in bvRSAovAttrs())
+        setAttr ($node + "." + $a) $on;
+    bvRSAovRefresh();
+}
+
+// --- the tab -------------------------------------------------------------------------------
+
+// One inner tab, built like Redshift's: a form layout holding a scroll layout pinned to all four
+// edges, so the settings stretch with the window. Leaves the parent at the tab's column.
+proc string bvRSTab(string $tabs)
+{
+    setParent $tabs;
+    string $form = `formLayout`;
+    string $scroll = `scrollLayout -childResizable true -horizontalScrollBarThickness 0`;
+    formLayout -edit -attachForm $scroll "top" 0 -attachForm $scroll "bottom" 0
+        -attachForm $scroll "left" 0 -attachForm $scroll "right" 0 $form;
+    columnLayout -adjustableColumn true -rowSpacing 2;
+    return $form;
+}
+
+global proc bvCreateGlobalsTab()
+{
+    global string $gBvRSControls[];
+    global string $gBvRSRules[];
+    clear $gBvRSControls;
+    clear $gBvRSRules;
+
+    string $n = bvGlobalsNode();
+    string $parent = `setParent -query`;
+    // Maya gives each renderer tab a form layout: pin the inner tabs to its edges (as Redshift does).
+    string $tabs = `tabLayout -innerMarginWidth 4 -innerMarginHeight 4 bvGlobalsTabs`;
+    if (`objectTypeUI $parent` == "formLayout")
+        formLayout -edit -attachForm $tabs "top" 0 -attachForm $tabs "bottom" 0
+            -attachForm $tabs "left" 0 -attachForm $tabs "right" 0 $parent;
+
+    // Sampling
+    string $sampling = bvRSTab($tabs);
+        bvRSAdd($n, "interactiveRenderingMode", "-");
+        bvRSAdd($n, "finalRenderingMode", "");
+        bvRSNote("Progressive: the whole image, pass by pass (Progressive Passes). Bucket: tile by tile, each "
+               + "pixel sampled until its noise is under the Threshold (between Samples Min and Max). "
+               + "Final Rendering = the Render View's Render button and batch / farm renders (the Bucket button "
+               + "in the Render View sets it). IPR is always a progressive preview.");
+        bvRSSection("Progressive Sampling", 0);
+            bvRSAdd($n, "progressiveRenderingNumPasses", "");
+            bvRSNote("Samples per pixel. More = less noise, longer render.");
+        bvRSEnd();
+        bvRSSection("Unified Sampling", 0);
+            bvRSAddAll($n, "unifiedAdaptiveErrorThreshold unifiedMinSamples unifiedMaxSamples", "");
+            bvRSAddAll($n, "enableAutomaticSampling unifiedDebugDrawSamples", "-");
+            bvRSAdd($n, "unifiedRandomizePattern", "");
+            bvRSNote("Randomize Pattern: a new noise pattern each frame (for animation: leftover noise moves like grain "
+                   + "and denoisers treat it as noise). Off: the same pattern every frame (sticks to the screen when the "
+                   + "camera moves; handy for comparing two renders).");
+            bvRSNote("Bucket mode. Samples are whole light paths, so BrianVision needs more than Redshift's numbers "
+                   + "(which multiply up with its per-effect sample counts). Threshold 0.01 = noise about 1% on screen.");
+            bvRSSection("Filter", 0);
+                bvRSAddAll($n, "unifiedFilterType unifiedFilterSize", "");
+                bvRSAdd($n, "unifiedMaxOverbright", "-");
+                bvRSAdd($n, "glossyRayMaxOverbright", "");
+                bvRSNote("Max Secondary Ray Intensity: caps the bounced light one sample adds (removes fireflies). 0 = off.");
+            bvRSEnd();
+        bvRSEnd();
+        bvRSSection("Denoising", 0);
+            bvRSAdd($n, "denoisingEnabled", "");
+            bvRSAdd($n, "denoiseEngine", "denoisingEnabled");
+            bvRSAdd($n, "denoiseOIDNQuality", "denoisingEnabled");
+            bvRSAddAll($n, "denoiseNlmLuma denoiseNlmChroma denoiseNlmRadius", "denoisingEnabled");
+            bvRSNote("OIDN / OptiX are made for renders (they use the albedo and normal passes). The AI models and "
+                   + "Non-Local Means come from the AE Denoiser effect: image only, made for camera noise; AI runs on "
+                   + "the GPU through ONNX Runtime (DirectML), shipped with BrianVision. Luma / Chroma Strength and Search "
+                   + "Radius are for Non-Local Means (as the AE effect).");
+            bvRSAdd($n, "denoiseAovs", "-");
+            bvRSNote("Batch renders write the denoised image (OIDN: Intel Open Image Denoise, as the AE Denoiser effect; or OptiX); the noisy one is kept as the "
+                   + "'noisy' layer. The Render View has its own Denoise button.");
+        bvRSEnd();
+        bvRSSection("Texture Sampling", 1);
+            bvRSAdd($n, "textureSamplingTechnique", "");
+        bvRSEnd();
+    setParent $tabs;
+
+    // Globals
+    string $globals = bvRSTab($tabs);
+        bvRSSection("Trace Depths", 0);
+            bvRSAddAll($n, "reflectionMaxTraceDepth refractionMaxTraceDepth", "");
+            bvRSAdd($n, "volumeMaxTraceDepth", "-");
+            bvRSAddAll($n, "combinedMaxTraceDepth transparencyMaxTraceDepth", "");
+            bvRSNote("Combined: reflection and refraction bounces together. Transparency: cutout (opacity) "
+                   + "surfaces passed through. GI bounces are under Global Illumination.");
+        bvRSEnd();
+        bvRSSection("Nested Glass", 0);
+            bvRSAdd($n, "nestedGlass", "");
+            bvRSAdd($n, "nestedGlassGap", "nestedGlass");
+            bvRSNote("Liquid in glass, ice in water, bubbles: where solid see-through objects touch or overlap, light "
+                   + "bends by both materials' IOR at the boundary between them. Overlapping: the object the ray entered "
+                   + "last decides. Surfaces closer than Touching Within count as touching (a simulated liquid meshed "
+                   + "a little short of the glass). Only objects that touch or overlap another pay for it (slower there).");
+        bvRSEnd();
+        bvRSSection("Color Management", 0);
+            bvRSNote("Follows Maya's Color Management preferences (as Redshift): rendering space ACEScg or linear sRGB. "
+                   + "File textures are converted using each file node's Color Space; EXRs are written linear in the "
+                   + "rendering space. The BrianVision Render View applies the view transform (ACES SDR, sRGB, Raw...).");
+            button -label "Open Color Management..." -command "preferencesWnd \"colorManagement\"";
+        bvRSEnd();
+        bvRSSection("Motion Blur", 0);
+            bvRSAdd($n, "motionBlurEnable", "");
+            bvRSAddAll($n, "motionBlurDeformationEnable motionBlurFrameDuration motionBlurShutterStart motionBlurShutterEnd",
+                       "motionBlurEnable");
+            bvRSNote("Real motion blur: moving objects, the camera (unless the camera's Redshift Camera Motion Blur is "
+                   + "off) and, with Deformation Blur, deforming meshes. Shutter Start / End: fractions of Frame "
+                   + "Duration frames around the frame (0.25 / 0.75 = open half a frame, a 180 degree shutter). "
+                   + "Fast fake motion blur: Render View > Post FX.");
+        bvRSEnd();
+        bvRSSection("Camera", 0);
+            bvRSAdd($n, "tonemapEnable", "");
+            bvRSAddAll($n, "tonemapFilmSpeed tonemapShutterRatio tonemapFstop", "tonemapEnable");
+            bvRSAdd($n, "tonemapVignetting", "");
+            bvRSAddAll($n, "dofBladeCount dofBladeAngle", "");
+            bvRSNote("Photographic Exposure: brightness from film speed, shutter and f-stop (1 at ISO 100, 1/100 s, "
+                   + "f/8, as Redshift). Vignetting: the lens's natural darkening toward the corners (0 off, 1 full). "
+                   + "Depth of field comes from the Maya camera (Depth of Field, F Stop, Focus Distance); Bokeh Blades "
+                   + "shapes it (0 = round). A camera can have its own settings: BrianVision > Camera Settings.");
+        bvRSEnd();
+        bvRSSection("Options", 0);
+            bvRSAddAll($n, "freezeTessellation renderInCameraSpace quantizeTo8BitAndDither", "-");
+        bvRSEnd();
+    setParent $tabs;
+
+    // Global Illumination
+    string $gi = bvRSTab($tabs);
+        bvRSAdd($n, "GIEnabled", "");
+        bvRSAdd($n, "primaryGIEngine", "GIEnabled");
+        bvRSAdd($n, "numGIBounces", "GIEnabled");
+        bvRSAdd($n, "secondaryGIEngine", "-");
+        bvRSAdd($n, "conserveGIReflectionEnergy", "-");
+        bvRSNote("Brute force: every bounce is traced (no irradiance caching). Trace Depth = GI bounces.");
+    setParent $tabs;
+
+    // Caustics
+    string $caustics = bvRSTab($tabs);
+        bvRSSection("Photon Caustics", 0);
+            bvRSAdd($n, "photonCausticsEnable", "");
+            bvRSAdd($n, "photonMode", "-");
+            bvRSAdd($n, "photonFilename", "-");
+            bvRSAdd($n, "photonCausticsMaxNumToGather", "photonCausticsEnable");
+            bvRSAdd($n, "photonCausticsSearchRadius", "photonCausticsEnable");
+            bvRSAdd($n, "photonUsePerPhotonIrradiance", "photonCausticsEnable");
+            bvRSNote("As Redshift: lights with Caustic Photons on (light's Caustics section) fire photons at the "
+                   + "objects set as Caustic Casters (Redshift's Caustic Caster, or BrianVision Object Settings "
+                   + "> Casts Caustics); where they land on matte surfaces after glass or mirrors, they make the "
+                   + "focused light. Photons: how many count at a point; Blur Radius: the widest circle they're "
+                   + "gathered from (smaller and more photons = sharper). A dome light's photons spread thin: give "
+                   + "it more photons or a Blur Radius of about 0.5 cm, or its caustics come out too dark. Rebuilt every "
+                   + "frame (Mode / File not built).");
+        bvRSEnd();
+        bvRSSection("Photon Trace Depth", 1);
+            bvRSAddAll($n, "photonMaxTracingDepthReflection photonMaxTracingDepthRefraction photonMaxTracingDepthCombined",
+                       "photonCausticsEnable");
+        bvRSEnd();
+        bvRSSection("Brute Force", 1);
+        bvRSAdd($n, "causticsEnable", "");
+        bvRSAdd($n, "causticsGIEngine", "causticsEnable");
+        bvRSNote("Brute force (BrianVision's; photon caustics are then left out): light focused by glass and "
+               + "mirrors is found by tracing, so it needs big lights (area, dome) or many samples; a small sun "
+               + "gives sparkly noise. Off: glass casts see-through tinted shadows instead.");
+        bvRSEnd();
+        bvRSSection("Global Overrides", 0);
+            bvRSAddAll($n, "causticsOverridesReflectionCastingEnabled causticsOverridesRefractionCastingEnabled "
+                         + "causticsOverridesLightCastingEnabled causticsOverridesNoIntensityClampsEnabled", "-");
+        bvRSEnd();
+    setParent $tabs;
+
+    // AOV
+    string $aov = bvRSTab($tabs);
+        bvRSAdd($n, "aovGlobalEnableMode", "");
+        bvRSSection("AOVs", 0);
+            rowLayout -numberOfColumns 2 -columnWidth2 200 200 -adjustableColumn 2;
+                columnLayout -adjustableColumn true;
+                    text -label "Available AOVs" -align "left";
+                    textScrollList -numberOfRows 12 -allowMultiSelection true
+                        -doubleClickCommand "bvRSAovSet bvRSAovAvailable 1" bvRSAovAvailable;
+                    button -label "Add >" -command "bvRSAovSet bvRSAovAvailable 1";
+                    button -label "Add All" -command "bvRSAovAll 1";
+                setParent ..;
+                columnLayout -adjustableColumn true;
+                    text -label "Active AOVs" -align "left";
+                    textScrollList -numberOfRows 12 -allowMultiSelection true
+                        -doubleClickCommand "bvRSAovSet bvRSAovActive 0" bvRSAovActive;
+                    button -label "< Remove" -command "bvRSAovSet bvRSAovActive 0";
+                    button -label "Remove All" -command "bvRSAovAll 0";
+                setParent ..;
+            setParent ..;
+            bvRSNote("Light AOVs (Diffuse Lighting, GI, Specular Lighting, Reflections, Refractions, Sub Surface "
+                   + "Scatter, Emission, Background) add up to the beauty. Cryptomatte (Object = Maya object, "
+                   + "Material = shader, Asset = top-level group) works with Nuke's and After Effects' Cryptomatte "
+                   + "tools. Motion Vectors: screen motion over one frame (half a frame either side), for "
+                   + "ReelSmart / Nuke VectorBlur. Not yet: shadows, light groups. Mode 'Batch Only' "
+                   + "leaves AOVs out of the Render View (faster previews).");
+        bvRSEnd();
+        bvRSSection("Ambient Occlusion AOV", 1);
+            bvRSAddAll($n, "aoBright aoDark aoSpread aoFallOff aoMaxDistance", "aov_ao");
+            bvRSNote("Max Distance in cm (0 = anything above the surface counts). Fall Off: how fast blockers "
+                   + "further away count less (with a max distance).");
+        bvRSEnd();
+        bvRSSection("Motion Vectors AOV", 1);
+            bvRSAddAll($n, "motionOutputRawVectors motionMaxMotionInPixels", "aov_motion_vectors");
+            bvRSNote("Raw: the motion in pixels (x right, y up). Otherwise 0.5 = still and 0 / 1 = Max Motion "
+                   + "pixels, like Redshift's default. Reads the scene half a frame either side: deforming "
+                   + "meshes (with history) and moving objects and cameras.");
+        bvRSEnd();
+        bvRSSection("Output", 0);
+            bvRSAddAll($n, "exrForceMultilayer exrBits exrCompression", "aovGlobalEnableMode");
+            bvRSNote("Separate files go in a folder per AOV next to the beauty: images/DiffuseLighting/<name>.exr.");
+        bvRSEnd();
+        bvRSSection("Processing", 1);
+            bvRSAdd($n, "aovEnableDeepOutput", "-");
+            bvRSAdd($n, "aovMaxOverbrightEnable", "");
+            bvRSAdd($n, "aovMaxOverbright", "aovMaxOverbrightEnable");
+        bvRSEnd();
+    setParent $tabs;
+
+    // Optimizations
+    string $optim = bvRSTab($tabs);
+        bvRSSection("Sub-Surface Scattering", 0);
+            bvRSAdd($n, "sssMaxSteps", "");
+            bvRSAdd($n, "rsClassicSubsurface", "");
+            bvRSNote("Brute-force random walk. Max Steps: how far light may wander inside before giving up.");
+        bvRSEnd();
+        bvRSSection("Cut-off Thresholds", 0);
+            bvRSAddAll($n, "diffuseRayCutOffThreshold reflectionRayCutOffThreshold refractionRayCutOffThreshold "
+                         + "directLightingShadowCutOffThreshold directLightingCutOffThreshold", "-");
+        bvRSEnd();
+        bvRSSection("Russian Roulette", 0);
+            bvRSAddAll($n, "russianRouletteImportanceThreshold russianRouletteFalloff", "-");
+            bvRSNote("Paths carrying little light stop early after a few bounces (built in, no settings yet).");
+        bvRSEnd();
+    setParent $tabs;
+
+    // System
+    string $system = bvRSTab($tabs);
+        bvRSSection("Render View", 0);
+            bvRSAdd($n, "previewUpdateSeconds", "");
+        bvRSEnd();
+        bvRSSection("Memory and Buckets", 0);
+            bvRSAdd($n, "bucketSize", "");
+            bvRSAdd($n, "bucketOrder", "");
+            bvRSAdd($n, "percentageOfGPUMemoryToUse", "-");
+            bvRSNote("Renders on the first NVIDIA GPU (RTX 2080 or newer).");
+        bvRSEnd();
+    setParent $tabs;
+
+    tabLayout -edit
+        -tabLabel $sampling "Sampling" -tabLabel $globals "Globals" -tabLabel $gi "GI"
+        -tabLabel $caustics "Caustics" -tabLabel $aov "AOV" -tabLabel $optim "Optimize"
+        -tabLabel $system "System" $tabs;
+
+    setParent $parent;
+    bvRSUpdate();
+}
+
+global proc bvUpdateGlobalsTab()
+{
+    bvRSUpdate();
+}

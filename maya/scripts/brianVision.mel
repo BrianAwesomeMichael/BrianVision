@@ -1,0 +1,375 @@
+// BrianVision for Maya: renderer registration, Render Settings tab, menu and batch rendering.
+// Sourced by BrianVision.mll when it loads.
+
+// --- render settings node --------------------------------------------------------------------
+
+// The scene's bvRenderGlobals node (made on first use).
+global proc string bvGlobalsNode()
+{
+    if (!`objExists bvRenderGlobals`)
+        createNode -shared -name bvRenderGlobals bvRenderGlobals;
+    return "bvRenderGlobals";
+}
+
+// --- rendering ---------------------------------------------------------------------------------
+
+// Called by Maya's Render buttons when BrianVision is the current renderer: renders in the
+// BrianVision Render View window (not Maya's Render View).
+global proc bvRenderProcedure(int $width, int $height, int $doShadows, int $doGlowPass, string $camera, string $option)
+{
+    bvGlobalsNode();
+    if (`about -batch`)
+        bvRender -camera $camera -width $width -height $height;
+    else
+        python("import brianvision.render_view as rv; rv.render(\"" + $camera + "\")");
+}
+
+// The BrianVision Render View window.
+global proc bvOpenRenderView()
+{
+    bvMakeCurrentRenderer();
+    python("import brianvision.render_view as rv; rv.open_window()");
+}
+
+// The first renderable camera (for batch rendering).
+global proc string bvRenderableCamera()
+{
+    string $cams[] = `ls -type camera`;
+    for ($c in $cams)
+        if (`getAttr ($c + ".renderable")`)
+            return $c;
+    return "persp";
+}
+
+// The image file for one frame of the current layer and a camera, from Maya's Render Settings
+// (File Name Prefix with its <Scene> <RenderLayer> <Camera> tokens, frame padding, images folder),
+// always .exr.
+global proc string bvImagePath(string $camera, float $frame)
+{
+    string $names[] = `renderSettings -fullPath -camera $camera -genericFrameImageName "BVFRAMEBV"`;
+    string $path = size($names) ? $names[0] : "";
+    if ($path == "")
+    {
+        string $scene = basenameEx(`file -q -sceneName`);
+        $path = `workspace -q -rootDirectory` + `workspace -fileRuleEntry "images"` + "/"
+              + ($scene == "" ? "untitled" : $scene) + ".BVFRAMEBV.exr";
+    }
+    int $pad = `getAttr defaultRenderGlobals.extensionPadding`;
+    string $num = python("'%0" + max(1, $pad) + "d' % round(" + $frame + ")");
+    // Always <name>.<frame>.exr: the image format's extension is dropped wherever Maya's naming
+    // put it ("name.ext.#" puts it before the frame), and the frame number is always there ("name.ext"
+    // naming leaves it out, and a sequence would overwrite one file).
+    string $dir = dirname($path) + "/";
+    string $file = substring($path, size($dir) + 1, size($path));
+    $file = python("import re; re.sub(r'\\.(png|jpe?g|tiff?|iff|exr|tga|bmp|hdr|psd|sgi|rgb|als|cin|dds|gif|yuv|pic|xpm|eps|ps|avi|qt)(?=\\.|$)', '', "
+                   + "'" + substituteAllString($file, "'", "\\'") + "', flags=re.I)");
+    if (`gmatch $file "*BVFRAMEBV*"`)
+        $file = substituteAllString($file, "BVFRAMEBV", $num);
+    else
+        $file += "." + $num;
+    return `workspace -expandName ($dir + $file + ".exr")`;
+}
+
+// Renders the frame range from Render Settings: every renderable render layer and camera, files
+// named by the Common tab's settings. For batch / Render.exe / the farm (FarmerJoe). Prints lines
+// a farm can follow: "Rendering frame N", "NN% done", "Saved file '<path>'" and the frame time.
+global proc bvRenderFrames()
+{
+    bvGlobalsNode();
+    float $start = `getAttr defaultRenderGlobals.startFrame`;
+    float $end = `getAttr defaultRenderGlobals.endFrame`;
+    float $by = `getAttr defaultRenderGlobals.byFrameStep`;
+    if (!`getAttr defaultRenderGlobals.animation`)
+    {
+        $start = `currentTime -q`;
+        $end = $start;
+    }
+    if ($by <= 0)
+        $by = 1;
+    int $skip = `getAttr defaultRenderGlobals.skipExistingFrames`;
+
+    // Render layers ticked Renderable (this file's own, not ones from references); none: the current one.
+    string $layers[];
+    for ($l in `ls -type renderLayer`)
+        if (!`referenceQuery -isNodeReferenced $l` && `getAttr ($l + ".renderable")`)
+            $layers[size($layers)] = $l;
+    string $current = `editRenderLayerGlobals -q -currentRenderLayer`;
+    if (!size($layers))
+        $layers = {$current};
+
+    int $failed = 0;
+    for ($layer in $layers)
+    {
+        if ($layer != `editRenderLayerGlobals -q -currentRenderLayer`)
+            editRenderLayerGlobals -currentRenderLayer $layer;
+        string $cams[];
+        clear $cams;
+        for ($c in `ls -type camera`)
+            if (`getAttr ($c + ".renderable")`)
+                $cams[size($cams)] = $c;
+        if (!size($cams))
+        {
+            warning ("BrianVision: no renderable camera in layer " + $layer + "; skipped.");
+            continue;
+        }
+        for ($cam in $cams)
+            for ($f = $start; $f <= $end + 1e-4; $f += $by)
+            {
+                currentTime $f;
+                string $path = bvImagePath($cam, $f);
+                if ($skip && `filetest -f $path`)
+                {
+                    print ("BrianVision: frame " + $f + " exists, skipped: " + $path + "\n");
+                    continue;
+                }
+                print ("Rendering frame " + $f + " (layer " + $layer + ", camera " + $cam + ")\n");
+                float $t0 = `timerX`;
+                if (catch(`bvRender -camera $cam -output $path`))
+                {
+                    $failed++;
+                    print ("Error: BrianVision: frame " + $f + " failed\n");
+                    continue;
+                }
+                print ("Saved file '" + $path + "'\n");
+                print ("Frame done - total time for frame " + $f + " (BrianVision): " + `timerX -startTime $t0` + "s\n");
+            }
+    }
+    if ($current != `editRenderLayerGlobals -q -currentRenderLayer`)
+        editRenderLayerGlobals -currentRenderLayer $current;
+    if ($failed)
+        error ("BrianVision: " + $failed + " frame(s) failed.");
+}
+
+global proc bvBatchRenderProcedure(string $option)
+{
+    bvRenderFrames();
+}
+
+// Which NVIDIA GPU renders (0 = the first). Takes effect before the first render in this Maya.
+global proc bvSelectGpu(int $index)
+{
+    putenv "BV_GPU" ("" + $index);
+}
+
+// --- Render Settings tab: bvRenderSettings.mel (bvCreateGlobalsTab / bvUpdateGlobalsTab) ---------
+
+// --- registration -------------------------------------------------------------------------------
+
+global proc bvRegisterRenderer()
+{
+    if (`renderer -exists brianvision`)
+        renderer -unregisterRenderer brianvision;
+    renderer -rendererUIName "BrianVision"
+             -renderProcedure "bvRenderProcedure"
+             -batchRenderProcedure "bvBatchRenderProcedure"
+             -commandRenderProcedure "bvBatchRenderProcedure"
+             brianvision;
+    renderer -edit -addGlobalsNode "defaultRenderGlobals" brianvision;
+    renderer -edit -addGlobalsTab "Common" "createMayaSoftwareCommonGlobalsTab" "updateMayaSoftwareCommonGlobalsTab" brianvision;
+    renderer -edit -addGlobalsTab "BrianVision" "bvCreateGlobalsTab" "bvUpdateGlobalsTab" brianvision;
+}
+
+// --- menu --------------------------------------------------------------------------------------
+
+global proc string bvCreateStandardMaterial()
+{
+    string $sel[] = `ls -selection`;
+    string $m = `shadingNode -asShader bvStandardMaterial`;
+    string $sg = `sets -renderable true -noSurfaceShader true -empty -name ($m + "SG")`;
+    connectAttr -force ($m + ".outColor") ($sg + ".surfaceShader");
+    if (size($sel))
+        sets -edit -forceElement $sg $sel;
+    select -replace $m;
+    return $m;
+}
+
+global proc string bvCreateDomeLight()
+{
+    string $shape = `shadingNode -asLight bvDomeLight`;
+    select -replace $shape;
+    return $shape;
+}
+
+// A BrianVision Physical Light (Redshift's Physical Light settings). $type: 0 area, 1 point,
+// 2 spot, 3 directional. Area lights start 50 cm across.
+global proc string bvCreatePhysicalLight(int $type)
+{
+    string $shape = `shadingNode -asLight bvPhysicalLight`;
+    if (`nodeType $shape` == "transform")
+    {
+        string $shapes[] = `listRelatives -shapes $shape`;
+        $shape = $shapes[0];
+    }
+    setAttr ($shape + ".lightType") $type;
+    string $xform[] = `listRelatives -parent $shape`;
+    if ($type == 0)
+        setAttr ($xform[0] + ".scale") 25 25 25;
+    else
+        setAttr ($shape + ".locatorScale") 10;
+    select -replace $xform[0];
+    return $shape;
+}
+
+// A tube light: an area light with the Cylinder shape (scale X = half its length, Y / Z = its radius).
+global proc string bvCreateCylinderLight()
+{
+    string $shape = bvCreatePhysicalLight(0);
+    setAttr ($shape + ".areaShape") 3;
+    string $xform[] = `listRelatives -parent $shape`;
+    setAttr ($xform[0] + ".scale") 25 2 2;
+    return $shape;
+}
+
+// Makes the selected meshes into lights, the way Redshift's Mesh link does: a new area light with
+// the Mesh shape sits where the mesh is and carries a copy (a Maya instance) of its shape, which is
+// what shines. The mesh itself is hidden (it would sit exactly on top of the light).
+global proc string[] bvCreateMeshLights()
+{
+    string $made[];
+    string $sel[] = `ls -selection -long`;
+    for ($obj in $sel)
+    {
+        string $mesh = $obj;
+        if (`objectType -isAType "transform" $obj`)
+        {
+            string $meshes[] = `listRelatives -shapes -fullPath -noIntermediate -type "mesh" $obj`;
+            if (!size($meshes))
+                continue;
+            $mesh = $meshes[0];
+        }
+        if (!`objectType -isAType "mesh" $mesh`)
+            continue;
+        string $meshXform[] = `listRelatives -parent -fullPath $mesh`;
+        string $shape = bvCreatePhysicalLight(0);
+        setAttr ($shape + ".areaShape") 4;
+        setAttr ($shape + ".normalize") 0;
+        setAttr ($shape + ".intensity") 10;
+        string $xform[] = `listRelatives -parent -fullPath $shape`;
+        float $m[] = `xform -query -worldSpace -matrix $meshXform[0]`;
+        xform -worldSpace -matrix $m[0] $m[1] $m[2] $m[3] $m[4] $m[5] $m[6] $m[7] $m[8] $m[9] $m[10] $m[11] $m[12] $m[13] $m[14] $m[15] $xform[0];
+        string $copy[] = `parent -add -shape $mesh $xform[0]`;
+        connectAttr -force ($copy[0] + ".message") ($shape + ".areaShapeObject");
+        setAttr ($meshXform[0] + ".visibility") 0;
+        print ("BrianVision: " + $xform[0] + " is now a mesh light shaped like " + $meshXform[0] + " (which was hidden).\n");
+        $made[size($made)] = $xform[0];
+    }
+    if (!size($made))
+        warning "Select one or more meshes first.";
+    else
+        select -replace $made;
+    return $made;
+}
+
+// Maya's own lights work with BrianVision: point, spot, area (rectangle) and directional.
+// Point/spot softness: the light's Radius (Light Radius under Raytrace Shadow Attributes).
+// Directional softness: Light Angle. Ambient and volume lights aren't supported.
+global proc string bvCreateMayaLight(string $type)
+{
+    string $xform = `shadingNode -asLight $type`;
+    if ($type == "areaLight")
+        setAttr ($xform + ".scale") 10 10 10;
+    select -replace $xform;
+    return $xform;
+}
+
+global proc bvMakeCurrentRenderer()
+{
+    setAttr defaultRenderGlobals.currentRenderer -type "string" "brianvision";
+    bvGlobalsNode();
+}
+
+global proc bvOpenRenderSettings()
+{
+    bvMakeCurrentRenderer();
+    unifiedRenderGlobalsWindow;
+}
+
+global proc bvRenderNow()
+{
+    bvMakeCurrentRenderer();
+    python("import brianvision.render_view as rv; rv.render()");
+}
+
+// The old way: Maya's own Render View (blocks Maya while rendering; Esc stops).
+global proc bvRenderInMayaRenderView()
+{
+    bvMakeCurrentRenderer();
+    RenderViewWindow;
+    bvRender;
+}
+
+global proc bvCreateMenu()
+{
+    global string $gMainWindow;
+    if (`menu -exists bvMainMenu`)
+        deleteUI bvMainMenu;
+    menu -label "BrianVision" -parent $gMainWindow -tearOff true bvMainMenu;
+        menuItem -label "Render" -image "brianVision.png" -command "bvRenderNow";
+        menuItem -label "Render View" -command "bvOpenRenderView";
+        menuItem -label "Render Settings..." -command "bvOpenRenderSettings";
+        menuItem -label "Make BrianVision The Current Renderer" -command "bvMakeCurrentRenderer";
+        menuItem -divider true;
+        menuItem -label "Create Standard Material (assigns to selection)" -image "bvStandardMaterial.png" -command "bvCreateStandardMaterial";
+        menuItem -label "Create Dome Light" -image "bvDomeLight.png" -command "bvCreateDomeLight";
+        menuItem -label "Create Light" -subMenu true -tearOff true;
+            menuItem -label "Area Light" -image "bvPhysicalLight.png" -command "bvCreatePhysicalLight 0";
+            menuItem -label "Point Light" -image "bvPhysicalLight.png" -command "bvCreatePhysicalLight 1";
+            menuItem -label "Spot Light" -image "bvPhysicalLight.png" -command "bvCreatePhysicalLight 2";
+            menuItem -label "Directional Light (sun)" -image "bvPhysicalLight.png" -command "bvCreatePhysicalLight 3";
+            menuItem -label "Cylinder Light (tube)" -image "bvPhysicalLight.png" -command "bvCreateCylinderLight";
+            menuItem -label "Mesh Light from Selected Meshes" -image "bvPhysicalLight.png" -command "bvCreateMeshLights";
+            menuItem -label "Dome Light (HDRI)" -image "bvDomeLight.png" -command "bvCreateDomeLight";
+            menuItem -divider true;
+            menuItem -label "Maya Lights" -subMenu true;
+                menuItem -label "Point" -image "pointlight.png" -command "bvCreateMayaLight pointLight";
+                menuItem -label "Spot" -image "spotlight.png" -command "bvCreateMayaLight spotLight";
+                menuItem -label "Area" -image "arealight.png" -command "bvCreateMayaLight areaLight";
+                menuItem -label "Directional" -image "directionallight.png" -command "bvCreateMayaLight directionalLight";
+            setParent -menu ..;
+        setParent -menu ..;
+        bvObjectSettingsMenu("bvMainMenu");
+        bvCameraSettingsMenu("bvMainMenu");
+        bvHairMenu("bvMainMenu");
+        bvVolumeMenu("bvMainMenu");
+        menuItem -label "Convert Scene from Redshift" -subMenu true -tearOff true -parent "bvMainMenu";
+            menuItem -label "Convert Everything" -annotation "Render settings, AOVs, materials and lights become BrianVision nodes (originals kept)"
+                -command "python(\"import brianvision.convert as c; c.convert()\")";
+            menuItem -label "Render Settings Only" -command "python(\"import brianvision.convert as c; c.convert(materials=False, lights=False)\")";
+            menuItem -label "Materials Only" -command "python(\"import brianvision.convert as c; c.convert(settings=False, lights=False)\")";
+            menuItem -label "Lights Only" -command "python(\"import brianvision.convert as c; c.convert(settings=False, materials=False)\")";
+            menuItem -divider true;
+            menuItem -label "Revert to Redshift" -command "python(\"import brianvision.convert as c; c.revert()\")";
+        setParent -menu ..;
+        menuItem -divider true;
+        menuItem -label "Render Frame Range to EXR (batch)" -command "bvRenderFrames";
+        menuItem -label "Render in Maya's Render View (old)" -command "bvRenderInMayaRenderView";
+}
+
+global proc bvOnPluginLoad()
+{
+    source "bvAEHelpers.mel";
+    source "bvRenderSettings.mel";
+    source "bvObjectSettings.mel";
+    source "bvCameraSettings.mel";
+    source "bvHair.mel";
+    source "bvVolume.mel";
+    bvRegisterRenderer();
+    if (!`about -batch`)
+    {
+        bvCreateMenu();
+        python("import brianvision.hypershade; brianvision.hypershade.register()");
+    }
+}
+
+global proc bvOnPluginUnload()
+{
+    if (!`about -batch`)
+    {
+        python("import brianvision.hypershade; brianvision.hypershade.unregister()");
+        python("import brianvision.render_view as rv; rv.close_window()");
+    }
+    if (`renderer -exists brianvision`)
+        renderer -unregisterRenderer brianvision;
+    if (!`about -batch` && `menu -exists bvMainMenu`)
+        deleteUI bvMainMenu;
+}

@@ -1,0 +1,204 @@
+// Shared Attribute Editor helpers for BrianVision nodes (sourced by brianVision.mel).
+//
+// Every node shows all of Redshift's settings so artists find things where they expect them.
+// Settings the renderer doesn't use yet are greyed out (bvNotBuilt lists them; remove a name
+// from the list when it's built). Like Redshift, settings that don't apply to the current light
+// type, shape or colour mode are greyed out too.
+
+global proc string[] bvNotBuilt(string $nodeType)
+{
+    string $common[] = {"aovLightGroup", "affectsDiffuse", "affectsSpecular", "matteShadowIlluminator",
+        "affectedByRefraction", "indirectMaxTraceDepth",
+        "singleScatteringRayContributionScale", "multipleScatteringRayContributionScale",
+        "indirectRayContributionScale", "volumeRayContributionScale", "volumeNumSamples", "causticsMode",
+        "shadowTransparency"};
+    string $list[];
+    if ($nodeType == "bvStandardMaterial")
+        $list = {"diffuse_model", "diffuse_roughness", "refl_samples", "refr_samples",
+            "ss_scatter_color", "ss_phase", "ss_samples", "refr_abbe", "ms_phase", "ms_mode", "ms_samples",
+            "ms_include_mode", "sheen_samples", "coat_aniso", "coat_aniso_rotation", "coat_samples", "coat_bump_input",
+            "overall_color", "overallAffectsEmission", "depth_override", "refl_depth", "refl_enablecutoff",
+            "refl_cutoff", "refr_depth", "refr_enablecutoff", "refr_cutoff", "combined_depth", "diffuse_direct",
+            "diffuse_indirect", "refl_direct", "refl_indirect", "refl_endmode", "refr_direct",
+            "shadow_affected_by_fresnel_mode", "shadow_opacity", "refr_isGlossiness", "affects_alpha",
+            "block_volumes", "sheen_direct", "sheen_indirect", "coat_direct", "coat_indirect",
+            "refl_enableMultiScatterComp", "anisotropy_orientation", "uvSet"};
+    else if ($nodeType == "bvPhysicalLight")
+        $list = stringArrayCatenate($common, {"lumensperwatt", "falloffStart", "falloffStop", "areaShapeObject",
+            "areaSpread", "areaBlocksRays", "areaSamples", "spotConeFalloffCurve", "opacity",
+            "SAMPLINGOVERRIDES_numShadowSamples", "softnessAffectsGobo", "cameraRayContributionScale"});
+    else if ($nodeType == "bvDomeLight")
+        $list = stringArrayCatenate($common, {"flipHorizontal", "useFrameExtension", "frameExtension",
+            "frameOffset", "hue0", "saturation0", "tex0_gamma", "samples", "viewportVisibility",
+            "viewportResolution", "viewportExposure", "alphaReplaceEnable", "alphaReplaceValue", "tex1_gamma"});
+    else if ($nodeType == "bvAmbientOcclusion")
+        $list = stringToStringArray("reflective sameObjectOnly outputMode", " ");
+    else if ($nodeType == "bvNoise")
+        $list = stringToStringArray("noise_scale vertexSet", " ");
+    else if ($nodeType == "bvColorLayer")
+        $list = stringToStringArray("advanced_mode base_color_premult layer1_color_premult layer2_color_premult layer3_color_premult layer4_color_premult layer5_color_premult layer6_color_premult layer7_color_premult", " ");
+    else if ($nodeType == "bvJitter")
+        $list = stringToStringArray("inUserData inSaturationSeed inValueSeed inFloatSeed", " ");
+    else if ($nodeType == "bvCurvature")
+        $list = stringToStringArray("sameObjectOnly clampExpand", " ");
+    else if ($nodeType == "bvNormalMap")
+        $list = stringToStringArray("uvSet unbiasedNormalMap eccmax alt_x alt_y wrapU wrapV min_uv max_uv", " ");
+    else if ($nodeType == "bvBumpBlender")
+        $list = stringToStringArray("additive", " ");
+    else if ($nodeType == "bvCameraMap")
+        $list = stringToStringArray("exposure0 hue0 saturation0 gamma0 per_pixel_match offscreen_is_environment reflection_is_environment", " ");
+    else if ($nodeType == "bvRaySwitch")
+        $list = stringToStringArray("reflectionSwitchFrontBack reflectionColorBack refractionSwitchFrontBack refractionColorBack giSwitchFrontBack giColorBack", " ");
+    else if ($nodeType == "bvState")
+        $list = stringToStringArray("trans_space showRayFacingNormals uvSet bounceLevelType", " ");
+    else if ($nodeType == "bvIncandescent")
+        $list = stringToStringArray("doublesided alphaMode transparentShadows additive_blend reflectScale refractScale GIScale affectEmissionAOV", " ");
+    else if ($nodeType == "bvSprite")
+        $list = stringToStringArray("uvSet tex0_colorSpace", " ");
+    else if ($nodeType == "bvMaterialBlender")
+        $list = stringToStringArray("additiveMode1 additiveMode2 additiveMode3 additiveMode4 additiveMode5 additiveMode6", " ");
+    else if ($nodeType == "bvObjectSettings")
+        $list = stringToStringArray("subdivisionRule maxDisplacement selfShadows reflectionVisible "
+            + "refractionVisible giVisible matteShadowEnable motionVectorScale motionBlurDeformationEnable "
+            + "instanceOverride particleInstanceMode particleRadiusScale", " ");
+    else if ($nodeType == "bvDisplacement")
+        $list = stringToStringArray("vertexSet", " ");
+    else if ($nodeType == "bvHairMaterial")
+        $list = stringToStringArray("samples depth_override refl_depth combined_depth", " ");
+    else if ($nodeType == "bvVolume")
+        $list = stringToStringArray("scatter_ramp absorption_ramp emission_mode blackbody_offset", " ");
+    else if ($nodeType == "bvVolumeShape")
+        $list = stringToStringArray("keepPointsInMemory", " ");
+
+    return $list;
+}
+
+proc bvDim(string $node, string $attr, int $dim)
+{
+    if (`attributeExists $attr $node`)
+        catchQuiet(`editorTemplate -dimControl $node $attr $dim`);
+}
+
+// Called by the controls whenever something changes (and when the editor is built).
+global proc bvAEUpdateDims(string $node)
+{
+    if (!`objExists $node`)
+        return;
+    string $type = `nodeType $node`;
+    string $notBuilt[] = bvNotBuilt($type);
+    for ($a in $notBuilt)
+        bvDim($node, $a, 1);
+
+    if ($type == "bvPhysicalLight")
+    {
+        int $lightType = `getAttr ($node + ".lightType")`; // 0 area, 1 point, 2 spot, 3 directional
+        int $shape = `getAttr ($node + ".areaShape")`;     // 0 rect, 1 disc, 2 sphere, 3 cylinder, 4 mesh
+        int $colorMode = `getAttr ($node + ".colorMode")`; // 0 colour, 1 temperature, 2 both
+        int $area = ($lightType == 0);
+        string $areaOnly[] = {"areaShape", "areaVisibleInRender", "normalize"};
+        for ($a in $areaOnly)
+            bvDim($node, $a, !$area);
+        bvDim($node, "spotConeAngle", $lightType != 2);
+        bvDim($node, "spotConeFalloffAngle", $lightType != 2);
+        bvDim($node, "SAMPLINGOVERRIDES_shadowSamplesScale", $area);
+        bvDim($node, "color", $colorMode == 1);
+        bvDim($node, "temperature", $colorMode == 0);
+        bvDim($node, "decayType", $lightType == 3);
+    }
+}
+
+// A short explanation at the top of a node's Attribute Editor.
+global proc bvAENote(string $text)
+{
+    setUITemplate -pst attributeEditorTemplate;
+    text -label $text -align "left" -wordWrap true -font "smallPlainLabelFont";
+    setUITemplate -ppt;
+}
+
+global proc bvAENoteReplace()
+{
+}
+
+// Adds controls for a space-separated list of attributes ("-" = separator). Each control
+// refreshes the greying when changed.
+global proc bvAEAdd(string $attrs)
+{
+    string $list[] = stringToStringArray($attrs, " ");
+    for ($a in $list)
+    {
+        if ($a == "-")
+            editorTemplate -addSeparator;
+        else
+            editorTemplate -addControl $a "bvAEUpdateDims";
+    }
+}
+
+// --- bump inputs: what's plugged in, and buttons to make a bump or normal map for it --------
+
+proc string bvAEBumpName(string $plug, string $what)
+{
+    string $attr = `match "[^.]*$" $plug`;
+    return ("bvAEBump_" + $attr + "_" + $what);
+}
+
+global proc bvAEBumpInputNew(string $plug)
+{
+    string $attr = `match "[^.]*$" $plug`;
+    string $label = ($attr == "coat_bump_input") ? "Coat Bump Map" : "Bump Map";
+    setUITemplate -pushTemplate attributeEditorTemplate;
+    rowLayout -numberOfColumns 6 -adjustableColumn 2 -columnWidth6 145 120 52 52 28 28;
+        text -label $label;
+        textField -editable false (bvAEBumpName($plug, "field"));
+        button -label "Height" -width 50 -annotation "Plug in a new height (bump) map" (bvAEBumpName($plug, "height"));
+        button -label "Normal" -width 50 -annotation "Plug in a new tangent-space normal map" (bvAEBumpName($plug, "normal"));
+        button -label ">" -width 26 -annotation "Go to the plugged-in node" (bvAEBumpName($plug, "go"));
+        button -label "x" -width 26 -annotation "Unplug" (bvAEBumpName($plug, "break"));
+    setParent ..;
+    setUITemplate -popTemplate;
+    bvAEBumpInputReplace $plug;
+}
+
+global proc bvAEBumpInputReplace(string $plug)
+{
+    string $src[] = `listConnections -source true -destination false $plug`;
+    textField -edit -text (size($src) ? $src[0] : "(none)") (bvAEBumpName($plug, "field"));
+    string $py = "python(\"import brianvision.ae as ae; ae.";
+    button -edit -command ($py + "create_bump('" + $plug + "', 'height')\")") (bvAEBumpName($plug, "height"));
+    button -edit -command ($py + "create_bump('" + $plug + "', 'normal')\")") (bvAEBumpName($plug, "normal"));
+    button -edit -command ($py + "go_to('" + $plug + "')\")") -enable (size($src) > 0) (bvAEBumpName($plug, "go"));
+    button -edit -command ($py + "disconnect('" + $plug + "')\"); bvAEBumpInputReplace \"" + $plug + "\"")
+        -enable (size($src) > 0) (bvAEBumpName($plug, "break"));
+}
+
+// --- light sections shared by every light (Redshift's order) -------------------------------
+
+global proc bvAELightCommon(string $node, int $isDome)
+{
+    editorTemplate -beginLayout "Shadow" -collapse true;
+        bvAEAdd("shadow shadowTransparency");
+        if (!$isDome)
+            bvAEAdd("SAMPLINGOVERRIDES_shadowSamplesScale softnessAffectsGobo");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Light Group" -collapse true;
+        bvAEAdd("aovLightGroup");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Contribution" -collapse true;
+        bvAEAdd("matteShadowIlluminator affectedByRefraction indirectMaxTraceDepth - cameraRayContributionScale "
+              + "diffuseRayContributionScale reflectionRayContributionScale transmissionRayContributionScale "
+              + "singleScatteringRayContributionScale multipleScatteringRayContributionScale "
+              + "volumeRayContributionScale indirectRayContributionScale");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Caustics" -collapse true;
+        bvAEAdd("emitCausticPhotons numCausticPhotons");
+        bvAEAdd("photonIntensityMultiplierCaustics numCausticPhotonsMultiplier causticsOverrideAffectedByRefraction causticsMode");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Viewport" -collapse true;
+        bvAEAdd("locatorScale");
+    editorTemplate -endLayout;
+
+    // Not shown (Redshift keeps them too, but they have no place in this layout yet).
+    string $hidden[] = {"affectsDiffuse", "affectsSpecular", "glossyRayContributionScale", "volumeNumSamples",
+        "SAMPLINGOVERRIDES_numShadowSamples"};
+    for ($a in $hidden)
+        editorTemplate -suppress $a;
+}

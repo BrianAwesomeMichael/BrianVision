@@ -1,0 +1,16 @@
+// Attribute Editor layout for bvRoundCorners (Redshift's Round Corners: same names and order).
+
+global proc AEbvRoundCornersTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Rounds off hard edges in the shading (no change to the mesh), as Redshift's Round Corners. Plug its output into a material's Bump Input, or into a Bump Blender's Base Input to add bump maps on top. Radius in cm. Same Object Only: other objects touching this one don't round its edges. Rays are traced at every shading point: more samples = smoother but slower.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Round Corners" -collapse false;
+        bvAEAdd("radius numSamples sameObjectOnly");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

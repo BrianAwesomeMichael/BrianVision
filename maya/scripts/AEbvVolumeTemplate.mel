@@ -1,0 +1,43 @@
+// Attribute Editor layout for bvVolume (Redshift's Volume shader: same names, defaults and order).
+// Greyed-out settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvVolumeTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"The look of a volume (plug it into a bvVolumeShape's Shader). A grid's value (after the remap) is its density; scattering and absorption are per cm of the scene at density 1. Emission: with Color Ramp, the grid's value (0..1) picks the ramp's colour and brightness (x tint x Scale); with Blackbody, the value x Temperature is a temperature in Kelvin, glowing in its own colour and physically brighter when hotter (value 1 = brightness 1, x tint x Scale). Shadow Density Scale thins or thickens the volume for shadows only.\"" "bvAENoteReplace";
+        editorTemplate -callCustom "bvAEVolumeChannelsNew" "bvAEVolumeChannelsReplace" "message";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Scatter" -collapse false;
+        bvAEAdd("density_name scatter_coeff scatter_tint");
+        AEaddRampControl ($nodeName + ".scatter_ramp");
+        bvAEAdd("scatter_color_name anisotropy");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Absorption" -collapse false;
+        bvAEAdd("absorption_coeff absorption_tint");
+        AEaddRampControl ($nodeName + ".absorption_ramp");
+        bvAEAdd("absorption_color_name");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Emission" -collapse false;
+        bvAEAdd("emission_name emission_tint emission_scale blackbody_mode blackbody_temperature blackbody_offset");
+        AEaddRampControl ($nodeName + ".emission_ramp");
+        bvAEAdd("emission_mode emission_color_name");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Advanced" -collapse true;
+        bvAEAdd("shadow_density_scale");
+        editorTemplate -beginLayout "Density Remap Range" -collapse false;
+            bvAEAdd("density_old_min density_old_max density_new_min density_new_max");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Emission Remap Range" -collapse false;
+            bvAEAdd("emission_old_min emission_old_max emission_new_min emission_new_max");
+        editorTemplate -endLayout;
+    editorTemplate -endLayout;
+    // (Hidden in Redshift's own editor too.)
+    editorTemplate -suppress "anisotropy_mode";
+    editorTemplate -suppress "diameter";
+    editorTemplate -suppress "anisotropy_falloff";
+    editorTemplate -suppress "extinction_falloff";
+    editorTemplate -suppress "start_depth";
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

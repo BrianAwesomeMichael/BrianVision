@@ -1,0 +1,99 @@
+// Hair: Maya curves and hair systems rendered as strands (BrianVision > Hair).
+//
+// What renders as hair:
+//   - NURBS curves in a Redshift curve set (its Width and Sample Rate), or curves with bvRenderCurve on
+//     (added here: bvCurveWidth = the strand's thickness in cm, bvCurveSamples = points per curve span);
+//   - Maya hair systems (nHair), through their Paint Effects hair node, as Maya draws them.
+// Material: bvHairMaterial (or Redshift's hair shaders). For a hair system it goes in its bvHairShader
+// (or Redshift's rsHairShader); for curves in their bvHairShader (or the curve set's).
+
+// Curve shapes in the selection (curves, or groups holding them).
+proc string[] bvSelectedCurveShapes()
+{
+    string $out[];
+    string $sel[] = `ls -selection -long`;
+    for ($s in $sel)
+    {
+        string $shapes[] = `listRelatives -allDescendents -fullPath -type nurbsCurve $s`;
+        if (`nodeType $s` == "nurbsCurve")
+            $shapes[size($shapes)] = $s;
+        for ($c in $shapes)
+        {
+            if (`getAttr ($c + ".intermediateObject")`)
+                continue;
+            $out[size($out)] = $c;
+        }
+    }
+    return stringArrayRemoveDuplicates($out);
+}
+
+// Hair system shapes in the selection (the system, its transform, or a follicle / hair curve of it).
+proc string[] bvSelectedHairSystems()
+{
+    string $out[];
+    string $sel[] = `ls -selection -long`;
+    for ($s in $sel)
+    {
+        string $shapes[] = `listRelatives -allDescendents -fullPath -type hairSystem $s`;
+        if (`nodeType $s` == "hairSystem")
+            $shapes[size($shapes)] = $s;
+        for ($h in $shapes)
+            $out[size($out)] = $h;
+    }
+    return stringArrayRemoveDuplicates($out);
+}
+
+global proc bvRenderCurvesAsHair(int $on)
+{
+    string $curves[] = bvSelectedCurveShapes();
+    if (!size($curves))
+    {
+        warning "BrianVision: select curves (or groups of curves) first.";
+        return;
+    }
+    for ($c in $curves)
+    {
+        if (!`attributeQuery -exists -node $c "bvRenderCurve"`)
+        {
+            addAttr -longName "bvRenderCurve" -niceName "Render as Hair" -attributeType bool -defaultValue 1 $c;
+            addAttr -longName "bvCurveWidth" -niceName "Hair Width (cm)" -attributeType "float" -minValue 0
+                -softMaxValue 0.1 -defaultValue 0.01 $c;
+            addAttr -longName "bvCurveSamples" -niceName "Hair Points per Span" -attributeType long -minValue 1
+                -softMaxValue 20 -defaultValue 5 $c;
+        }
+        setAttr ($c + ".bvRenderCurve") $on;
+    }
+    print ("BrianVision: " + size($curves) + " curve(s) " + ($on ? "render" : "no longer render") + " as hair.\n");
+}
+
+// A new hair material for the selected hair systems and curves (plugged into their bvHairShader).
+global proc string bvAssignHairMaterial()
+{
+    string $curves[] = bvSelectedCurveShapes();
+    string $systems[] = bvSelectedHairSystems();
+    if (!size($curves) && !size($systems))
+    {
+        warning "BrianVision: select hair systems or curves first.";
+        return "";
+    }
+    string $mat = `shadingNode -asShader bvHairMaterial -name "bvHairMaterial1"`;
+    string $targets[] = stringArrayCatenate($curves, $systems);
+    for ($t in $targets)
+    {
+        if (!`attributeQuery -exists -node $t "bvHairShader"`)
+            addAttr -longName "bvHairShader" -niceName "Hair Material" -attributeType message $t;
+        connectAttr -force ($mat + ".message") ($t + ".bvHairShader");
+    }
+    select -replace $mat;
+    print ("BrianVision: " + $mat + " assigned to " + size($targets) + " hair object(s).\n");
+    return $mat;
+}
+
+global proc bvHairMenu(string $parent)
+{
+    menuItem -label "Hair" -subMenu true -tearOff true -parent $parent;
+        menuItem -label "Render Selected Curves as Hair" -command "bvRenderCurvesAsHair 1";
+        menuItem -label "Stop Rendering Selected Curves" -command "bvRenderCurvesAsHair 0";
+        menuItem -label "Assign New Hair Material to Selection" -image "bvHairMaterial.png" -command "bvAssignHairMaterial";
+    setParent -menu ..;
+}

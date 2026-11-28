@@ -1,0 +1,101 @@
+// BrianVision per-object settings: settings sets (bvObjectSettings) and, for objects that need
+// their own values, BrianVision attributes on the object itself.
+//
+// What an object renders with, lowest first (each overrides the one before):
+//   Maya's own attributes (Render Stats, smooth mesh preview) -> Arnold's (ai...) -> Redshift's
+//   (rs..., where switched on) -> BrianVision attributes on the object (bv...) -> bvObjectSettings
+//   sets the object, or a group above it, is in.
+// The attribute names on objects are the set's names with "bv" in front: enableSubdivision ->
+// bvEnableSubdivision. Nothing is added to objects unless you ask (bvAddObjectAttributes).
+
+// name, type (bool / float / long), default, section
+global proc string[] bvObjectSettingList()
+{
+    return {
+        "enableSubdivision bool 1 mesh", "screenSpaceAdaptive bool 1 mesh", "doSmoothSubdivision bool 1 mesh",
+        "minTessellationLength float 4 mesh", "maxTessellationSubdivs long 6 mesh",
+        "enableDisplacement bool 1 mesh", "displacementScale float 1 mesh",
+        "primaryRayVisible bool 1 visibility", "secondaryRayVisible bool 1 visibility",
+        "shadowCaster bool 1 visibility", "shadowReceiver bool 1 visibility",
+        "reflectionCaster bool 1 visibility", "refractionCaster bool 1 visibility",
+        "giCaster bool 1 visibility", "aoCaster bool 1 visibility", "causticCaster bool 0 visibility",
+        "matteEnable bool 0 matte", "matteApplyToSecondaryRays bool 0 matte", "matteShowBackground bool 1 matte",
+        "matteAlpha float 1 matte",
+        "motionVectorsEnable bool 1 motion"};
+}
+
+proc string bvObjectAttrName(string $name)
+{
+    return ("bv" + capitalizeString($name));
+}
+
+// Puts the selected objects (or groups) in a new BrianVision settings set and selects it.
+global proc string bvCreateObjectSettings()
+{
+    string $sel[] = `ls -selection -long`;
+    string $set = `createNode bvObjectSettings -name "bvObjectSettings1"`;
+    if (size($sel))
+        sets -edit -forceElement $set $sel;
+    select -replace -noExpand $set;
+    return $set;
+}
+
+// Adds BrianVision attributes (one section, or "" for all) to the selected objects' shapes.
+global proc bvAddObjectAttributes(string $section)
+{
+    string $shapes[] = `ls -selection -long -dag -leaf -noIntermediate -type mesh`;
+    if (!size($shapes))
+    {
+        warning "BrianVision: select meshes (or groups with meshes) first.";
+        return;
+    }
+    string $list[] = bvObjectSettingList();
+    for ($shape in $shapes)
+        for ($entry in $list)
+        {
+            string $f[] = stringToStringArray($entry, " ");
+            if ($section != "" && $f[3] != $section)
+                continue;
+            string $attr = bvObjectAttrName($f[0]);
+            if (`attributeQuery -exists -node $shape $attr`)
+                continue;
+            if ($f[1] == "bool")
+                addAttr -longName $attr -attributeType bool -defaultValue ((int)$f[2]) $shape;
+            else if ($f[1] == "long")
+                addAttr -longName $attr -attributeType long -defaultValue ((int)$f[2]) $shape;
+            else
+                addAttr -longName $attr -attributeType double -defaultValue ((float)$f[2]) $shape;
+            setAttr -edit -keyable true ($shape + "." + $attr);
+        }
+    print ("BrianVision: attributes added to " + size($shapes) + " mesh(es); see the Extra Attributes section.\n");
+}
+
+// Removes all BrianVision attributes from the selected objects' shapes.
+global proc bvRemoveObjectAttributes()
+{
+    string $shapes[] = `ls -selection -long -dag -leaf -noIntermediate -type mesh`;
+    string $list[] = bvObjectSettingList();
+    for ($shape in $shapes)
+        for ($entry in $list)
+        {
+            string $f[] = stringToStringArray($entry, " ");
+            string $attr = bvObjectAttrName($f[0]);
+            if (`attributeQuery -exists -node $shape $attr`)
+                deleteAttr ($shape + "." + $attr);
+        }
+}
+
+global proc bvObjectSettingsMenu(string $parent)
+{
+    menuItem -label "Object Settings" -subMenu true -tearOff true -parent $parent;
+        menuItem -label "Create Settings Set from Selection" -command "bvCreateObjectSettings";
+        menuItem -label "Select Settings Sets" -command "select -replace -noExpand `ls -type bvObjectSettings`";
+        menuItem -divider true;
+        menuItem -label "Add Attributes to Selection (all)" -command "bvAddObjectAttributes \"\"";
+        menuItem -label "Add Tessellation / Displacement Attributes" -command "bvAddObjectAttributes mesh";
+        menuItem -label "Add Visibility Attributes" -command "bvAddObjectAttributes visibility";
+        menuItem -label "Add Matte Attributes" -command "bvAddObjectAttributes matte";
+        menuItem -label "Add Motion Attributes" -command "bvAddObjectAttributes motion";
+        menuItem -label "Remove BrianVision Attributes from Selection" -command "bvRemoveObjectAttributes";
+    setParent -menu ..;
+}

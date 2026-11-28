@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<!DOCTYPE renderer SYSTEM "renderer.dtd">
+<!--
+  Lets Maya's command-line renderer use BrianVision:  Render.exe -r brianvision [flags] scene.mb
+  The module adds this folder to MAYA_RENDER_DESC_PATH. Flags follow Redshift's where they exist.
+-->
+<renderer desc="BrianVision (GPU path tracer)">
+	<melheader s='string $rl=""; string $rp=""; float $resize=-1.; loadPlugin -quiet BrianVision; bvRegisterRenderer(); bvGlobalsNode();'/>
+	<meltrailer s='setMayaSoftwareLayers($rl, $rp); setImageSizePercent($resize); bvRenderFrames();'/>
+	<sep/>
+	<sep desc="General purpose flags"/>
+	<mel n="rd" p="1" s='workspace -fr "images" "%1";workspace -fr "depth" "%1";' t="path" h="Directory in which to store image files"/>
+	<attrString n="im" s="defaultRenderGlobals.imageFilePrefix" t="filename" h="Image file output name"/>
+	<mel n="gpu" s='bvSelectGpu(%1)' p="1" t="int" h="Which NVIDIA GPU renders (0 = the first)"/>
+	<mel n="samples" s='setAttr bvRenderGlobals.progressiveRenderingNumPasses %1' p="1" t="int" h="Samples per pixel (progressive mode)"/>
+	<sep/>
+	<sep desc="Frame numbering options"/>
+	<mel n="s" p="1" t="float" s='removeRenderLayerAdjustmentAndUnlock defaultRenderGlobals.animation; setAttr defaultRenderGlobals.animation 1; removeRenderLayerAdjustmentAndUnlock defaultRenderGlobals.startFrame; setAttr defaultRenderGlobals.startFrame %1' h="Start frame for an animation sequence"/>
+	<mel n="e" p="1" t="float" s='removeRenderLayerAdjustmentAndUnlock defaultRenderGlobals.animation; setAttr defaultRenderGlobals.animation 1; removeRenderLayerAdjustmentAndUnlock defaultRenderGlobals.endFrame; setAttr defaultRenderGlobals.endFrame %1' h="End frame for an animation sequence"/>
+	<attr n="b" s="defaultRenderGlobals.byFrameStep" t="float" h="By frame (or step) for an animation sequence"/>
+	<attr n="skipExistingFrames" s="defaultRenderGlobals.skipExistingFrames" t="boolean" h="Skip frames that are already rendered"/>
+	<attr n="pad" s="defaultRenderGlobals.extensionPadding" t="int" h="Number of digits in the frame number"/>
+	<sep/>
+	<sep desc="Camera options"/>
+	<mel n="cam" s='makeCameraRenderable("%1")' p="1" t="name" h="Specify which camera to be rendered"/>
+	<sep/>
+	<sep desc="Resolution options"/>
+	<attr n="x" s="defaultResolution.width" t="int" h="Set X resolution of the final image"/>
+	<attr n="y" s="defaultResolution.height" t="int" h="Set Y resolution of the final image"/>
+	<mel n="percentRes" s="$resize=%1" p="1" t="float" h="Renders the image using percent of the resolution"/>
+	<sep/>
+	<sep desc="Render Layers"/>
+	<mel n="rl" s='$rl="%1"' p="1" t="boolean|name(s)" h="Render each render layer separately"/>
+	<sep/>
+</renderer>

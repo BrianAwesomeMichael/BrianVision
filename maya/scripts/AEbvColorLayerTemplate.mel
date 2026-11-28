@@ -1,0 +1,38 @@
+// Attribute Editor layout for bvColorLayer (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvColorLayerTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Colour layers (Redshift's Color Layer node): each enabled layer is blended over the ones below.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Base" -collapse false;
+        bvAEAdd("base_color base_alpha base_color_premult advanced_mode");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 1" -collapse false;
+        bvAEAdd("layer1_enable layer1_color layer1_alpha layer1_mask layer1_blend_mode layer1_color_premult");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 2" -collapse false;
+        bvAEAdd("layer2_enable layer2_color layer2_alpha layer2_mask layer2_blend_mode layer2_color_premult");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 3" -collapse false;
+        bvAEAdd("layer3_enable layer3_color layer3_alpha layer3_mask layer3_blend_mode layer3_color_premult");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 4" -collapse false;
+        bvAEAdd("layer4_enable layer4_color layer4_alpha layer4_mask layer4_blend_mode layer4_color_premult");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 5" -collapse false;
+        bvAEAdd("layer5_enable layer5_color layer5_alpha layer5_mask layer5_blend_mode layer5_color_premult");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 6" -collapse false;
+        bvAEAdd("layer6_enable layer6_color layer6_alpha layer6_mask layer6_blend_mode layer6_color_premult");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 7" -collapse false;
+        bvAEAdd("layer7_enable layer7_color layer7_alpha layer7_mask layer7_blend_mode layer7_color_premult");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

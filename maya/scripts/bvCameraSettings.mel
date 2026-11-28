@@ -1,0 +1,106 @@
+// BrianVision: lens / exposure settings on the camera itself.
+// Once added, a camera's attributes win over the Render Settings (Globals > Camera) for that camera;
+// cameras without them use the Render Settings. Nothing is added unless you ask.
+// Exposure: 1 at ISO 100, shutter 1/100 s, f/8 (as Redshift's photographic exposure).
+
+global proc string[] bvCameraSettingList()
+{
+    // name type default niceName
+    return {
+        "bvExposureEnable bool 1 Physical_Exposure",
+        "bvFilmSpeed double 100 ISO",
+        "bvShutterRatio double 100 Shutter_(1/s)",
+        "bvExposureFstop double 8 Exposure_f-stop",
+        "bvExposureUseLensFstop bool 0 Use_Lens_f-stop_(DOF)",
+        "bvVignetting double 0 Vignetting",
+        "bvBladeCount long 0 Bokeh_Blades_(0_round)",
+        "bvBladeAngle double 0 Bokeh_Rotation"
+    };
+}
+
+global proc string[] bvSelectedCameraShapes()
+{
+    string $shapes[] = `ls -selection -long -dag -leaf -noIntermediate -type camera`;
+    if (!size($shapes))
+    {
+        // The camera of the active viewport.
+        string $panel = `getPanel -withFocus`;
+        if (`getPanel -typeOf $panel` == "modelPanel")
+        {
+            string $cam = `modelPanel -query -camera $panel`;
+            string $s[] = `listRelatives -fullPath -shapes $cam`;
+            if (`nodeType $cam` == "camera")
+                $shapes = {$cam};
+            else if (size($s))
+                $shapes = {$s[0]};
+        }
+    }
+    return $shapes;
+}
+
+global proc bvAddCameraAttributes()
+{
+    string $shapes[] = bvSelectedCameraShapes();
+    if (!size($shapes))
+    {
+        warning "BrianVision: select a camera first.";
+        return;
+    }
+    for ($shape in $shapes)
+    {
+        // Start from what the Render Settings say now, so adding changes nothing until you edit.
+        int $haveGlobals = `objExists bvRenderGlobals`;
+        string $list[] = bvCameraSettingList();
+        for ($entry in $list)
+        {
+            string $f[] = stringToStringArray($entry, " ");
+            string $attr = $f[0];
+            if (`attributeQuery -exists -node $shape $attr`)
+                continue;
+            string $nice = substituteAllString($f[3], "_", " ");
+            if ($f[1] == "bool")
+                addAttr -longName $attr -niceName $nice -attributeType bool -defaultValue ((int)$f[2]) $shape;
+            else if ($f[1] == "long")
+                addAttr -longName $attr -niceName $nice -attributeType long -minValue 0 -maxValue 16 -defaultValue ((int)$f[2]) $shape;
+            else
+                addAttr -longName $attr -niceName $nice -attributeType double -defaultValue ((float)$f[2]) $shape;
+            setAttr -edit -keyable true ($shape + "." + $attr);
+        }
+        if ($haveGlobals)
+        {
+            string $map[] = {"bvExposureEnable tonemapEnable", "bvFilmSpeed tonemapFilmSpeed",
+                             "bvShutterRatio tonemapShutterRatio", "bvExposureFstop tonemapFstop",
+                             "bvVignetting tonemapVignetting", "bvBladeCount dofBladeCount", "bvBladeAngle dofBladeAngle"};
+            for ($m in $map)
+            {
+                string $p[] = stringToStringArray($m, " ");
+                if (`attributeQuery -exists -node bvRenderGlobals $p[1]`)
+                    setAttr ($shape + "." + $p[0]) `getAttr ("bvRenderGlobals." + $p[1])`;
+            }
+        }
+    }
+    print ("BrianVision: lens / exposure attributes added to " + size($shapes)
+           + " camera(s) (Extra Attributes). They now win over Render Settings for that camera.\n");
+}
+
+global proc bvRemoveCameraAttributes()
+{
+    string $shapes[] = bvSelectedCameraShapes();
+    string $list[] = bvCameraSettingList();
+    for ($shape in $shapes)
+        for ($entry in $list)
+        {
+            string $f[] = stringToStringArray($entry, " ");
+            if (`attributeQuery -exists -node $shape $f[0]`)
+                deleteAttr ($shape + "." + $f[0]);
+        }
+}
+
+global proc bvCameraSettingsMenu(string $parent)
+{
+    menuItem -label "Camera Settings" -subMenu true -tearOff true -parent $parent;
+        menuItem -label "Add Exposure / Lens Attributes to Camera" -command "bvAddCameraAttributes"
+            -annotation "Selected camera(s), or the active viewport's camera";
+        menuItem -label "Remove Them (use Render Settings)" -command "bvRemoveCameraAttributes";
+    setParent -menu ..;
+}

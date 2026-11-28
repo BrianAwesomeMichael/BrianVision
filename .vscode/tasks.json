@@ -1,0 +1,31 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build",
+            "type": "process",
+            "command": "C:/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe",
+            "args": ["--build", "--preset", "release"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "Configure (after CMakeLists changes)",
+            "type": "process",
+            "command": "C:/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe",
+            "args": ["--preset", "vs2022"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": []
+        },
+        {
+            "label": "Maya smoke test (headless)",
+            "type": "process",
+            "command": "C:/Program Files/Autodesk/Maya2026/bin/mayapy.exe",
+            "args": ["tools/maya_smoke_test.py"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "dependsOn": "Build",
+            "problemMatcher": []
+        }
+    ]
+}

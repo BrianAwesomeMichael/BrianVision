@@ -1,0 +1,85 @@
+// Attribute Editor layout for bvStandardMaterial: Redshift Standard Material's layout and names.
+// Greyed-out settings aren't used by the renderer yet (see bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvStandardMaterialTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+
+    editorTemplate -beginLayout "Base Properties" -collapse false;
+        editorTemplate -beginLayout "Base" -collapse false;
+            bvAEAdd("base_color base_color_weight diffuse_model diffuse_roughness metalness");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Reflection" -collapse false;
+            bvAEAdd("refl_color refl_weight refl_roughness refl_ior refl_aniso refl_aniso_rotation refl_samples");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Transmission" -collapse false;
+            bvAEAdd("refr_color refr_weight refr_roughness refr_samples ss_depth ss_scatter_color ss_phase "
+                  + "ss_samples refr_abbe");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Subsurface" -collapse true;
+            bvAEAdd("ms_color ms_amount ms_radius ms_radius_scale ms_phase ms_mode ms_samples ms_include_mode");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Sheen" -collapse true;
+            bvAEAdd("sheen_color sheen_weight sheen_roughness sheen_samples");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Thin Film" -collapse true;
+            bvAEAdd("thinfilm_ior thinfilm_thickness");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Coat" -collapse false;
+            bvAEAdd("coat_color coat_weight coat_roughness coat_ior coat_aniso coat_aniso_rotation coat_samples");
+            editorTemplate -callCustom "bvAEBumpInputNew" "bvAEBumpInputReplace" "coat_bump_input";
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Emission" -collapse false;
+            bvAEAdd("emission_color emission_weight");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Geometry" -collapse false;
+            bvAEAdd("opacity_color refr_thin_walled");
+            editorTemplate -callCustom "bvAEBumpInputNew" "bvAEBumpInputReplace" "bump_input";
+            bvAEAdd("overall_color overallAffectsEmission");
+        editorTemplate -endLayout;
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Redshift Match" -collapse true;
+        bvAEAdd("rs_match_refraction rs_match_metalness rs_coat_reflection_tint rs_beckmann rs_classic_sss");
+        editorTemplate -callCustom "bvAENote \"Redshift Glass Brightness: light through glass isn't reduced by what the surface reflects (Redshift's glass is a little brighter than physics). Redshift Metalness: the reflection weight doesn't dim metals (as Redshift's Metalness mode). On automatically for Redshift materials; tick them here for converted scenes that should keep their Redshift look.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Optimizations" -collapse true;
+        bvAEAdd("depth_override");
+        editorTemplate -beginLayout "Reflection" -collapse false;
+            bvAEAdd("refl_depth refl_enablecutoff refl_cutoff");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Transmission" -collapse false;
+            bvAEAdd("refr_depth refr_enablecutoff refr_cutoff");
+        editorTemplate -endLayout;
+        bvAEAdd("combined_depth");
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Advanced" -collapse true;
+        editorTemplate -beginLayout "Diffuse" -collapse false;
+            bvAEAdd("diffuse_direct diffuse_indirect");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Reflection" -collapse false;
+            bvAEAdd("refl_direct refl_indirect refl_isGlossiness refl_endmode");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Transmission" -collapse false;
+            bvAEAdd("shadow_affected_by_fresnel_mode shadow_opacity refr_isGlossiness affects_alpha block_volumes");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Sheen" -collapse false;
+            bvAEAdd("sheen_direct sheen_indirect sheen_isGlossiness");
+        editorTemplate -endLayout;
+        editorTemplate -beginLayout "Coat" -collapse false;
+            bvAEAdd("coat_direct coat_indirect coat_isGlossiness");
+        editorTemplate -endLayout;
+        bvAEAdd("refl_enableMultiScatterComp");
+        editorTemplate -beginLayout "Anisotropy" -collapse false;
+            bvAEAdd("anisotropy_orientation uvSet");
+        editorTemplate -endLayout;
+    editorTemplate -endLayout;
+
+    editorTemplate -suppress "outColor";
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

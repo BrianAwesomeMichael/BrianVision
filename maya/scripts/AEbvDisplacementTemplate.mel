@@ -1,0 +1,19 @@
+// Attribute Editor layout for bvDisplacement (Redshift Displacement's names). Greyed out: not used yet.
+
+global proc AEbvDisplacementTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Height displacement: plug a texture into Displacement Map and this node into the shading group's Displacement Mat. Objects need subdivision for detail (smooth mesh preview, or a BrianVision / Redshift / Arnold subdivision setting). Value remapped from Old Range to New Range, times Scale, in cm.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Displacement" -collapse false;
+        bvAEAdd("texMap scale map_encoding space_type vertexSet");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Remap" -collapse false;
+        bvAEAdd("oldrange_min oldrange_max newrange_min newrange_max");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

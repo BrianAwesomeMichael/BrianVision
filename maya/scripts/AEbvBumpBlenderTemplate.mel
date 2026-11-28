@@ -1,0 +1,17 @@
+// Attribute Editor layout for bvBumpBlender (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvBumpBlenderTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Adds bump maps together (Redshift's Bump Blender): the base plus up to three more, each with a weight. Plug bump2d / Bump Map / Normal Map nodes in. Only one normal map counts.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Bump Blender" -collapse false;
+        bvAEAdd("baseInput - bumpInput0 bumpWeight0 bumpInput1 bumpWeight1 bumpInput2 bumpWeight2 - additive");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

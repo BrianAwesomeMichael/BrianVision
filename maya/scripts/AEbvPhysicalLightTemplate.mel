@@ -1,0 +1,36 @@
+// Attribute Editor layout for bvPhysicalLight: Redshift Physical Light's layout and names.
+// Greyed-out settings aren't used by the renderer yet, or don't apply to this light type.
+
+global proc AEbvPhysicalLightTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+
+    bvAEAdd("on lightType");
+
+    editorTemplate -beginLayout "Intensity" -collapse false;
+        bvAEAdd("intensity exposure unitsType lumensperwatt decayType falloffStart falloffStop");
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Color" -collapse false;
+        bvAEAdd("colorMode color temperature");
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Shape" -collapse false;
+        bvAEAdd("areaShape areaShapeObject areaSpread areaBlocksRays areaVisibleInRender areaBidirectional normalize "
+              + "areaSamples");
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Spot" -collapse false;
+        bvAEAdd("spotConeAngle spotConeFalloffAngle spotConeFalloffCurve");
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Opacity" -collapse true;
+        bvAEAdd("opacity");
+    editorTemplate -endLayout;
+
+    bvAELightCommon($nodeName, 0);
+
+    AElocatorCommon $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

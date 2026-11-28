@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- BrianVision Standard Material: a glossy ball. Source for render_/out_ PNGs (tools/make_icons.py). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="body" cx="24" cy="22" r="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#9FF3E6"/>
+      <stop offset="0.35" stop-color="#2EC4B6"/>
+      <stop offset="0.8" stop-color="#0E5A73"/>
+      <stop offset="1" stop-color="#0A2E44"/>
+    </radialGradient>
+    <radialGradient id="glint" cx="22" cy="19" r="9" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="1" stop-color="#FF8A5B" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+  <circle cx="32" cy="32" r="27" fill="url(#body)"/>
+  <!-- warm subsurface-style rim at the bottom edge -->
+  <path d="M 8.5 40 A 27 27 0 0 0 55.5 40 A 25 22 0 0 1 8.5 40 Z" fill="url(#rim)" opacity="0.8"/>
+  <circle cx="22" cy="19" r="9" fill="url(#glint)"/>
+  <circle cx="32" cy="32" r="27" fill="none" stroke="#06202F" stroke-width="2"/>
+</svg>

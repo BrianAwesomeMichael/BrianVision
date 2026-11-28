@@ -1,0 +1,20 @@
+// Attribute Editor layout for bvNormalMap (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvNormalMapTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Tangent-space normal map (Redshift's Normal Map node). Plug its output into a material's Bump Input. Green-up (OpenGL) maps; tick Flip Y for DirectX maps.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Normal Map" -collapse false;
+        bvAEAdd("tex0 flipY scale repeats");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Advanced" -collapse false;
+        bvAEAdd("uvSet unbiasedNormalMap eccmax alt_x alt_y wrapU wrapV min_uv max_uv");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

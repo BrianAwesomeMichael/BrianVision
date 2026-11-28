@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- BrianVision Dome Light: a sky dome over the ground with a small sun. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3A8DDE"/>
+      <stop offset="1" stop-color="#BFE6FF"/>
+    </linearGradient>
+  </defs>
+  <path d="M 6 46 A 26 26 0 0 1 58 46 Z" fill="url(#sky)" stroke="#0A2E44" stroke-width="2.5" stroke-linejoin="round"/>
+  <!-- latitude and longitude lines -->
+  <g fill="none" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1.6">
+    <path d="M 13 33 Q 32 27 51 33"/>
+    <path d="M 21 24 Q 32 21 43 24"/>
+    <path d="M 32 20 L 32 46"/>
+    <path d="M 22 46 Q 22 28 32 20"/>
+    <path d="M 42 46 Q 42 28 32 20"/>
+  </g>
+  <circle cx="45" cy="17" r="7.5" fill="#FFD23F" stroke="#B07A00" stroke-width="1.5"/>
+  <rect x="3" y="46" width="58" height="5" rx="2" fill="#2EC4B6" stroke="#0A2E44" stroke-width="1.5"/>
+</svg>

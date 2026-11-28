@@ -1,0 +1,39 @@
+{
+    // F5 "Debug in Maya 2026": builds, starts Maya with BrianVision loaded from the build folder
+    // (nothing installed needed), with the debugger attached. Stop (Shift+F5) ends that Maya.
+    // Needs the "C/C++" extension (ms-vscode.cpptools) for the cppvsdbg debugger.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug in Maya 2026",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "C:/Program Files/Autodesk/Maya2026/bin/maya.exe",
+            "args": ["-command", "loadPlugin BrianVision; bvMakeCurrentRenderer;"],
+            "cwd": "C:/Program Files/Autodesk/Maya2026/bin",
+            "environment": [
+                { "name": "MAYA_MODULE_PATH", "value": "C:/build/BrianVision/maya;${env:MAYA_MODULE_PATH}" }
+            ],
+            "preLaunchTask": "Build",
+            "console": "newExternalWindow",
+            "symbolSearchPath": "C:/build/BrianVision/maya/BrianVision/plug-ins"
+        },
+        {
+            "name": "Attach to running Maya",
+            "type": "cppvsdbg",
+            "request": "attach",
+            "processId": "${command:pickProcess}",
+            "symbolSearchPath": "C:/build/BrianVision/maya/BrianVision/plug-ins"
+        },
+        {
+            "name": "bvrender: textures scene",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "C:/build/BrianVision/RelWithDebInfo/bvrender.exe",
+            "args": ["--scene", "textures", "--spp", "256", "--out", "renders/textures.exr"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "Build",
+            "console": "integratedTerminal"
+        }
+    ]
+}

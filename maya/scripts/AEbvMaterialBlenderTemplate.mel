@@ -1,0 +1,35 @@
+// Attribute Editor layout for bvMaterialBlender (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvMaterialBlenderTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Layers materials (Redshift's Material Blender): plug the base material into Base and others into the Layer slots; each layer shows where its Blend mask is white. Masks can be textures.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Base" -collapse false;
+        bvAEAdd("baseColor");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 1" -collapse false;
+        bvAEAdd("layerColor1 blendColor1 additiveMode1");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 2" -collapse false;
+        bvAEAdd("layerColor2 blendColor2 additiveMode2");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 3" -collapse false;
+        bvAEAdd("layerColor3 blendColor3 additiveMode3");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 4" -collapse false;
+        bvAEAdd("layerColor4 blendColor4 additiveMode4");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 5" -collapse false;
+        bvAEAdd("layerColor5 blendColor5 additiveMode5");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Layer 6" -collapse false;
+        bvAEAdd("layerColor6 blendColor6 additiveMode6");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

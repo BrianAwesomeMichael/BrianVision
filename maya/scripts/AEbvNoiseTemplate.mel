@@ -1,0 +1,26 @@
+// Attribute Editor layout for bvNoise (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvNoiseTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Noise (Redshift's Noise node). Drawn with BrianVision's own noise functions: compare with Redshift renders before relying on the exact look.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Colors" -collapse false;
+        bvAEAdd("color1 color2 color_invert range_min range_max range_bias");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Noise" -collapse false;
+        bvAEAdd("noise_type noise_complexity noise_gain noise_scale distort distort_scale");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Time" -collapse false;
+        bvAEAdd("time_source time_constant time");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Coordinates" -collapse false;
+        bvAEAdd("coord_source vertexSet coord_scale_global coord_scale coord_offset");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

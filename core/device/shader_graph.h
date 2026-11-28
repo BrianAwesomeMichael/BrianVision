@@ -1,0 +1,1187 @@
+#pragma once
+
+// Runs shader-node graphs on the GPU (see bv/shader_ops.h for the ops and their settings).
+//
+// The renderer turns the nodes feeding each material input into a list of ops; at a hit the list
+// runs top to bottom, each op reading its inputs from registers (or its own values) and writing
+// one RGBA result. The last op's result is the input's value.
+//
+// Include after `params` is declared and after textures.h.
+
+#include "textures.h"
+
+namespace bv
+{
+
+// What the nodes can see of the surface being shaded.
+struct ShadeCtx
+{
+    float3 P;          // world position (cm)
+    float3 Po;         // object-space position
+    float3 N;          // shading normal (world), facing the viewer
+    float3 No;         // shading normal in object space (not faced)
+    float3 V;          // towards the viewer (world)
+    float3 dpdu, dpdv; // world surface directions along u and v (bump steps)
+    float3 dpduObj, dpdvObj;
+    float2 uv;
+    float2 bary;       // triangles: barycentrics of the hit
+    uint32_t prim;     // triangle / sphere index in its geometry
+    uint32_t instance;
+    const HitGroupData* geom;
+    uint32_t seed;     // random numbers for the ray-tracing nodes
+    uint32_t bounce;   // 0 = seen by the camera
+    uint32_t lobe;     // what the ray before came from: 0 matte, 1 reflection, 2 refraction
+    float rayLength;   // distance the ray travelled to the hit
+    float uvFootprint = 0.0f; // the ray's footprint at the hit, in uv units (texture mip level; 0 = sharpest)
+    bool front;
+};
+
+// The ray footprint (cone width in cm at the hit) in uv units of the surface: uv per cm from how
+// far the surface moves per unit of u and v.
+__device__ __forceinline__ float uvFootprintOf(float coneWidth, float3 dpdu, float3 dpdv)
+{
+    const float3 c = cross(dpdu, dpdv);
+    const float area = sqrtf(dot(c, c)); // cm^2 per uv^2
+    return area > 1e-20f ? coneWidth * rsqrtf(area) : 0.0f;
+}
+
+// A shading context's texture footprint per Render Settings > Texture Sampling, at camera hits
+// (later bounces always as Anisotropic):
+//  0 Anisotropic: the ray cone's width across the ray (= the short side of its footprint on a
+//    surface seen at a slant): sharp at a slant; the samples within a pixel do the rest. (Hardware
+//    anisotropic filtering on top was tried 2026-11-26: it only blurred further, no less noise.)
+//  1 Trilinear: the long side (width / cos of the angle, at most 16x): blurrier at a slant.
+//  2 Bilinear: always the sharpest level.
+__device__ __forceinline__ void setFootprint(ShadeCtx& ctx, float coneWidth, float3 dpdu, float3 dpdv, float3 dir,
+                                             float3 ng, uint32_t bounce)
+{
+    const uint32_t mode = bounce == 0 ? params.textureSampling : 0u;
+    if (mode == 2)
+    {
+        ctx.uvFootprint = 0.0f;
+        return;
+    }
+    ctx.uvFootprint = uvFootprintOf(coneWidth, dpdu, dpdv);
+    if (mode == 1)
+        ctx.uvFootprint /= fmaxf(fabsf(dot(dir, ng)), 1.0f / 16.0f);
+}
+
+// Distance to the nearest surface along a ray, or -1 if nothing within tMax (pathtracer.cu).
+
+// The nearest surface along a ray: distance (-1 if none), position, smoothed normal, instance (pathtracer.cu).
+__device__ float traceSurface(float3 origin, float3 dir, float tMax, float time, float3& position, float3& normal,
+                              uint32_t& instance);
+// Whether anything is within tMax along a ray (cheaper: stops at the first surface found).
+__device__ bool traceBlocked(float3 origin, float3 dir, float tMax, float time);
+
+// Ray lengths for ambient occlusion with a fall-off: a blocker at distance d should count
+// (1 - d / maxD)^falloff. A visibility ray of random length T, with P(T > d) equal to that,
+// counts it exactly that often on average, so cheap yes/no rays give the same result.
+__device__ __forceinline__ float aoRayLength(float maxD, float falloff, float u)
+{
+    if (!(maxD > 0.0f))
+        return 1e16f;
+    if (falloff <= 0.0f)
+        return maxD;
+    return maxD * (1.0f - powf(1.0f - u, 1.0f / falloff));
+}
+
+// --- helpers -------------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t sgHash(uint32_t v)
+{
+    const uint32_t state = v * 747796405u + 2891336453u;
+    const uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+__device__ __forceinline__ float sgRand(uint32_t& s)
+{
+    s = sgHash(s);
+    return (s >> 8) * (1.0f / 16777216.0f);
+}
+__device__ __forceinline__ uint32_t hash3i(int x, int y, int z, uint32_t seed)
+{
+    return sgHash(uint32_t(x) * 73856093u ^ sgHash(uint32_t(y) * 19349663u ^ sgHash(uint32_t(z) * 83492791u ^ seed)));
+}
+
+__device__ __forceinline__ float4 f4(float v) { return make_float4(v, v, v, v); }
+__device__ __forceinline__ float4 f4(float3 c, float a) { return make_float4(c.x, c.y, c.z, a); }
+__device__ __forceinline__ float3 rgb(float4 v) { return f3(v.x, v.y, v.z); }
+__device__ __forceinline__ float lum(float3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+__device__ __forceinline__ float fracf(float v) { return v - floorf(v); }
+__device__ __forceinline__ float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+__device__ __forceinline__ float3 mul3(float3 a, float3 b) { return f3(a.x * b.x, a.y * b.y, a.z * b.z); }
+__device__ __forceinline__ float3 min3(float3 a, float3 b) { return f3(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z)); }
+__device__ __forceinline__ float3 max3(float3 a, float3 b) { return f3(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z)); }
+__device__ __forceinline__ float smooth01(float t) { return t * t * (3.0f - 2.0f * t); }
+
+// Maya's place2dTexture: repeat and offset first, then Rotate UV about the tile's centre
+// (order and direction measured against Maya's own sampler). `turns` = rotation / 360 degrees.
+__device__ __forceinline__ float2 placeUv(float2 uv, float repeatU, float repeatV, float offsetU, float offsetV, float turns)
+{
+    uv = make_float2(uv.x * repeatU + offsetU, uv.y * repeatV + offsetV);
+    if (turns != 0.0f)
+    {
+        const float c = cospif(2.0f * turns), s = sinpif(2.0f * turns);
+        const float u = uv.x - 0.5f, v = uv.y - 0.5f;
+        uv = make_float2(c * u - s * v + 0.5f, s * u + c * v + 0.5f);
+    }
+    return uv;
+}
+
+// Schlick's bias: 0.5 = unchanged, lower pushes values down, higher up.
+__device__ __forceinline__ float biasCurve(float v, float b)
+{
+    b = fminf(fmaxf(b, 1e-4f), 1.0f - 1e-4f);
+    return v / ((1.0f / b - 2.0f) * (1.0f - v) + 1.0f);
+}
+
+__device__ float3 rgbToHsv(float3 c)
+{
+    const float mx = fmaxf(c.x, fmaxf(c.y, c.z)), mn = fminf(c.x, fminf(c.y, c.z));
+    const float d = mx - mn;
+    float h = 0.0f;
+    if (d > 1e-8f)
+    {
+        if (mx == c.x)
+            h = (c.y - c.z) / d;
+        else if (mx == c.y)
+            h = 2.0f + (c.z - c.x) / d;
+        else
+            h = 4.0f + (c.x - c.y) / d;
+        h = fracf(h / 6.0f);
+    }
+    return f3(h, mx > 1e-8f ? d / mx : 0.0f, mx);
+}
+
+__device__ float3 hsvToRgb(float3 hsv)
+{
+    const float h = fracf(hsv.x) * 6.0f, s = fminf(fmaxf(hsv.y, 0.0f), 1.0f), v = hsv.z;
+    const int i = int(floorf(h)) % 6;
+    const float f = h - floorf(h);
+    const float p = v * (1.0f - s), q = v * (1.0f - s * f), t = v * (1.0f - s * (1.0f - f));
+    switch (i)
+    {
+    case 0: return f3(v, t, p);
+    case 1: return f3(q, v, p);
+    case 2: return f3(p, v, t);
+    case 3: return f3(p, q, v);
+    case 4: return f3(t, p, v);
+    default: return f3(v, p, q);
+    }
+}
+
+// --- noise -----------------------------------------------------------------------------------
+
+__device__ __forceinline__ float gradDot(uint32_t h, float x, float y, float z)
+{
+    // 12 cube-edge directions (Perlin's improved noise).
+    switch (h % 12u)
+    {
+    case 0: return x + y;
+    case 1: return -x + y;
+    case 2: return x - y;
+    case 3: return -x - y;
+    case 4: return x + z;
+    case 5: return -x + z;
+    case 6: return x - z;
+    case 7: return -x - z;
+    case 8: return y + z;
+    case 9: return -y + z;
+    case 10: return y - z;
+    default: return -y - z;
+    }
+}
+
+__device__ __forceinline__ float fade(float t) { return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); }
+
+// Gradient noise, about -1..1.
+__device__ float perlin(float3 p, uint32_t seed)
+{
+    const float fx = floorf(p.x), fy = floorf(p.y), fz = floorf(p.z);
+    const int ix = int(fx), iy = int(fy), iz = int(fz);
+    const float x = p.x - fx, y = p.y - fy, z = p.z - fz;
+    const float u = fade(x), v = fade(y), w = fade(z);
+    const float n000 = gradDot(hash3i(ix, iy, iz, seed), x, y, z);
+    const float n100 = gradDot(hash3i(ix + 1, iy, iz, seed), x - 1, y, z);
+    const float n010 = gradDot(hash3i(ix, iy + 1, iz, seed), x, y - 1, z);
+    const float n110 = gradDot(hash3i(ix + 1, iy + 1, iz, seed), x - 1, y - 1, z);
+    const float n001 = gradDot(hash3i(ix, iy, iz + 1, seed), x, y, z - 1);
+    const float n101 = gradDot(hash3i(ix + 1, iy, iz + 1, seed), x - 1, y, z - 1);
+    const float n011 = gradDot(hash3i(ix, iy + 1, iz + 1, seed), x, y - 1, z - 1);
+    const float n111 = gradDot(hash3i(ix + 1, iy + 1, iz + 1, seed), x - 1, y - 1, z - 1);
+    return lerpf(lerpf(lerpf(n000, n100, u), lerpf(n010, n110, u), v), lerpf(lerpf(n001, n101, u), lerpf(n011, n111, u), v),
+                 w);
+}
+
+// Cellular noise: distances to the nearest (f1) and second nearest (f2) random point.
+__device__ void worley(float3 p, uint32_t seed, float& f1, float& f2)
+{
+    const int ix = int(floorf(p.x)), iy = int(floorf(p.y)), iz = int(floorf(p.z));
+    f1 = f2 = 1e9f;
+    for (int dz = -1; dz <= 1; ++dz)
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                uint32_t h = hash3i(ix + dx, iy + dy, iz + dz, seed);
+                const float3 c = f3(float(ix + dx) + sgRand(h), float(iy + dy) + sgRand(h), float(iz + dz) + sgRand(h));
+                const float3 d = c - p;
+                const float dist = sqrtf(dot(d, d));
+                if (dist < f1)
+                {
+                    f2 = f1;
+                    f1 = dist;
+                }
+                else if (dist < f2)
+                    f2 = dist;
+            }
+}
+
+// A noise value in 0..1 at p.
+__device__ float noiseValue(uint32_t type, float3 p, int octaves, float gain, float lacunarity, uint32_t seed)
+{
+    octaves = max(1, min(octaves, 12));
+    if (type == NoiseCell || type == NoiseVoronoiEdges)
+    {
+        float sum = 0.0f, amp = 1.0f, norm = 0.0f;
+        for (int o = 0; o < octaves; ++o)
+        {
+            float f1, f2;
+            worley(p, seed + uint32_t(o) * 131u, f1, f2);
+            sum += amp * (type == NoiseCell ? fminf(f1, 1.0f) : fminf(f2 - f1, 1.0f));
+            norm += amp;
+            amp *= gain;
+            p = p * lacunarity;
+        }
+        return sum / norm;
+    }
+    float sum = 0.0f, amp = 1.0f, norm = 0.0f, weight = 1.0f;
+    for (int o = 0; o < octaves; ++o)
+    {
+        const float n = perlin(p, seed + uint32_t(o) * 131u);
+        if (type == NoiseTurbulence)
+            sum += amp * fabsf(n);
+        else if (type == NoiseRidged)
+        {
+            float r = 1.0f - fabsf(n);
+            r *= r * weight;
+            weight = fminf(fmaxf(r * 2.0f, 0.0f), 1.0f);
+            sum += amp * r;
+        }
+        else
+            sum += amp * n;
+        norm += amp;
+        amp *= gain;
+        p = p * lacunarity;
+    }
+    sum /= norm;
+    if (type == NoiseFractal)
+        return fminf(fmaxf(0.5f + 0.5f * sum * 1.4f, 0.0f), 1.0f);
+    return fminf(fmaxf(sum * (type == NoiseTurbulence ? 1.6f : 1.0f), 0.0f), 1.0f);
+}
+
+// --- ramps and curves --------------------------------------------------------------------------
+
+__device__ __forceinline__ float interpT(float t, uint32_t mode)
+{
+    switch (mode)
+    {
+    case 0: return 0.0f;                        // none (step)
+    case 2: return t * t;                       // exponential up
+    case 3: return 1.0f - (1.0f - t) * (1.0f - t); // exponential down
+    case 4:
+    case 5: return smooth01(t);                 // smooth, bump
+    default: return t;                          // linear, spike
+    }
+}
+
+// Maya ramp keys: (position, r, g, b) x count, sorted by position.
+__device__ float3 rampColor(const float* keys, int count, float t, uint32_t interp)
+{
+    if (count <= 0)
+        return f3(0.0f);
+    if (t <= keys[0])
+        return f3(keys[1], keys[2], keys[3]);
+    for (int k = 0; k + 1 < count; ++k)
+    {
+        const float* a = keys + k * 4;
+        const float* b = a + 4;
+        if (t < b[0])
+        {
+            const float span = fmaxf(b[0] - a[0], 1e-8f);
+            const float s = interpT((t - a[0]) / span, interp);
+            return lerp3(f3(a[1], a[2], a[3]), f3(b[1], b[2], b[3]), s);
+        }
+    }
+    const float* last = keys + (count - 1) * 4;
+    return f3(last[1], last[2], last[3]);
+}
+
+// Maya remap curves: (position, value..., interp) with `width` floats per key, `channels` values.
+// Per-key interpolation (Maya: 0 none, 1 linear, 2 smooth, 3 spline).
+__device__ float3 curveValue(const float* keys, int count, int channels, float t)
+{
+    const int width = channels + 2;
+    if (count <= 0)
+        return f3(0.0f);
+    auto val = [&](const float* k) {
+        return channels == 1 ? f3(k[1]) : f3(k[1], k[2], k[3]);
+    };
+    if (t <= keys[0])
+        return val(keys);
+    for (int k = 0; k + 1 < count; ++k)
+    {
+        const float* a = keys + k * width;
+        const float* b = a + width;
+        if (t < b[0])
+        {
+            const float s = (t - a[0]) / fmaxf(b[0] - a[0], 1e-8f);
+            const int mode = int(a[width - 1]);
+            const float w = mode == 0 ? 0.0f : (mode >= 2 ? smooth01(s) : s);
+            return lerp3(val(a), val(b), w);
+        }
+    }
+    return val(keys + (count - 1) * width);
+}
+
+// --- blending ------------------------------------------------------------------------------------
+
+__device__ float3 blendColours(float3 a, float3 b, uint32_t mode)
+{
+    switch (mode)
+    {
+    case BlendAverage: return (a + b) * 0.5f;
+    case BlendAdd: return a + b;
+    case BlendSubtract: return a - b;
+    case BlendMultiply: return mul3(a, b);
+    case BlendDifference: return f3(fabsf(a.x - b.x), fabsf(a.y - b.y), fabsf(a.z - b.z));
+    case BlendLighten: return max3(a, b);
+    case BlendDarken: return min3(a, b);
+    case BlendScreen: return f3(1.0f) - mul3(f3(1.0f) - a, f3(1.0f) - b);
+    case BlendOverlay:
+    case BlendHardlight:
+    {
+        const float3 base = mode == BlendOverlay ? a : b, top = mode == BlendOverlay ? b : a;
+        auto ch = [](float x, float y) { return x < 0.5f ? 2.0f * x * y : 1.0f - 2.0f * (1.0f - x) * (1.0f - y); };
+        return f3(ch(base.x, top.x), ch(base.y, top.y), ch(base.z, top.z));
+    }
+    case BlendSoftlight:
+    {
+        auto ch = [](float x, float y) { return (1.0f - 2.0f * y) * x * x + 2.0f * y * x; };
+        return f3(ch(a.x, b.x), ch(a.y, b.y), ch(a.z, b.z));
+    }
+    case BlendBurn:
+    {
+        auto ch = [](float x, float y) { return y <= 0.0f ? 0.0f : fmaxf(0.0f, 1.0f - (1.0f - x) / y); };
+        return f3(ch(a.x, b.x), ch(a.y, b.y), ch(a.z, b.z));
+    }
+    case BlendDodge:
+    {
+        auto ch = [](float x, float y) { return y >= 1.0f ? 1.0f : fminf(1.0f, x / (1.0f - y)); };
+        return f3(ch(a.x, b.x), ch(a.y, b.y), ch(a.z, b.z));
+    }
+    case BlendExclusion: return a + b - mul3(a, b) * 2.0f;
+    case BlendDivide:
+        return f3(b.x != 0.0f ? a.x / b.x : 0.0f, b.y != 0.0f ? a.y / b.y : 0.0f, b.z != 0.0f ? a.z / b.z : 0.0f);
+    case BlendSaturate: return mul3(a, f3(1.0f) + b);
+    case BlendDesaturate: return mul3(a, f3(1.0f) - b);
+    case BlendIlluminate: return mul3(a, b * 2.0f);
+    default: return b; // normal, replace
+    }
+}
+
+// --- surface helpers --------------------------------------------------------------------------
+
+__device__ __forceinline__ float fresnelConductor(float cosi, float eta, float k)
+{
+    const float c2 = cosi * cosi;
+    const float ek = eta * eta + k * k;
+    const float rs = (ek - 2.0f * eta * cosi + c2) / (ek + 2.0f * eta * cosi + c2);
+    const float rp = (ek * c2 - 2.0f * eta * cosi + 1.0f) / (ek * c2 + 2.0f * eta * cosi + 1.0f);
+    return 0.5f * (rs + rp);
+}
+
+// Value of a vertex / particle / object attribute (slot), or false if this object doesn't have it.
+__device__ bool attributeValue(const ShadeCtx& ctx, int slot, float4& out)
+{
+    if (slot < 0 || slot >= int(kMaxAttributes))
+        return false;
+    if (ctx.geom && ctx.geom->attributes[slot])
+    {
+        const float4* a = ctx.geom->attributes[slot];
+        if (ctx.geom->type != GeomType::Triangles) // per sphere / per curve segment
+            out = a[ctx.prim];
+        else
+        {
+            const uint3 tri = ctx.geom->indices[ctx.prim];
+            const float w0 = 1.0f - ctx.bary.x - ctx.bary.y;
+            const float4 x = a[tri.x], y = a[tri.y], z = a[tri.z];
+            out = make_float4(x.x * w0 + y.x * ctx.bary.x + z.x * ctx.bary.y, x.y * w0 + y.y * ctx.bary.x + z.y * ctx.bary.y,
+                              x.z * w0 + y.z * ctx.bary.x + z.z * ctx.bary.y, x.w * w0 + y.w * ctx.bary.x + z.w * ctx.bary.y);
+        }
+        return true;
+    }
+    if (params.instanceAttributes)
+    {
+        const float4 v = params.instanceAttributes[size_t(ctx.instance) * kMaxAttributes + slot];
+        if (!isnan(v.x))
+        {
+            out = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Rotation by angles (turns) about X, then Y, then Z.
+__device__ float3 rotateXYZ(float3 p, float rx, float ry, float rz)
+{
+    if (rx != 0.0f)
+    {
+        const float c = cospif(2.0f * rx), s = sinpif(2.0f * rx);
+        p = f3(p.x, c * p.y - s * p.z, s * p.y + c * p.z);
+    }
+    if (ry != 0.0f)
+    {
+        const float c = cospif(2.0f * ry), s = sinpif(2.0f * ry);
+        p = f3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+    }
+    if (rz != 0.0f)
+    {
+        const float c = cospif(2.0f * rz), s = sinpif(2.0f * rz);
+        p = f3(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
+    }
+    return p;
+}
+
+// --- the interpreter ----------------------------------------------------------------------------
+
+// A graph being run. Runs can pause: ops that trace rays (ambient occlusion, curvature) ask the
+// caller to trace one ray (needTrace), and continue from the same op with the answer. Tracing
+// isn't allowed inside the callable program that runs the graph.
+constexpr uint32_t kTraceDistance = 1u; // answer = distance to the nearest surface, -1 = none
+constexpr uint32_t kTraceBlocked = 2u;  // answer = 1 if anything is within tMax, -1 if not
+constexpr uint32_t kTraceSurface = 3u;  // as kTraceDistance; then origin / dir / tMax = hit point, normal, instance
+
+struct GraphState
+{
+    ShadeCtx ctx;      // uv changes inside tri-planar projections
+    float2 uv0;        // the surface's own uv
+    float4 reg[kShaderRegisters];
+    float4 result;
+    int32_t start;
+    uint32_t length;
+    uint32_t pc;       // op to run next
+    uint32_t canTrace; // 0: tracing ops give their unblocked value (shadow rays' any-hit)
+    uint32_t needTrace;
+    uint32_t ray;      // rays traced so far by the current op
+    float accum;       // what those rays found
+    float answer;      // distance the last ray travelled, -1 = nothing hit
+    // The ray to trace; after a kTraceSurface trace: origin = where it hit, dir = that surface's normal,
+    // tMax = its instance (as bits). (Kept to this size: the shadow rays' any-hit programs carry this
+    // state too, and 40 more bytes cost every render 2.5%; measured 2026-11-26.)
+    float3 origin, dir;
+    float tMax;
+    // Occlusion without tracing here: 1 = assume the ray is clear, 2 = assume it's blocked; the
+    // ray to test is handed back (probe...). 0 = trace (through the caller) as usual.
+    uint32_t aoAssume;
+    uint32_t probeSet;
+    float3 probeOrigin, probeDir;
+    float probeTMax;
+};
+
+// The ambient-occlusion ray a hit's node graphs share (see GraphState::aoAssume).
+struct AoProbe
+{
+    uint32_t set;
+    float3 origin, dir;
+    float tMax;
+};
+
+} // namespace bv
+
+// Runs a graph (as an OptiX direct callable: one compiled copy, however many places call it).
+extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
+{
+    using namespace bv;
+    GraphState& st = *stp;
+    ShadeCtx& ctx = st.ctx;
+    float4* reg = st.reg;
+    st.needTrace = 0;
+    for (uint32_t k = st.pc; k < st.length; ++k)
+    {
+        const GpuShaderOp& op = params.shaderOps[st.start + k];
+        auto in = [&](int j) -> float4 {
+            if (op.in[j] == 0xff)
+                return op.c[j];
+            const float4 v = reg[op.in[j]];
+            switch (op.comp[j])
+            {
+            case 1: return f4(v.x);
+            case 2: return f4(v.y);
+            case 3: return f4(v.z);
+            case 4: return f4(v.w);
+            default: return v;
+            }
+        };
+        float4 r = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        switch (op.op)
+        {
+        case OpFile:
+        {
+            const float2 uv = placeUv(ctx.uv, op.f[0], op.f[1], op.f[2], op.f[3], op.f[4]);
+            if (op.i[0] < 0)
+            {
+                r = in(2);
+                break;
+            }
+            float4 t = fetchTexture(op.i[0], uv, ctx.uvFootprint * fmaxf(fabsf(op.f[0]), fabsf(op.f[1])));
+            if (op.i[1])
+                t.w = lum(rgb(t));
+            float3 c = rgb(t);
+            if (op.f[5] != 0.0f)
+                c = f3(1.0f) - c;
+            c = mul3(c, rgb(in(0))) + rgb(in(1));
+            r = f4(c, t.w * op.f[6] + op.f[7]);
+            break;
+        }
+        case OpChecker:
+        {
+            const float2 puv = placeUv(ctx.uv, op.f[1], op.f[2], op.f[3], op.f[4], op.f[5]);
+            const float u = puv.x, v = puv.y;
+            const bool odd = ((int(floorf(u * 2.0f)) + int(floorf(v * 2.0f))) & 1) != 0;
+            const float3 a = rgb(in(0)), b = rgb(in(1)), mid = (a + b) * 0.5f;
+            r = f4(lerp3(mid, odd ? b : a, op.f[0]), 1.0f);
+            break;
+        }
+        case OpGrid:
+        {
+            // Coverage of lines centred on whole numbers, width w, over a box of width fw around x.
+            auto lines = [](float x, float w, float fw) {
+                auto integral = [w](float t) { const float s = t + 0.5f * w; return floorf(s) * w + fminf(fracf(s), w); };
+                if (fw < 1e-4f)
+                    return fracf(x + 0.5f * w) < w ? 1.0f : 0.0f;
+                return clamp01((integral(x + 0.5f * fw) - integral(x - 0.5f * fw)) / fw);
+            };
+            const float2 puv = placeUv(ctx.uv, op.f[1], op.f[2], op.f[3], op.f[4], op.f[7]);
+            const float u = puv.x, v = puv.y;
+            // Turned: either repeat can lie along either axis, so filter by the larger.
+            const float big = fmaxf(fabsf(op.f[1]), fabsf(op.f[2]));
+            const float lu = lines(u, op.f[5], ctx.uvFootprint * (op.f[7] != 0.0f ? big : fabsf(op.f[1])));
+            const float lv = lines(v, op.f[6], ctx.uvFootprint * (op.f[7] != 0.0f ? big : fabsf(op.f[2])));
+            const float m = 1.0f - (1.0f - lu) * (1.0f - lv);
+            const float3 a = rgb(in(0)), b = rgb(in(1)), mid = (a + b) * 0.5f;
+            const float3 c = lerp3(b, a, m);
+            r = f4(mid + (c - mid) * op.f[0], 0.5f + (m - 0.5f) * op.f[0]);
+            break;
+        }
+        case OpRamp:
+        {
+            float u = op.f[4] != 0.0f ? in(0).x : ctx.uv.x * op.f[0] + op.f[2];
+            float v = op.f[5] != 0.0f ? in(1).x : ctx.uv.y * op.f[1] + op.f[3];
+            u = fracf(u);
+            v = fracf(v);
+            float t;
+            switch (op.i[0])
+            {
+            case 1: t = u; break;
+            case 2: t = (u + v) * 0.5f; break;
+            case 3: t = atan2f(v - 0.5f, u - 0.5f) * (0.5f * kInvPi) + 0.5f; break;
+            case 4: t = sqrtf((u - 0.5f) * (u - 0.5f) + (v - 0.5f) * (v - 0.5f)) * 2.0f; break;
+            case 5: t = fmaxf(fabsf(u - 0.5f), fabsf(v - 0.5f)) * 2.0f; break;
+            case 6: t = u * v; break;
+            default: t = v; break;
+            }
+            r = f4(rampColor(params.shaderTable + op.i[2], op.i[3], t, uint32_t(op.i[1])), 1.0f);
+            break;
+        }
+        case OpRemapValue:
+        {
+            const float x = in(0).x;
+            const float t = (x - op.f[0]) / ((op.f[1] - op.f[0]) != 0.0f ? (op.f[1] - op.f[0]) : 1.0f);
+            const float value = curveValue(params.shaderTable + op.i[0], op.i[1], 1, t).x;
+            const float3 colour = curveValue(params.shaderTable + op.i[2], op.i[3], 3, t);
+            const float scale = op.f[3] - op.f[2];
+            r = f4(colour * scale + f3(op.f[2]), value * scale + op.f[2]);
+            break;
+        }
+        case OpRemapColor:
+        {
+            float3 c = rgb(in(0));
+            if (op.i[0])
+                c = rgbToHsv(c);
+            const float span = (op.f[1] - op.f[0]) != 0.0f ? (op.f[1] - op.f[0]) : 1.0f;
+            const int n0 = op.i[2] & 1023, n1 = (op.i[2] >> 10) & 1023, n2 = (op.i[2] >> 20) & 1023;
+            const float* t0 = params.shaderTable + op.i[1];
+            const float* t1 = t0 + n0 * 3;
+            const float* t2 = t1 + n1 * 3;
+            float3 o = f3(curveValue(t0, n0, 1, (c.x - op.f[0]) / span).x, curveValue(t1, n1, 1, (c.y - op.f[0]) / span).x,
+                          curveValue(t2, n2, 1, (c.z - op.f[0]) / span).x);
+            o = o * (op.f[3] - op.f[2]) + f3(op.f[2]);
+            if (op.i[0])
+                o = hsvToRgb(o);
+            r = f4(o, 1.0f);
+            break;
+        }
+        case OpBlend:
+        {
+            const float b = in(2).x;
+            const float4 a = in(0), c = in(1);
+            r = make_float4(lerpf(c.x, a.x, b), lerpf(c.y, a.y, b), lerpf(c.z, a.z, b), lerpf(c.w, a.w, b));
+            break;
+        }
+        case OpLayer:
+        {
+            const float4 below = in(0), layer = in(1);
+            float alpha = fminf(fmaxf(in(2).x, 0.0f), 1.0f);
+            if (op.i[0] == BlendReplace)
+                alpha = 1.0f;
+            const float3 mixed = blendColours(rgb(below), rgb(layer), uint32_t(op.i[0]));
+            r = f4(lerp3(rgb(below), mixed, alpha), alpha + below.w * (1.0f - alpha));
+            break;
+        }
+        case OpColorCorrect:
+        {
+            float3 c = max3(rgb(in(0)), f3(0.0f));
+            const float g = fmaxf(op.f[0], 1e-4f);
+            if (g != 1.0f)
+                c = f3(powf(c.x, 1.0f / g), powf(c.y, 1.0f / g), powf(c.z, 1.0f / g));
+            if (op.f[2] != 0.0f || op.f[3] != 1.0f)
+            {
+                float3 hsv = rgbToHsv(c);
+                hsv.x += op.f[2] / 360.0f;
+                hsv.y *= op.f[3];
+                c = hsvToRgb(hsv);
+            }
+            if (op.f[1] != 0.5f)
+                c = (c - f3(0.5f)) * (op.f[1] * 2.0f) + f3(0.5f);
+            c = max3(c, f3(0.0f)) * op.f[4];
+            r = f4(c, in(0).w);
+            break;
+        }
+        case OpMath:
+        {
+            const float4 a = in(0), b = in(1);
+            auto each = [&](float4 x, float4 y, auto fn) {
+                return make_float4(fn(x.x, y.x), fn(x.y, y.y), fn(x.z, y.z), fn(x.w, y.w));
+            };
+            switch (op.i[0])
+            {
+            case MathAdd: r = a + b + in(2) + in(3); break;
+            case MathSubtract: r = a - b - in(2) - in(3); break;
+            case MathMultiply: r = each(a, b, [](float x, float y) { return x * y; }); break;
+            case MathDivide: r = each(a, b, [](float x, float y) { return y != 0.0f ? x / y : 0.0f; }); break;
+            case MathPower:
+                r = each(a, b, [](float x, float y) { return x <= 0.0f && y != floorf(y) ? 0.0f : powf(x, y); });
+                break;
+            case MathAverage:
+            {
+                const int n = max(1, min(op.i[1], 4));
+                float4 s = a;
+                if (n > 1) s = s + b;
+                if (n > 2) s = s + in(2);
+                if (n > 3) s = s + in(3);
+                r = s * (1.0f / float(n));
+                break;
+            }
+            case MathReverse: r = f4(1.0f) - a; break;
+            case MathClamp:
+            {
+                const float4 lo = b, hi = in(2);
+                r = make_float4(fminf(fmaxf(a.x, lo.x), hi.x), fminf(fmaxf(a.y, lo.y), hi.y), fminf(fmaxf(a.z, lo.z), hi.z),
+                                fminf(fmaxf(a.w, lo.w), hi.w));
+                break;
+            }
+            case MathSetRange:
+            {
+                const float4 lo = b, hi = in(2), oldLo = in(3), oldHi = in(4);
+                auto ch = [](float x, float l, float h, float ol, float oh) {
+                    const float span = oh - ol;
+                    return span != 0.0f ? l + (x - ol) / span * (h - l) : l;
+                };
+                r = make_float4(ch(a.x, lo.x, hi.x, oldLo.x, oldHi.x), ch(a.y, lo.y, hi.y, oldLo.y, oldHi.y),
+                                ch(a.z, lo.z, hi.z, oldLo.z, oldHi.z), 1.0f);
+                break;
+            }
+            case MathCondition:
+            {
+                const float x = a.x, y = b.x;
+                bool c;
+                switch (int(op.f[0]))
+                {
+                case 1: c = x != y; break;
+                case 2: c = x > y; break;
+                case 3: c = x >= y; break;
+                case 4: c = x < y; break;
+                case 5: c = x <= y; break;
+                default: c = x == y; break;
+                }
+                r = c ? in(2) : in(3);
+                break;
+            }
+            case MathLuminance: r = f4(lum(rgb(a))); break;
+            case MathGamma:
+                r = each(a, b, [](float x, float y) { return x > 0.0f && y != 0.0f ? powf(x, 1.0f / y) : 0.0f; });
+                break;
+            case MathRgbToHsv: r = f4(rgbToHsv(rgb(a)), a.w); break;
+            case MathHsvToRgb: r = f4(hsvToRgb(rgb(a)), a.w); break;
+            case MathMix:
+            {
+                const float t = in(2).x;
+                r = a + (b - a) * t;
+                break;
+            }
+            case MathMin: r = each(a, b, [](float x, float y) { return fminf(x, y); }); break;
+            case MathMax: r = each(a, b, [](float x, float y) { return fmaxf(x, y); }); break;
+            case MathAbs: r = make_float4(fabsf(a.x), fabsf(a.y), fabsf(a.z), fabsf(a.w)); break;
+            case MathContrast:
+            {
+                // Maya contrast node: an S-curve around the bias.
+                const float4 bias = in(2);
+                auto ch = [](float x, float c, float bi) {
+                    bi = fminf(fmaxf(bi, 1e-4f), 1.0f - 1e-4f);
+                    if (x < bi)
+                        return 0.5f * powf(fmaxf(x / bi, 0.0f), c) * 2.0f * bi;
+                    return 1.0f - 0.5f * powf(fmaxf((1.0f - x) / (1.0f - bi), 0.0f), c) * 2.0f * (1.0f - bi);
+                };
+                r = make_float4(ch(a.x, b.x, bias.x), ch(a.y, b.y, bias.y), ch(a.z, b.z, bias.z), a.w);
+                break;
+            }
+            default: r = a; break;
+            }
+            break;
+        }
+        case OpState:
+            switch (op.i[0])
+            {
+            case StateFacingRatio: r = f4(fmaxf(dot(ctx.N, ctx.V), 0.0f)); break;
+            case StateUv: r = make_float4(ctx.uv.x, ctx.uv.y, 0.0f, 1.0f); break;
+            case StatePointWorld: r = f4(ctx.P, 1.0f); break;
+            case StatePointObject: r = f4(ctx.Po, 1.0f); break;
+            case StateNormalWorld: r = f4(ctx.front ? ctx.N : -ctx.N, 1.0f); break;
+            case StateNormalObject: r = f4(ctx.No, 1.0f); break;
+            case StateFlippedNormal: r = f4(ctx.front ? 0.0f : 1.0f); break;
+            case StateRayLength: r = f4(ctx.rayLength); break;
+            default: r = f4(-ctx.V, 1.0f); break;
+            }
+            break;
+        case OpFresnel:
+        {
+            const float cosi = fminf(fmaxf(dot(ctx.N, ctx.V), 0.0f), 1.0f);
+            float F, F0;
+            if (op.f[0] != 0.0f)
+            {
+                const float eta = fmaxf(op.f[2], 1.0001f);
+                if (op.i[0] == 1)
+                {
+                    F = fresnelConductor(cosi, eta, op.f[3]);
+                    F0 = fresnelConductor(1.0f, eta, op.f[3]);
+                }
+                else
+                {
+                    F = fresnelDielectric(cosi, eta);
+                    F0 = fresnelDielectric(1.0f, eta);
+                }
+                if (op.f[4] != 0.0f) // "correct intensity": facing = 0, edge = 1
+                    F = (F - F0) / fmaxf(1.0f - F0, 1e-4f);
+            }
+            else
+                F = powf(1.0f - cosi, fmaxf(op.f[1], 0.0f));
+            F = fminf(fmaxf(F, 0.0f), 1.0f);
+            r = f4(lerp3(rgb(in(0)), rgb(in(1)), F), F);
+            break;
+        }
+        case OpOcclusion:
+        {
+            // Rays around the normal within the spread cone; at bounces one ray is enough
+            // (passes average the noise away). Each ray is traced by the caller.
+            if (st.aoAssume)
+            {
+                // The caller traces one ray for the hit later and picks the result of the run
+                // that assumed what the ray found (see runHitGraphs). Every occlusion node of
+                // the hit shares that ray (the first one met sets it).
+                if (!st.probeSet)
+                {
+                    const float spread = fminf(fmaxf(op.f[0], 0.01f), 1.0f);
+                    const float cosMax = cosf(spread * 0.5f * kPi);
+                    float3 t, b;
+                    basis(ctx.N, t, b);
+                    uint32_t s = sgHash(ctx.seed ^ 0x2545F491u);
+                    const float cosT = 1.0f - sgRand(s) * (1.0f - cosMax);
+                    const float sinT = sqrtf(fmaxf(0.0f, 1.0f - cosT * cosT));
+                    const float phi = 2.0f * kPi * sgRand(s);
+                    st.probeOrigin = ctx.P + ctx.N * 1e-3f;
+                    st.probeDir = t * (sinT * cosf(phi)) + b * (sinT * sinf(phi)) + ctx.N * cosT;
+                    st.probeTMax = aoRayLength(op.f[2], op.f[1], sgRand(s));
+                    st.probeSet = 1;
+                }
+                float open = st.aoAssume == 1 ? 1.0f : 0.0f;
+                if (op.f[3] != 0.0f)
+                    open = 1.0f - open;
+                r = f4(lerp3(rgb(in(1)), rgb(in(0)), open), op.f[4] != 0.0f ? open : 1.0f);
+                break;
+            }
+            const uint32_t rays = st.canTrace ? (ctx.bounce == 0 ? uint32_t(max(1, (op.i[0] + 15) / 16)) : 1u) : 0u;
+            if (st.ray > 0 && st.answer >= 0.0f)
+                st.accum += 1.0f; // blocked
+            if (st.ray < rays)
+            {
+                const float spread = fminf(fmaxf(op.f[0], 0.01f), 1.0f);
+                const float cosMax = cosf(spread * 0.5f * kPi);
+                float3 t, b;
+                basis(ctx.N, t, b);
+                uint32_t s = sgHash(ctx.seed ^ (k * 7919u) ^ (st.ray * 104729u));
+                const float cosT = 1.0f - sgRand(s) * (1.0f - cosMax);
+                const float sinT = sqrtf(fmaxf(0.0f, 1.0f - cosT * cosT));
+                const float phi = 2.0f * kPi * sgRand(s);
+                st.origin = ctx.P + ctx.N * 1e-3f;
+                st.dir = t * (sinT * cosf(phi)) + b * (sinT * sinf(phi)) + ctx.N * cosT;
+                st.tMax = aoRayLength(op.f[2], op.f[1], sgRand(s));
+                ++st.ray;
+                st.needTrace = kTraceBlocked;
+                st.pc = k;
+                return;
+            }
+            float open = rays ? 1.0f - st.accum / float(rays) : 1.0f;
+            st.ray = 0;
+            st.accum = 0.0f;
+            if (op.f[3] != 0.0f)
+                open = 1.0f - open;
+            r = f4(lerp3(rgb(in(1)), rgb(in(0)), open), op.f[4] != 0.0f ? open : 1.0f);
+            break;
+        }
+        case OpNoise:
+        {
+            float3 p = op.i[2] == NoiseUv ? f3(ctx.uv.x, ctx.uv.y, 0.0f) : (op.i[2] == NoiseWorld ? ctx.P : ctx.Po);
+            p = mul3(p, f3(op.f[9], op.f[10], op.f[11])) + f3(op.f[12], op.f[13], op.f[14]);
+            p = p + f3(0.37f, 0.71f, 0.13f) * op.f[8]; // time
+            const uint32_t seed = uint32_t(op.i[3]);
+            if (op.f[6] != 0.0f)
+            {
+                const float3 q = p * (op.f[7] != 0.0f ? op.f[7] : 1.0f);
+                p = p + f3(perlin(q, seed + 11u), perlin(q, seed + 23u), perlin(q, seed + 37u)) * op.f[6];
+            }
+            float v = noiseValue(uint32_t(op.i[0]), p, op.i[1], op.f[4], op.f[5], seed);
+            if (op.f[15] != 0.0f)
+                v = fminf(fmaxf((v - 0.5f) * (1.0f + op.f[15]) + 0.5f, 0.0f), 1.0f);
+            const float span = op.f[2] - op.f[1];
+            v = span != 0.0f ? fminf(fmaxf((v - op.f[1]) / span, 0.0f), 1.0f) : (v >= op.f[1] ? 1.0f : 0.0f);
+            v = biasCurve(v, op.f[3]);
+            float3 a = rgb(in(0)), b = rgb(in(1));
+            if (op.f[0] != 0.0f)
+            {
+                const float3 tmp = a;
+                a = b;
+                b = tmp;
+            }
+            r = f4(lerp3(a, b, v), v);
+            break;
+        }
+        case OpAttribute:
+        {
+            float4 v;
+            if (!attributeValue(ctx, op.i[0], v))
+            {
+                r = in(0);
+                break;
+            }
+            if (op.i[1])
+                v.w = lum(rgb(v));
+            r = f4(mul3(rgb(v), rgb(in(1))) + rgb(in(2)), v.w * op.f[0] + op.f[1]);
+            break;
+        }
+        case OpJitter:
+        {
+            // An ID per object (or per particle in a sphere set), mixed with the seed.
+            uint32_t id = op.i[0] == 0 ? ctx.instance + 1u : __float_as_uint(params.instanceCrypto[ctx.instance].x);
+            if (ctx.geom && ctx.geom->type == GeomType::Spheres)
+                id = sgHash(id ^ (ctx.prim * 0x9E3779B1u));
+            else if (ctx.geom && ctx.geom->type == GeomType::Curves) // per strand
+                id = sgHash(id ^ (__float_as_uint(ctx.geom->curveSegs[ctx.prim].x) * 0x9E3779B1u));
+            uint32_t s = sgHash(id ^ uint32_t(op.i[1]) * 0x85EBCA6Bu);
+            const float rh = sgRand(s), rs = sgRand(s), rv = sgRand(s), rf = sgRand(s);
+            float3 hsv = rgbToHsv(max3(rgb(in(0)), f3(0.0f)));
+            hsv.x += lerpf(op.f[0], op.f[1], rh);
+            hsv.y = fminf(hsv.y * lerpf(op.f[2], op.f[3], rs), 1.0f);
+            hsv.z *= lerpf(op.f[4], op.f[5], rv);
+            r = f4(hsvToRgb(hsv), lerpf(op.f[6], op.f[7], rf));
+            break;
+        }
+        case OpCurvature:
+        {
+            // Probe points around the surface a radius out along the normal; rays back down
+            // find whether the surface bends away (convex) or rises (concave).
+            const uint32_t rays = st.canTrace ? (ctx.bounce == 0 ? uint32_t(max(1, (op.i[1] + 7) / 8)) : 1u) : 0u;
+            const float radius = fmaxf(op.f[0], 1e-4f);
+            if (st.ray > 0)
+                st.accum += st.answer < 0.0f ? -1.0f : fminf(fmaxf((radius - st.answer) / radius, -1.0f), 1.0f);
+            if (st.ray < rays)
+            {
+                float3 t, b;
+                basis(ctx.N, t, b);
+                uint32_t s = sgHash(ctx.seed ^ (k * 7919u) ^ (st.ray * 104729u) ^ 0x51ed270bu);
+                const float rr = radius * sqrtf(sgRand(s)), phi = 2.0f * kPi * sgRand(s);
+                st.origin = ctx.P + (t * cosf(phi) + b * sinf(phi)) * rr + ctx.N * radius;
+                st.dir = -ctx.N;
+                st.tMax = 2.0f * radius;
+                ++st.ray;
+                st.needTrace = kTraceDistance;
+                st.pc = k;
+                return;
+            }
+            float c = 0.0f;
+            if (rays)
+            {
+                const float h = st.accum / float(rays); // surface height around, -1..1 of the radius
+                c = (op.i[0] == 1 || op.i[0] == 3) ? fmaxf(h, 0.0f) : fmaxf(-h, 0.0f);
+            }
+            st.ray = 0;
+            st.accum = 0.0f;
+            float v = (c - op.f[1]) / ((op.f[2] - op.f[1]) != 0.0f ? (op.f[2] - op.f[1]) : 1.0f);
+            v = (v - op.f[4]) * op.f[3] + op.f[4];
+            v = biasCurve(fminf(fmaxf(v, 0.0f), 1.0f), op.f[5]);
+            // Gain: Perlin's gain curve (0.5 = none).
+            {
+                const float g = op.f[6];
+                v = v < 0.5f ? biasCurve(2.0f * v, 1.0f - g) * 0.5f : 1.0f - biasCurve(2.0f - 2.0f * v, 1.0f - g) * 0.5f;
+            }
+            v = lerpf(op.f[7], op.f[8], v);
+            if (op.f[9] != 0.0f)
+                v = fminf(fmaxf(v, op.f[10]), op.f[11]);
+            r = f4(v);
+            break;
+        }
+        case OpRoundCorners:
+        {
+            // Rays across a sphere of the radius around the hit, each along one of three axes (the
+            // normal half the time, the two surface directions a quarter each), through a random point
+            // of the disc across that axis. Every surface found within the radius adds its normal,
+            // weighted by 1 / (how likely the three kinds of ray are to find a surface facing that way),
+            // so the sum is the surfaces' normals averaged by area (Cycles' Bevel node does the same).
+            const uint32_t rays = st.canTrace ? (ctx.bounce == 0 ? uint32_t(max(1, op.i[0])) : 1u) : 0u;
+            const float radius = fmaxf(op.f[0], 1e-4f);
+            float3 t, b;
+            basis(ctx.N, t, b);
+            // The weighted sum waits in this op's own output register (free until the op ends).
+            if (st.ray == 0)
+                reg[op.out] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (st.ray > 0 && st.answer > 0.0f)
+            {
+                const float3 d = st.origin - ctx.P;
+                if (dot(d, d) < radius * radius && (op.i[1] == 0 || __float_as_uint(st.tMax) == ctx.instance))
+                {
+                    float3 nh = st.dir;
+                    if (!ctx.front)
+                        nh = nh * -1.0f; // the side the camera ray came from, as ctx.N
+                    const float pdf = 0.5f * fabsf(dot(nh, ctx.N)) + 0.25f * fabsf(dot(nh, t)) + 0.25f * fabsf(dot(nh, b));
+                    // Bell-shaped falloff with distance (f1 = its width as a fraction of the radius; 0 = even).
+                    const float sigma = op.f[1] * radius;
+                    const float fall = sigma > 0.0f ? __expf(-dot(d, d) / (2.0f * sigma * sigma)) : 1.0f;
+                    if (pdf > 1e-4f)
+                    {
+                        const float w = fall / pdf;
+                        reg[op.out] = make_float4(reg[op.out].x + nh.x * w, reg[op.out].y + nh.y * w, reg[op.out].z + nh.z * w, 0.0f);
+                    }
+                }
+            }
+            if (st.ray < rays)
+            {
+                uint32_t s = sgHash(ctx.seed ^ (k * 7919u) ^ (st.ray * 104729u) ^ 0x2b1d34e5u);
+                const float pick = sgRand(s);
+                const float3 axis = pick < 0.5f ? ctx.N : pick < 0.75f ? t : b;
+                float3 u, v;
+                basis(axis, u, v);
+                const float rr = radius * sqrtf(sgRand(s)), phi = 2.0f * kPi * sgRand(s);
+                const float side = sgRand(s) < 0.5f ? 1.0f : -1.0f;
+                st.origin = ctx.P + (u * cosf(phi) + v * sinf(phi)) * rr + axis * (radius * side);
+                st.dir = axis * -side;
+                st.tMax = 2.0f * radius;
+                ++st.ray;
+                st.needTrace = kTraceSurface;
+                st.pc = k;
+                return;
+            }
+            float3 nr = ctx.N;
+            const float3 sum = rgb(reg[op.out]);
+            if (dot(sum, sum) > 1e-12f)
+                nr = normalize(sum);
+            if (dot(nr, ctx.N) < 0.0f) // (opposite walls of a thin part can outweigh the surface itself)
+                nr = ctx.N;
+            st.ray = 0;
+            r = make_float4(0.5f + 0.5f * nr.x, 0.5f + 0.5f * nr.y, 0.5f + 0.5f * nr.z, 1.0f);
+            break;
+        }
+        case OpSetUv:
+        {
+            if (op.i[0] == 0)
+            {
+                ctx.uv = st.uv0;
+                r = f4(0.0f);
+                break;
+            }
+            if (op.i[0] == 4)
+            {
+                // Matcap: the surface direction as the camera sees it (x right, y up).
+                float3 n = ctx.N;
+                if (op.i[1] != 0)
+                {
+                    const GpuCamera& cam = params.camera;
+                    const float3 rgt = normalize(cam.right), up = normalize(cam.up);
+                    n = f3(dot(ctx.N, rgt), dot(ctx.N, up), 0.0f);
+                }
+                float u = n.x * op.f[0], v = n.y * op.f[1];
+                if (op.f[6] != 0.0f)
+                {
+                    const float c = cospif(2.0f * op.f[6]), s = sinpif(2.0f * op.f[6]);
+                    const float ru = c * u - s * v, rv = s * u + c * v;
+                    u = ru;
+                    v = rv;
+                }
+                ctx.uv = make_float2(0.5f + 0.5f * u, 0.5f + 0.5f * v);
+                r = f4(0.0f);
+                break;
+            }
+            float3 p = op.i[1] == 1 ? ctx.Po : ctx.P;
+            p = rotateXYZ(p, op.f[6], op.f[7], op.f[8]);
+            p = mul3(p, f3(op.f[0], op.f[1], op.f[2])) + f3(op.f[3], op.f[4], op.f[5]);
+            ctx.uv = op.i[0] == 1 ? make_float2(p.z, p.y) : (op.i[0] == 2 ? make_float2(p.x, p.z) : make_float2(p.x, p.y));
+            r = f4(0.0f);
+            break;
+        }
+        case OpTriPlanar:
+        {
+            const float3 n = op.i[1] == 1 ? ctx.No : (ctx.front ? ctx.N : -ctx.N);
+            const float sharp = fmaxf(1.0f, fmaxf(op.f[1], 1.0f) / fmaxf(op.f[0], 1e-3f));
+            const float wx = powf(fabsf(n.x), sharp), wy = powf(fabsf(n.y), sharp), wz = powf(fabsf(n.z), sharp);
+            const float inv = 1.0f / fmaxf(wx + wy + wz, 1e-8f);
+            r = (in(0) * wx + in(1) * wy + in(2) * wz) * inv;
+            break;
+        }
+        case OpMatCap:
+            r = in(0);
+            break;
+        case OpCameraMap:
+        {
+            // Where the hit is on the render camera's image (0..1, v up).
+            const GpuCamera& cam = params.camera;
+            const float3 d = ctx.P - cam.position;
+            const float fl = length(cam.forward);
+            const float z = dot(d, cam.forward) / fl;
+            const float rl = length(cam.right), ul = length(cam.up);
+            const float sx = z > 1e-6f ? dot(d, cam.right) / rl * (fl / z) / rl : 2.0f;
+            const float sy = z > 1e-6f ? dot(d, cam.up) / ul * (fl / z) / ul : 2.0f;
+            if (fabsf(sx) > 1.0f || fabsf(sy) > 1.0f || op.i[0] < 0)
+            {
+                r = in(0);
+                break;
+            }
+            r = fetchTexture(op.i[0], make_float2(0.5f * sx + 0.5f, 0.5f * sy + 0.5f));
+            break;
+        }
+        case OpRaySwitch:
+            if (ctx.bounce == 0)
+                r = (op.f[0] != 0.0f && !ctx.front) ? in(1) : in(0);
+            else if (ctx.lobe == 1 && op.f[1] != 0.0f)
+                r = in(2);
+            else if (ctx.lobe == 2 && op.f[2] != 0.0f)
+                r = in(3);
+            else if (ctx.lobe == 0 && op.f[3] != 0.0f)
+                r = in(4);
+            else
+                r = in(0);
+            break;
+        default:
+            break;
+        }
+        reg[op.out] = r;
+        st.result = r;
+    }
+    st.pc = st.length;
+}
+
+namespace bv
+{
+
+// Runs a material input's graph. kTrace: the caller may trace rays for it (false in any-hit).
+template <bool kTrace> __device__ __forceinline__ float4 runGraph(const GpuTexRef& r, const ShadeCtx& ctx,
+                                                                  uint32_t aoAssume = 0, AoProbe* probe = nullptr)
+{
+    GraphState st;
+    st.aoAssume = aoAssume;
+    st.probeSet = probe ? probe->set : 0u;
+    if (probe && probe->set)
+    {
+        st.probeOrigin = probe->origin;
+        st.probeDir = probe->dir;
+        st.probeTMax = probe->tMax;
+    }
+    st.ctx = ctx;
+    st.uv0 = ctx.uv;
+    st.result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    st.start = r.program;
+    st.length = r.programLength;
+    st.pc = 0;
+    st.canTrace = kTrace ? 1u : 0u;
+    st.ray = 0;
+    st.accum = 0.0f;
+    st.answer = -1.0f;
+#pragma unroll 1
+    for (int guard = 0; guard < 1024; ++guard)
+    {
+        optixDirectCall<void, GraphState*>(0, &st);
+        if (!kTrace || !st.needTrace)
+            break;
+        if constexpr (kTrace)
+        {
+            // (Only closest-hit programs trace from graphs: the ray time is the hit ray's.)
+            const float time = optixGetRayTime();
+            if (st.needTrace == kTraceBlocked)
+                st.answer = traceBlocked(st.origin, st.dir, st.tMax, time) ? 1.0f : -1.0f;
+            else
+            {
+                float3 p = st.origin, n = st.dir;
+                uint32_t instance = 0;
+                st.answer = traceSurface(st.origin, st.dir, st.tMax, time, p, n, instance);
+                st.origin = p;
+                st.dir = n;
+                st.tMax = __uint_as_float(instance);
+            }
+        }
+    }
+    if (probe && st.probeSet && !probe->set)
+    {
+        probe->set = 1;
+        probe->origin = st.probeOrigin;
+        probe->dir = st.probeDir;
+        probe->tMax = st.probeTMax;
+    }
+    return st.result;
+}
+
+__device__ __forceinline__ float channelOf(float4 v, uint32_t channel)
+{
+    switch (channel)
+    {
+    case TexR: return v.x;
+    case TexG: return v.y;
+    case TexB: return v.z;
+    case TexA: return v.w;
+    default: return lum(rgb(v));
+    }
+}
+
+template <bool kTrace = true> __device__ __forceinline__ float3 inputColor(const GpuTexRef& r, const ShadeCtx& ctx, float3 value)
+{
+    if (r.program >= 0)
+        return rgb(runGraph<kTrace>(r, ctx));
+    return texColor(r, ctx.uv, value, ctx.uvFootprint);
+}
+
+template <bool kTrace = true> __device__ __forceinline__ float inputValue(const GpuTexRef& r, const ShadeCtx& ctx, float value)
+{
+    if (r.program >= 0)
+        return channelOf(runGraph<kTrace>(r, ctx), r.channel);
+    return texValue(r, ctx.uv, value, ctx.uvFootprint);
+}
+
+} // namespace bv

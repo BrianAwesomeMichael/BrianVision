@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- BrianVision: an eye whose iris is a lit ball. Menu, shelf and window icon. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="iris" cx="28" cy="27" r="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#9FF3E6"/>
+      <stop offset="0.45" stop-color="#2EC4B6"/>
+      <stop offset="1" stop-color="#0E5A73"/>
+    </radialGradient>
+  </defs>
+  <path d="M 3 32 Q 32 4 61 32 Q 32 60 3 32 Z" fill="#F4F7FA" stroke="#0A2E44" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="14" fill="url(#iris)" stroke="#0A2E44" stroke-width="2"/>
+  <circle cx="32" cy="32" r="5.5" fill="#06202F"/>
+  <circle cx="27" cy="26.5" r="3.5" fill="#FFFFFF" opacity="0.9"/>
+</svg>

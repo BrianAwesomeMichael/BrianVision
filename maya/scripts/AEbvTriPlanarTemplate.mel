@@ -1,0 +1,23 @@
+// Attribute Editor layout for bvTriPlanar (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvTriPlanarTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Tri-planar projection (Redshift's Tri-Planar node): the image is projected along X, Y and Z and blended by the surface direction. Scale = size of one repeat in cm.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Images" -collapse false;
+        bvAEAdd("sameImageOnEachAxis imageX imageY imageZ");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Blending" -collapse false;
+        bvAEAdd("blendAmount blendCurve");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Projection" -collapse false;
+        bvAEAdd("projSpaceType scale offset rotation");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

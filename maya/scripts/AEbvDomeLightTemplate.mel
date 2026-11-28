@@ -1,0 +1,33 @@
+// Attribute Editor layout for bvDomeLight: Redshift Dome Light's layout and names.
+// Turn the dome with its transform (rotate Y), as in Redshift.
+// Greyed-out settings aren't used by the renderer yet.
+
+global proc AEbvDomeLightTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+
+    bvAEAdd("on");
+
+    editorTemplate -beginLayout "General" -collapse false;
+        bvAEAdd("multiplier exposure0 color tex0_colorSpace tex0 envType flipHorizontal useFrameExtension "
+              + "frameExtension frameOffset - hue0 saturation0 tex0_gamma samples");
+        editorTemplate -beginLayout "Preview" -collapse false;
+            bvAEAdd("viewportVisibility viewportResolution viewportExposure");
+        editorTemplate -endLayout;
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Environment" -collapse false;
+        bvAEAdd("background_enable alphaReplaceEnable alphaReplaceValue");
+    editorTemplate -endLayout;
+
+    editorTemplate -beginLayout "Back-Plate" -collapse true;
+        bvAEAdd("backPlateEnabled tex1 tex1_colorSpace tex1_gamma exposure1 hue1 saturation1 backPlateAspect "
+              + "applyExposureCompensation useFrameExtension1 frameExtension1 frameOffset1");
+    editorTemplate -endLayout;
+
+    bvAELightCommon($nodeName, 1);
+
+    AElocatorCommon $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- BrianVision Physical Light: a glowing panel throwing light down. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="panel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFF6C8"/>
+      <stop offset="1" stop-color="#FFD23F"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE27A" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#FFE27A" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path d="M 14 22 L 50 22 L 60 58 L 4 58 Z" fill="url(#beam)"/>
+  <rect x="10" y="8" width="44" height="14" rx="3" fill="url(#panel)" stroke="#0A2E44" stroke-width="2.5"/>
+  <line x1="18" y1="15" x2="46" y2="15" stroke="#B07A00" stroke-width="1.5" stroke-linecap="round" opacity="0.6"/>
+  <rect x="10" y="52" width="44" height="5" rx="2" fill="#2EC4B6" stroke="#0A2E44" stroke-width="1.5"/>
+</svg>

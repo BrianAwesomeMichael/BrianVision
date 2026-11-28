@@ -1,0 +1,29 @@
+// Attribute Editor layout for bvJitter (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvJitterTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Random colour variation per object (Redshift's Jitter node). On particles each particle varies. Hue variation in turns (1 = all the way round).\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Input" -collapse false;
+        bvAEAdd("inInputID inUserData inColor");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Hue" -collapse false;
+        bvAEAdd("inHueVarMin inHueVarMax inHueSeed");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Saturation" -collapse false;
+        bvAEAdd("inSaturationVarMin inSaturationVarMax inSaturationSeed");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Value" -collapse false;
+        bvAEAdd("inValueVarMin inValueVarMax inValueSeed");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Float Output" -collapse false;
+        bvAEAdd("inFloatMin inFloatMax inFloatSeed");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

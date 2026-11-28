@@ -1,0 +1,17 @@
+// Attribute Editor layout for bvMatCap (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvMatCapTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Matcap: the image plugged into Matcap Image is read by the surface direction as the camera sees it (a lit-sphere look). Plug a file node in.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "MatCap" -collapse false;
+        bvAEAdd("color alpha space scaling scalingU scalingV rotation");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

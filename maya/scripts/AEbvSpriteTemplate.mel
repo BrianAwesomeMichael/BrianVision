@@ -1,0 +1,20 @@
+// Attribute Editor layout for bvSprite (Redshift's names and order). Generated layout; greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvSpriteTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"A material cut out by an image (Redshift's Sprite): plug the material into Input; the image's brightness (or alpha) above the threshold is kept.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Sprite" -collapse false;
+        bvAEAdd("input tex0 mode threshold repeats");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Advanced" -collapse false;
+        bvAEAdd("uvSet tex0_colorSpace");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}
