@@ -18,6 +18,10 @@ NAMES = ["diffuse", "plastic r0.3", "metal r0.05", "metal r0.5", "glass r0",
          "beckmann coat r0.3", "glass skip inside"]
 # "glass skip inside" (Redshift's Skip Inside Reflections) loses the light that would reflect inside
 # the glass on purpose: it reads below 1.
+# BV_FURNACE_FULL=1: two more balls drawn by the full programs (rough diffuse; Ashikhmin-Shirley metal, which
+# has no shadowing between microfacets and so isn't expected to read exactly 1).
+if os.environ.get("BV_FURNACE_FULL"):
+    NAMES += ["rough diffuse r1", "ashikhmin metal r0.5"]
 PER_ROW = 6
 
 

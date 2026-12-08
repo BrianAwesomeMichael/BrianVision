@@ -53,6 +53,9 @@ GLYPHS = {
       <circle cx="24" cy="24" r="3.5" {F}/><circle cx="40" cy="24" r="3.5" {F}/>
       <circle cx="32" cy="32" r="3.5" {F}/>
       <circle cx="24" cy="40" r="3.5" {F}/><circle cx="40" cy="40" r="3.5" {F}/>''',
+    # Faux volume: a blob with a glowing core.
+    "bvFauxVolume": f'''<path d="M 32 12 C 48 12, 54 26, 50 38 C 46 52, 22 54, 14 42 C 8 30, 16 12, 32 12 Z" {W}/>
+      <circle cx="32" cy="33" r="9" {F}/>''',
     # Curvature: a bumpy surface with bright tops.
     "bvCurvature": f'''<path d="M 12 42 C 18 22, 26 22, 32 36 C 38 22, 46 22, 52 42" {W}/>
       <circle cx="22" cy="27" r="3" fill="#FFE07A"/><circle cx="42" cy="27" r="3" fill="#FFE07A"/>''',
@@ -125,6 +128,50 @@ GLYPHS = {
     "bvMaterialBlender": '''<circle cx="32" cy="32" r="18" fill="#FFB347"/>
       <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="#E8E8F0"/>
       <circle cx="32" cy="32" r="18" fill="none" stroke="#FFFFFF" stroke-width="3"/>''',
+    # Skin: a ball with layered warm bands under its surface.
+    "bvSkin": '''<circle cx="32" cy="32" r="18" fill="#F2B8A0"/>
+      <path d="M 16 38 Q 32 46 48 38" fill="none" stroke="#C2453B" stroke-width="4"/>
+      <path d="M 18 30 Q 32 37 46 30" fill="none" stroke="#E8856A" stroke-width="3"/>''',
+    # Car paint: a red ball with sparkles and a highlight.
+    "bvCarPaint": '''<circle cx="32" cy="32" r="18" fill="#C21E1E"/>
+      <circle cx="25" cy="25" r="5" fill="#FFFFFF" opacity="0.85"/>
+      <circle cx="38" cy="36" r="1.5" fill="#FFE9A0"/><circle cx="31" cy="42" r="1.5" fill="#FFE9A0"/>
+      <circle cx="42" cy="28" r="1.5" fill="#FFE9A0"/>''',
+    # Architectural: a building outline.
+    "bvArchitectural": f'''<path d="M 16 48 L 16 26 L 32 16 L 48 26 L 48 48 Z" {W}/>
+      <path d="M 26 48 L 26 36 L 38 36 L 38 48" {W}/>''',
+    # Toon: a ball in two flat tones with a hard edge.
+    "bvToonMaterial": '''<circle cx="32" cy="32" r="18" fill="#FFFFFF"/>
+      <path d="M 32 14 A 18 18 0 0 1 32 50 A 12 18 0 0 0 32 14 Z" fill="#7FB8C4"/>
+      <circle cx="32" cy="32" r="18" fill="none" stroke="#062A35" stroke-width="3"/>''',
+    # Shadow catcher: a ball and its shadow on a see-through floor.
+    "bvMatteShadowCatcher": f'''<path d="M 10 46 L 54 46" {W} stroke-dasharray="4 4"/>
+      <ellipse cx="38" cy="46" rx="14" ry="4" fill="#062A35"/>
+      <circle cx="28" cy="30" r="10" {F}/>''',
+    # SubSurfaceScatter: a glowing ball with light inside.
+    "bvSubSurfaceScatter": '''<circle cx="32" cy="32" r="18" fill="#F7C9A8"/>
+      <circle cx="32" cy="32" r="10" fill="#FF8F6B" opacity="0.8"/>
+      <circle cx="32" cy="32" r="4" fill="#FFFFFF"/>''',
+    # Store to AOV: an arrow into a layer (colour / value / number).
+    "bvStoreColorToAOV": f'''<path d="M 32 12 L 32 30 M 25 23 L 32 30 L 39 23" {W}/>
+      <path d="M 14 38 L 32 46 L 50 38 L 32 30 Z" fill="#FF8A5B"/>''',
+    "bvStoreScalarToAOV": f'''<path d="M 32 12 L 32 30 M 25 23 L 32 30 L 39 23" {W}/>
+      <path d="M 14 38 L 32 46 L 50 38 L 32 30 Z" fill="#BBBBBB"/>''',
+    "bvStoreIntegerToAOV": f'''<path d="M 32 12 L 32 30 M 25 23 L 32 30 L 39 23" {W}/>
+      <path d="M 14 38 L 32 46 L 50 38 L 32 30 Z" fill="#5A8CFF"/>
+      <text x="32" y="43" font-size="10" font-family="Arial" font-weight="bold" text-anchor="middle" fill="#FFFFFF">1</text>''',
+    # UV projection: a projector beam onto a grid.
+    "bvUVProjection": f'''<path d="M 12 18 L 30 28 L 30 36 L 12 46 Z" {F}/>
+      <path d="M 36 20 L 52 20 L 52 44 L 36 44 Z M 44 20 L 44 44 M 36 32 L 52 32" {W} stroke-width="3"/>''',
+    # Flakes: scattered tilted chips.
+    "bvFlakes": '''<rect x="16" y="18" width="8" height="5" fill="#FFFFFF" transform="rotate(20 20 20)"/>
+      <rect x="36" y="16" width="8" height="5" fill="#FFE9A0" transform="rotate(-30 40 18)"/>
+      <rect x="26" y="32" width="8" height="5" fill="#FFFFFF" transform="rotate(50 30 34)"/>
+      <rect x="42" y="38" width="8" height="5" fill="#BFE6FF" transform="rotate(10 46 40)"/>
+      <rect x="14" y="42" width="8" height="5" fill="#FFE9A0" transform="rotate(-15 18 44)"/>''',
+    # Shader switch: three inputs, one picked.
+    "bvShaderSwitch": f'''<circle cx="16" cy="20" r="4" {F}/><circle cx="16" cy="32" r="4" {F}/><circle cx="16" cy="44" r="4" {F}/>
+      <path d="M 20 32 L 40 32 M 40 32 L 50 32" {W}/><circle cx="48" cy="32" r="5" {F}/>''',
 }
 
 BADGE = '''<?xml version="1.0" encoding="UTF-8"?>

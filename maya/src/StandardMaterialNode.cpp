@@ -129,6 +129,7 @@ const AttrDef kAttrs[] = {
     // reflection, and its highlights default to Beckmann.
     {"rs_coat_reflection_tint", "Coat Reflection Tint", K::Color, 1, 1, 1},
     {"rs_beckmann", "Beckmann Highlights", K::Bool, 0},
+    {"rs_ashikhmin", "Ashikhmin-Shirley Highlights", K::Bool, 0},
     // Subsurface converted from Redshift's classic Material / SubSurfaceScatter shader: rendered as those
     // are (their radius meaning, Render Settings > Optimize > Classic Redshift SSS). Off = our own SSS.
     {"rs_classic_sss", "Redshift Classic SSS", K::Enum, 0, 0, 0, 0, 1, "Off:Classic Material:SubSurfaceScatter Shader:Skin Shader"},

@@ -19,6 +19,45 @@
             "problemMatcher": []
         },
         {
+            // MAYA-08: paths from the local CMakeUserPresets.json (CUDA/OptiX in C:/build/deps, dev files on E:/Dropbox)
+            "label": "Build (MAYA-08)",
+            "type": "process",
+            "command": "C:/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe",
+            "args": ["--build", "--preset", "maya08-release"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": "build",
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "Configure (MAYA-08)",
+            "type": "process",
+            "command": "C:/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe",
+            "args": ["--preset", "maya08"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": []
+        },
+        {
+            // Same Maya as "Debug in Maya 2026 (MAYA-08)" but with no debugger attached (starts faster, and a
+            // crash in another plugin doesn't stop in the debugger).
+            "label": "Start Maya 2026 (no debugger, MAYA-08)",
+            "type": "process",
+            "command": "C:/Program Files/Autodesk/Maya2026/bin/maya.exe",
+            "args": ["-command", "loadPlugin BrianVision; bvMakeCurrentRenderer;"],
+            "options": { "cwd": "C:/Program Files/Autodesk/Maya2026/bin", "env": { "OPTIX_CACHE_PATH": "C:/build/optixcache" } },
+            "dependsOn": "Build (MAYA-08)",
+            "isBackground": true,
+            "problemMatcher": []
+        },
+        {
+            "label": "Maya smoke test (headless, MAYA-08)",
+            "type": "process",
+            "command": "C:/Program Files/Autodesk/Maya2026/bin/mayapy.exe",
+            "args": ["tools/maya_smoke_test.py"],
+            "options": { "cwd": "${workspaceFolder}", "env": { "OPTIX_CACHE_PATH": "C:/build/optixcache" } },
+            "dependsOn": "Build (MAYA-08)",
+            "problemMatcher": []
+        },
+        {
             "label": "Maya smoke test (headless)",
             "type": "process",
             "command": "C:/Program Files/Autodesk/Maya2026/bin/mayapy.exe",

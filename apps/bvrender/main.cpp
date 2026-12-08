@@ -126,6 +126,10 @@ int main(int argc, char** argv)
         else if (!std::strcmp(a, "--total")) settings.maxTotal = std::atoi(argValue(i, argc, argv));
         else if (!std::strcmp(a, "--volume-depth")) settings.maxVolume = std::atoi(argValue(i, argc, argv));
         else if (!std::strcmp(a, "--sss-steps")) settings.maxSubsurfaceSteps = std::atoi(argValue(i, argc, argv));
+        else if (!std::strcmp(a, "--sss-gi")) settings.subsurfaceInGi = std::atoi(argValue(i, argc, argv)) != 0;
+        else if (!std::strcmp(a, "--sss-fast")) settings.subsurfaceFast = true;
+        else if (!std::strcmp(a, "--sss-thin")) settings.subsurfaceThinAmount = float(std::atof(argValue(i, argc, argv)));
+        else if (!std::strcmp(a, "--sss-thin-depth")) settings.subsurfaceThinDepth = float(std::atof(argValue(i, argc, argv)));
         else if (!std::strcmp(a, "--clamp")) settings.clampIndirect = float(std::atof(argValue(i, argc, argv)));
         else if (!std::strcmp(a, "--fstop")) fStop = float(std::atof(argValue(i, argc, argv)));
         else if (!std::strcmp(a, "--sun")) sunOverride = float(std::atof(argValue(i, argc, argv)));

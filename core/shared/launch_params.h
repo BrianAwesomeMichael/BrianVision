@@ -60,11 +60,17 @@ struct GpuTexture
 
 // The Standard Material's inputs, as set by the user (see scene.h for meanings).
 // Textures are applied per hit, giving a ResolvedMaterial (standard_material.h).
+// Custom passes (Store ... To AOV): how many a scene can have (AovCustom0 ...).
+constexpr uint32_t kCustomAovs = 8;
+
 struct GpuMaterial
 {
     float3 baseColor;
     float baseWeight;
     float metalness;
+    float diffuseRoughness; // EON rough diffuse, 0 = Lambert (full programs only)
+    // Reflection strength curves (full programs only): (facing, edge, exponent); exponent 0 = the IOR's Fresnel.
+    float3 specCurve, coatCurve;
 
     float3 specularColor;
     float specularWeight;
@@ -120,6 +126,8 @@ struct GpuMaterial
     uint32_t blendCount;
     int32_t blendMaterial[7];
     uint32_t blendMaskGraphs;
+    uint32_t blendAdditive; // bit per layer (layer 1 = bit 0): added on top instead of laid over
+    float blendPick[7];     // per entry: how much light it is expected to return (the pick leans towards those)
 
     // Displacement map (run by __raygen__displace when the scene is built)
     GpuTexRef displacementTex;
@@ -141,6 +149,16 @@ struct GpuMaterial
     float hairStrayFraction;
     float3 hairStrayColor;
     float hairGlintSize, hairGlintStrength;
+
+    // Shadow catcher (lobeFlags & LobeShadowCatcher; full programs): background rgb + alpha (rgb < 0: the
+    // environment behind, alpha 0), shadow rgb + alpha.
+    float4 catcherBackground, catcherShadow;
+
+    // Custom passes (Store ... To AOV): at the camera's first hit, the graph hit program adds each value to its pass.
+    uint32_t aovStoreCount;
+    uint32_t aovStoreSlot[kCustomAovs]; // AovCustom0 + slot
+    float4 aovStoreValue[kCustomAovs];
+    GpuTexRef aovStoreTex[kCustomAovs];
 };
 
 // Visibility masks: a ray sees an instance when their masks share a bit.
@@ -176,7 +194,17 @@ enum LobeFlag : uint32_t
     LobeRsMetalness = 16u,   // reflection weight doesn't dim the metal (as Redshift)
     LobeSssSpread = 32u,     // subsurface spreads along the surface (diffusion profile), not a random walk
     LobeNormalWorld = 64u,   // the normal map's graph gives world-space normals (Round Corners)
-    LobeHair = 128u,         // hair fibres (hair.h): the fibre runs along the hit's tangent
+    LobeRsSheen = 128u,      // sheen as the classic Redshift Material's (see sheenBrdf)
+    LobeSssAll = 256u,       // subsurface: light may come out of (and so in from) any object with subsurface,
+                             // not only this one (Redshift's Include Mode "All Objects")
+    LobeSssRadiusTex = 512u, // the thin-film thickness texture slot holds a multiplier of the subsurface radius
+                             // (a material with subsurface and no thin film: no new slot, no cost elsewhere)
+    LobeHair = 4096u,        // hair fibres (hair.h): the fibre runs along the hit's tangent. (Was 128, the same bit as
+                             // LobeRsSheen: every classic RedshiftMaterial was shaded as hair in the full programs.)
+    LobeAshikhmin = 1024u,   // reflection highlights Ashikhmin-Shirley (sampled as Beckmann; full programs only)
+    LobeCoatAshikhmin = 2048u,
+    LobeMetalFullColour = 8192u, // the metal's colour is the base colour, not x base weight (Car Paint flakes; full programs)
+    LobeShadowCatcher = 16384u,  // Redshift's Matte Shadow Catcher (camera hits; full programs)
 };
 
 // Bucket rendering: one bucket being worked on (launch index z picks it). w = 0: empty slot.
@@ -218,6 +246,8 @@ enum GpuLightType : uint32_t
     LightVolume
 };
 
+enum : uint32_t { kLightStatsStride = 16u, kLightTileShift = 3u }; // (learned light choice: LaunchParams::lightStats)
+
 struct GpuLight
 {
     uint32_t type;
@@ -232,6 +262,8 @@ struct GpuLight
     uint32_t triFirst, triCount; // mesh: its triangles in LaunchParams::lightTris
     uint32_t cdfFirst;           // mesh: its triCount + 1 entries in LaunchParams::lightTriCdf (by area)
     float radius;     // point/spot ball radius
+    uint32_t decay;   // point/spot: 0 inverse-square, 1 none, 2 linear between falloffStart and falloffStop (cm)
+    float falloffStart, falloffStop;
     float area;       // rect/disk area (one side)
     float cosOuter;   // spot: cos of (cone/2 + penumbra); 1 = not a spot... (-1 = no cone)
     float cosInner;   // spot: cos of cone/2
@@ -249,6 +281,7 @@ struct GpuLight
     float backPlateScale;       // its brightness (exposure; divided by the camera's exposure unless that applies)
     float backPlateSaturation;
     float backPlateHue;         // degrees
+    float pick;                 // how bright the light is, for choosing which light to sample (see lightPickWeight)
 };
 
 // --- launch -----------------------------------------------------------------------------
@@ -304,6 +337,12 @@ enum AovId : uint32_t
     // leaving where the walk came out minus the light a matte surface would catch where the walk
     // went in (direct light; signed sums, shown clamped at 0). Part of the SSS pass, not extra light.
     AovSssScatter,
+    // The first surface's normal before bump / normal maps (world space, like Normals). Post FX's Follow
+    // Bumps takes Normals minus this, so only the bumps count, not the mesh's own bevels and curves.
+    AovNormalsSmooth,
+    // Custom passes written by Store Color / Scalar / Integer To AOV nodes (named by the scene: Scene::customAovs).
+    AovCustom0,
+    AovCustomLast = AovCustom0 + 7,
     AovCount
 };
 
@@ -403,6 +442,14 @@ struct LaunchParams
     uint32_t maxTotal;      // hard limit on all bounces
     uint32_t maxCombined;   // reflection + refraction bounces together (Redshift's "combined")
     uint32_t maxTransparency; // cutout (opacity) surfaces passed straight through
+    // 1: camera and bounce rays pass cut-out (opacity) parts of meshes and strands inside the ray traversal (the
+    // any-hit program decides per surface, by chance) instead of coming back to the path loop for each one.
+    // Set when the scene has cut-out materials (and none inside a Material Blender); built-in spheres always use
+    // the path loop.
+    uint32_t cutoutAnyHit;
+    // 0 = all plain random (BV_SAMPLER=random); otherwise the pixel and lens positions come from the low-discrepancy
+    // pattern (see patternPair in pathtracer.cu).
+    uint32_t patternDims;
     uint32_t maxSubsurfaceSteps;
     float clampIndirect;    // largest value one sample's indirect light may add (0 = off)
     uint32_t caustics;      // 1 = brute-force caustics (no caustics-off shortcuts)
@@ -499,6 +546,8 @@ struct LaunchParams
     // Surface-spread subsurface: the share of light in the profile's long exponential (3x the width)
     // and whether probes also run along the surface (0 = along the normal only).
     float sssLongShare;
+    float sssSpreadRatio; // 1 / (how much wider the spread width is than when the through-light was measured)
+    float sssThroughAmount, sssThroughDepth; // light through thin parts: its strength and its reach (1 = as measured in Redshift)
     uint32_t sssSideProbes;
 
     // Motion blur: rays get a time in 0..1 (shutter open..close); 0 = off.
@@ -514,6 +563,13 @@ struct LaunchParams
     // Lights
     const GpuLight* lights;
     uint32_t lightCount;
+    uint32_t lightPick;       // 1: the light to sample is chosen by how much each is expected to give at the point
+    // Learned light choice (first surface of each path): per 8 x 8 pixel tile, kLightStatsStride running sums of
+    // what light sampling of each light returned there. lightStats is read (unchanged during a launch),
+    // lightStatsNew is added to; the CPU copies new -> read between launches. Null = off.
+    const float* lightStats;
+    float* lightStatsNew;
+    uint32_t lightTilesX;
     int32_t domeLight;        // index of the dome, -1 = none (background black)
     // Dome importance sampling: brightness-weighted distribution over the HDRI.
     // Mesh lights: world-space triangles (corner, edge 1, edge 2) and, per light, their running area share.

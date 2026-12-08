@@ -66,6 +66,7 @@ def project_snapshot_folder():
 import maya.cmds as cmds
 from maya.app.general.mayaMixin import MayaQWidgetDockableMixin
 
+from brianvision import layer_settings
 from brianvision.post_fx_panel import PostFxPanel
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -839,6 +840,7 @@ class RenderViewWindow(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         layout.addLayout(bar)
         self.postfx = PostFxPanel(self._apply_post, solo=self._solo_pass, pick_focus=self._pick_focus,
                                   camera=self._current_camera, on_denoise=self._show_denoised,
+                                  set_denoise=self.denoise_button.setChecked, denoise_on=self.denoise_button.isChecked,
                                   rerender=lambda: self.start_render(), mark=self._mark_objects)
         self.postfx.setVisible(False)
         self.splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -959,6 +961,8 @@ class RenderViewWindow(MayaQWidgetDockableMixin, QtWidgets.QWidget):
     def _denoise_toggled(self, on):
         self._command(denoise=on)
         self.fetch_image(force=True)
+        if hasattr(self, "postfx"):
+            self.postfx.set_denoise_checked(on)
 
     def poll(self):
         if self.ipr_button.isChecked():
@@ -970,8 +974,11 @@ class RenderViewWindow(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         except (RuntimeError, ValueError, AttributeError):
             return  # plugin not loaded
         self.status = st
-        self.progress.setMaximum(max(st["total"], 1))
-        self.progress.setValue(st["samples"])
+        if st.get("denoising") or st.get("preparing"):
+            self.progress.setRange(0, 0)  # busy (moving bar): denoising or sending the scene to the GPU
+        else:
+            self.progress.setRange(0, max(st["total"], 1))
+            self.progress.setValue(st["samples"])
         self.samples_label.setText("{} / {} samples".format(st["samples"], st["total"]) if st["total"] else "")
         self.stop_button.setEnabled(st["running"] or st["ipr"])
         if self.ipr_button.isChecked() != st["ipr"]:
@@ -987,7 +994,11 @@ class RenderViewWindow(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         elif st["error"]:
             self.status_label.setText(ERROR_STYLE.format("Render failed: " + st["error"]))
         elif st["version"] > 0 and st["width"]:
-            if st["running"]:
+            if st.get("preparing"):
+                state = "Preparing scene (textures, geometry)"
+            elif st.get("denoising"):
+                state = "Denoising..."
+            elif st["running"]:
                 state = "Rendering"
             elif st["samples"] >= st["total"]:
                 state = "Done"
@@ -997,7 +1008,7 @@ class RenderViewWindow(MayaQWidgetDockableMixin, QtWidgets.QWidget):
             if st["ipr"]:
                 extra.append("IPR" + (" (geometry locked)" if st["lockGeometry"] else "") +
                              ("  last update: " + self.last_update if self.last_update else ""))
-            if st["denoise"]:
+            if st["denoise"] and not st.get("denoising"):
                 extra.append(("denoised" + (" (" + st["denoiser"] + ")" if st.get("denoiser") else ""))
                              if st["denoised"] else "denoising...")
             if st["region"][2] > st["region"][0]:
@@ -1006,6 +1017,7 @@ class RenderViewWindow(MayaQWidgetDockableMixin, QtWidgets.QWidget):
                 state, format_seconds(st["seconds"]), st["width"], st["height"],
                 ("   " + ", ".join(extra)) if extra else ""))
         self._update_aovs(st.get("aovs", []), st.get("aov", "beauty"))
+        self.postfx.set_rendered([k for k, _ in st.get("aovs", [])], st.get("aovsEmpty", []), st.get("total", 0) > 0)
         view = st.get("view", "")
         label = "View: " + (view.split(" (")[0] if view else "sRGB")
         if self.srgb.text() != label:
@@ -1055,6 +1067,12 @@ class RenderViewWindow(MayaQWidgetDockableMixin, QtWidgets.QWidget):
             key = (cmds.file(query=True, sceneName=True) or "", cmds.workspace(query=True, rootDirectory=True) or "")
         except RuntimeError:
             return
+        # Another render layer: its own Post FX / AOV settings (or the shared ones) into the panel.
+        layer = layer_settings.layer_name()
+        if layer != getattr(self, "_layer_name", None):
+            self._layer_name = layer
+            if key == self._scene_name:
+                self.postfx.load()
         if key == self._scene_name:
             return
         self._scene_name = key

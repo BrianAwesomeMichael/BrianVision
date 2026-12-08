@@ -14,7 +14,7 @@ global proc string[] bvNotBuilt(string $nodeType)
         "shadowTransparency"};
     string $list[];
     if ($nodeType == "bvStandardMaterial")
-        $list = {"diffuse_model", "diffuse_roughness", "refl_samples", "refr_samples",
+        $list = {"refl_samples", "refr_samples",
             "ss_scatter_color", "ss_phase", "ss_samples", "refr_abbe", "ms_phase", "ms_mode", "ms_samples",
             "ms_include_mode", "sheen_samples", "coat_aniso", "coat_aniso_rotation", "coat_samples", "coat_bump_input",
             "overall_color", "overallAffectsEmission", "depth_override", "refl_depth", "refl_enablecutoff",
@@ -59,8 +59,7 @@ global proc string[] bvNotBuilt(string $nodeType)
         $list = stringToStringArray("additiveMode1 additiveMode2 additiveMode3 additiveMode4 additiveMode5 additiveMode6", " ");
     else if ($nodeType == "bvObjectSettings")
         $list = stringToStringArray("subdivisionRule maxDisplacement selfShadows reflectionVisible "
-            + "refractionVisible giVisible matteShadowEnable motionVectorScale motionBlurDeformationEnable "
-            + "instanceOverride particleInstanceMode particleRadiusScale", " ");
+            + "refractionVisible giVisible matteShadowEnable motionVectorScale motionBlurDeformationEnable", " ");
     else if ($nodeType == "bvDisplacement")
         $list = stringToStringArray("vertexSet", " ");
     else if ($nodeType == "bvHairMaterial")

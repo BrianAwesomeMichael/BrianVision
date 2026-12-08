@@ -99,6 +99,14 @@ struct ShaderNode
 
 // --- materials --------------------------------------------------------------------------
 
+// A value a material writes to a custom pass (Store Color / Scalar / Integer To AOV) at the camera's first hit.
+struct AovStore
+{
+    uint32_t slot = 0;      // index into Scene::customAovs
+    Vec3 value{0, 0, 0};    // when nothing is connected (a scalar / integer: all three the same)
+    TextureRef texture;     // or a texture / shader node
+};
+
 // The Standard Material. Parameter names follow OpenPBR; the Redshift Standard Material
 // name is given where it differs, since the Maya side will show Redshift's names.
 // The Redshift names are from memory and must be checked against a real Redshift
@@ -116,6 +124,11 @@ struct Material
     TextureRef baseColorTexture;
     float metalness = 0.0f;
     TextureRef metalnessTexture;
+    // Rough diffuse: 0 = plain Lambert. Above 0: EON (OpenPBR's energy-preserving Oren-Nayar), 1 = very rough
+    // (dusty, chalky: flatter, a little brighter towards the light and the viewer). Below 0: the classic Oren-Nayar
+    // (Redshift's "Oren-Nayar", its default diffuse model and the classic Material's), roughness = -value: much
+    // darker under a light from the side, as Redshift's (sigma = pi x roughness, measured).
+    float diffuseRoughness = 0.0f;
 
     // Reflection (Redshift: refl_weight, refl_color, refl_roughness, refl_ior, refl_aniso, refl_aniso_rotation)
     float specularWeight = 1.0f;
@@ -148,9 +161,14 @@ struct Material
     TextureRef subsurfaceColorTexture;
     Vec3 subsurfaceRadius{1.0f, 0.5f, 0.25f}; // how far light travels inside, per channel
     float subsurfaceScale = 1.0f;             // cm; multiplies the radius
+    // A texture that multiplies the radius per point (Redshift's Scatter Radius map; 0 = no spread there).
+    // Not together with thin film on the same material (it rides in thin film's texture slot on the GPU).
+    TextureRef subsurfaceRadiusTexture;
 
     // Sheen
     float sheenWeight = 0.0f;
+    bool subsurfaceAllObjects = false; // light also spreads to / from other objects that have subsurface (Redshift: All Objects)
+    bool rsSheen = false; // sheen drawn as the classic Redshift Material's (weaker, no rise at grazing angles)
     Vec3 sheenColor{1, 1, 1};
     TextureRef sheenColorTexture;
     float sheenRoughness = 0.3f;
@@ -196,6 +214,31 @@ struct Material
     // (inside glass, rays only refract: light that would reflect inside is dropped).
     bool beckmann = false;
     bool coatBeckmann = false;
+    // Ashikhmin-Shirley highlight shape (Redshift's third choice) for the reflection / coat. Refraction
+    // keeps Beckmann.
+    bool ashikhmin = false;
+    bool coatAshikhmin = false;
+    // A reflection strength curve instead of the IOR's Fresnel (Redshift's Car Paint and Architectural "BRDF
+    // curve"): facing + (edge - facing) x (1 - cos)^curve. Curve 0 = off (the IOR's Fresnel). For the base
+    // reflection and its own for the coat.
+    float specularCurveFacing = 0.0f, specularCurveEdge = 1.0f, specularCurve = 0.0f;
+    float coatCurveFacing = 0.0f, coatCurveEdge = 1.0f, coatCurve = 0.0f;
+    // The metal's colour is the base colour alone, not x base weight (Redshift Car Paint's flakes: the paint's
+    // diffuse weight doesn't dim them). Full programs only.
+    bool metalFullColour = false;
+    // Values written to custom passes (Store ... To AOV wrapped around this material). At most 8.
+    std::vector<AovStore> aovStores;
+
+    // Shadow catcher (Redshift's Matte Shadow Catcher). The camera sees the background (this colour, or what is
+    // behind: dome / back plate) darkened towards catcherShadow by how much the lights are blocked here, and the
+    // alpha mixed the same way from catcherBackgroundAlpha to catcherShadowAlpha. Other rays see the material's
+    // plain diffuse (baseColor).
+    bool shadowCatcher = false;
+    bool catcherBackgroundIsEnvironment = false;
+    Vec3 catcherBackground{0, 0, 0};
+    float catcherBackgroundAlpha = 0.0f;
+    Vec3 catcherShadow{0, 0, 0};
+    float catcherShadowAlpha = 1.0f;
     bool skipInsideReflections = false;
     // Subsurface that spreads light along the surface around where it came in (a diffusion
     // profile, as Redshift's point-based and ray-traced SSS do), instead of the random walk
@@ -216,6 +259,9 @@ struct Material
     // ignored. Layer materials can't be blenders themselves.
     int32_t blendBase = -1;
     std::vector<std::pair<uint32_t, TextureRef>> blendLayers;
+    // Bit k set: blendLayers[k] is added on top of what's below (Redshift's Additive Mode) instead of
+    // laid over it.
+    uint32_t blendAdditive = 0;
 
     // Displacement (from the shading group's displacement shader): meshes that allow it are
     // moved along their normals by the map's value, remapped from oldRange to newRange, times
@@ -378,6 +424,11 @@ struct Light
     bool normalize = true;
 
     float radius = 0.0f;           // point and spot: size of the ball (cm). Bigger = softer shadows.
+    // Point and spot: how the light fades with distance (Redshift's Decay Type). 0 inverse-square (real
+    // light), 1 none (the same at any distance: what inverse-square gives at 1 cm), 2 linear (full up to
+    // falloffStart cm, fading to nothing at falloffStop cm).
+    int decay = 0;
+    float falloffStart = 0.0f, falloffStop = 100.0f;
     float coneAngle = 40.0f;       // spot: full cone angle, degrees (Maya's cone angle)
     float penumbraAngle = 5.0f;    // spot: soft edge added outside the cone, degrees
     float angularDiameter = 0.53f; // directional: degrees (0.53 = the real sun)
@@ -487,6 +538,8 @@ struct Volume
 
 struct Scene
 {
+    // Custom passes (Store ... To AOV): their names; Material::aovStores' slots index this. At most 8 (kCustomAovs).
+    std::vector<std::string> customAovs;
     std::vector<Material> materials;
     std::vector<Volume> volumes;
     std::vector<ShaderNode> shaderNodes; // texture and utility nodes the materials' inputs point at
@@ -528,6 +581,15 @@ struct RenderSettings
     uint32_t maxCombined = 16;    // reflection + refraction bounces together (Redshift's "Combined")
     uint32_t maxTransparency = 64; // cutout surfaces a ray may pass straight through
     uint32_t maxSubsurfaceSteps = 1024;
+    // Subsurface on surfaces seen only in bounced light (after a matte bounce): true = full subsurface,
+    // false = drawn as matte of the same colour (no probe / walk there: faster, nearly the same picture).
+    bool subsurfaceInGi = true;
+    // Fast subsurface: no scatter rays at all. Subsurface light comes out where it went in (a matte surface of
+    // the subsurface colour) but still lands in the SSS pass, so Post FX can blur that pass to spread it.
+    bool subsurfaceFast = false;
+    // Light through thin parts of subsurface objects (spread mode): strength and reach, as multiples of what was
+    // measured in Redshift (1, 1). A look dial: more = scatter colour glowing through thin walls, rims and folds.
+    float subsurfaceThinAmount = 1.0f, subsurfaceThinDepth = 1.0f;
 
     // Largest brightness one sample's indirect light may add. Removes fireflies; 0 = off.
     // (Redshift's "Max Secondary Ray Intensity".)

@@ -1238,7 +1238,8 @@ GUI not seen by the user.
   render (measured); no table yet.
 - **Vector grids** read (Tree_vec3s_5_4_3 -> <name>.x/.y/.z float grids; Context::comps). Velocity seen in the explosion.
 - **Velocity motion blur**: Volume::velocity[3] + shutterOpen/Close (seconds around the file's moment) + velocityScale. Lookups at
-  x - velocity(x) x dt (density and glow); majorants widened: blurMax over a box grown by each cells (max filter of the
+  x - velocity(x) x dt (density and glow); majorants widened: blurMax over a box grown by 
+each cells (max filter of the
   cells' largest densities), world bounds grown. Glow light samples carried forward along the velocity. Maya: Motion Blur +
   Deformation Blur on, velocityGridX/Y/Z (X alone = a vector grid), shutter frames / fps. Checks (volume-check absorb,
   BV_VOLCHECK_VEL=40, 1 s shutter): 0.3615 / 0.3557 / 0.3609 vs exact 0.3604 / 0.3564 / 0.3604. **bvrender bug fixed**: it
@@ -1286,3 +1287,631 @@ first), renders/. Core generator `core/src/fur.cpp` (bv/fur.h), tests `fur_tests
 BrianVision > Fur menu, `brianvision/fur.py`; `mayapy tools/maya_fur_test.py` (clean-scene fur + IPR checks). Renderer: curve sets
 with `CurveSet::motion` build two-key curves (deformation blur); `RenderResult::sceneMemoryMb / sceneMemoryPeakMb` (bvrender prints
 them). Maya smoke test 166 OK. GUI not seen by the user.
+
+2026-11-29, session 15 (on the user's second PC, MAYA-08, RTX 5080; main branch, nothing committed): **new artist test
+scene BV_Test.mb, TIFF reader, texture memory, Redshift-match fixes.** Maya smoke test 166 OK, fur tests 52 OK, furnace
+unchanged. GUI not seen by the user. Scene: Z:\Boston Scientific\BSC284 - Luxera Animation\Project Files\Maya\scenes\BV_Test.mb
+(never save over it), layer rs_Tools_Cut_Heart_Beauty, frame 1795, camera Render:Heart_CamShape2 (not renderable-flagged:
+found from the Redshift EXR's rs/camera/transform). Redshift references: ...\images\Shot00030AB\TestBV.exr (2 min 12 s).
+- **MAYA-08 build**: local `CMakeUserPresets.json` (presets `maya08` / `maya08-release`; CUDA 13.0 redist + OptiX headers in
+  C:\build\deps, Dropbox at E:\Dropbox). The Z: server's clock runs ~9 min ahead: after editing CMakeLists.txt set its
+  modified time to the PC's clock or parallel CMake re-runs collide. .vscode has MAYA-08 tasks / debug config.
+- **TIFF reader** (core/src/tiff.cpp, own code): none / LZW / Deflate / PackBits, 8 / 16 / 32-bit ints, 16 / 32 / 64-bit
+  floats, grey / RGB / alpha / palette, strips / tiles, both predictors, BigTIFF, big-endian. JPEG-in-TIFF: clear error.
+  Checked against Windows' decoder (WIC) on the scene's files: same to 1e-6. Float TIFFs default to linear like EXR.
+- **Material Blender Additive Mode**: weights can sum past 1; one material is still picked per hit (by weight / total) and
+  the path's throughput is multiplied by the total (Hit::blendScale). The heart was black without it (specular layer over SSS).
+- **Shading-group bump** (rsBumpmapShader) is read (materialForShadingGroup; each material of a blender gets a copy with the
+  bump). Bump Blender weights driven by a texture are per pixel for height bumps (a masked normal map: full weight, warned).
+- **Displacement off on the mesh** (rsEnableDisplacement): the plain material is used; the displacement map is neither loaded
+  nor drawn as auto bump. Measured: Redshift renders the same with the displacement shaders disconnected.
+- **Measured against Redshift (scratchpad calib/, Render.exe -r redshift needs MAYA_RENDER_DESC_PATH set)**:
+  Redshift Bump Map height: scale 1 = 1 cm (was read as 0.1: slopes 0.100 / 0.500 at 0.1 / 0.5, ours now the same to 4
+  digits). Decay Type None / Linear for point and spot lights (Light::decay, falloffStart / Stop): centre and off-axis
+  values equal Redshift's to 4 digits. Maxon Noise type 1 = Box Noise: NoiseBox added (blocks ~0.21 x global scale cm;
+  two crisp octaves, soft detail; "similar, not identical").
+- **Texture memory**. The scene's textures were 12.8 GB (now 8.4 GB without the unused displacement maps) on a 16 GB card.
+  Windows doesn't fail an over-full GPU: it pages, and the render ran 20x slower (22 min; 83 W at "99%"). Windows' allowance
+  for a program = card - other programs' use - ~16% (measured: 9.75 GB with 4 GB used by others); CUDA's free memory and
+  DXGI's budget asked up front both overstate it. TextureManager::fitToMemory: room = card - in use by all (NVML) - 16% -
+  a reserve for geometry (200 bytes a triangle + 768 MB); if the waiting textures don't fit, the biggest are loaded a mip
+  level down until they do (warned per file). BV_TEXTURE_BUDGET_MB / BV_TEXTURE_BUDGET=0. BV_TIMING lists the biggest
+  textures; bvRender's summary prints the scene's GPU memory.
+- **Result** (1920x1080, 1024 samples): 67 s render + 28 s scene (11 s reading Maya, 9 s tangents) = 96 s vs Redshift 132 s.
+  Frame means (sRGB) 0.366 / 0.228 / 0.197 vs Redshift 0.408 / 0.235 / 0.201.
+- Still different: the red subsurface glow through thin edges and between touching objects (Include Mode "All Objects"
+  drawn as "Only Self"), the catheter (ours lighter, braid visible), only one normal map per material, textures on Diffuse
+  Amount / Scatter Radius of the SubSurfaceScatter shader. Memory ideas not done: 1-channel images stored as 4 channels,
+  16-bit colour as half floats. Tangents (9 s) and subdivision (11 s) dominate scene time.
+
+2026-11-30, session 16 (MAYA-08, RTX 5080; main, nothing committed): **BV_Test.mb: where the time goes, noise, SSS between
+objects, light through thin tissue, catheter.** Furnace unchanged, light AOVs sum to the beauty (1.00000), Maya smoke test 166
+OK, fur tests 52 OK. GUI not seen by the user. Scratch: scratchpad bvtest/ (variants.py = several renders in one mayapy session
+from a text list of env / bvRenderGlobals / node settings; ex.py numpy EXR helpers: sheet, stats, region; noise3.py), ssscal/
+(make.py SSS slabs / seams / back-lit sheets, make_sheen.py, make_noise.py, rs_render.ps1 = Redshift on every .mb of a folder).
+- **Where the time went** (1920x1080, adaptive 16-1024 at 0.01, before today's changes; each a measured render): default
+  (Classic SSS "Point") 67.5 s; SSS off (as diffuse) 40.4 s; SSS "Ray" (random walk) 112 s; GI off 19.7 s (wrong picture:
+  subsurface was black with GI off, see below). So the SSS probe ray at every bounce was ~40% of the time.
+- **Noise, honestly**: at the default threshold BrianVision's picture is about 1.8x as grainy as Redshift's (smooth lit areas,
+  display values: BV ~0.009-0.010, Redshift ~0.005; Redshift's from one image by a structure-corrected high-pass, not from two
+  renders). Redshift here = unified 8-128 with light / reflection / refraction sample overrides 1024 and SSS 2048, no denoiser.
+  Matching its grain without a denoiser needs ~3x the samples (~170 s). With OIDN: 256 samples + denoise 16.6 s render, or
+  adaptive + denoise 52 s, both cleaner than Redshift's but fine wrinkles soften. bvRender's summary now prints the average
+  samples used (RenderResult::averageSamples).
+- **Speed / noise changes** (all measured on the shot):
+  * `sssInBouncedLight` (bvRenderGlobals, Render Settings > Optimize; RenderSettings::subsurfaceInGi; bvrender --sss-gi 0|1):
+    off = subsurface on surfaces reached after a matte bounce is drawn as matte of the same colour (no probe). 17% less time,
+    regions differ 0.4-3.6%. **Maya default is off** (core default stays on).
+  * Material Blender pick leans towards the material that returns more light (GpuMaterial::blendPick = sqrt of a rough
+    albedo guess; BV_BLEND_PICK=0 off): a specular layer added over tissue took half the samples for ~10% of the light.
+    Noise variance -41% at equal samples.
+  * Light choice: by expected brightness at the point (lights.h lightPickWeight / pickLight, GpuLight::pick; point, spot,
+    rect, disk, directional, dome; 2-16 lights; any other light kind in the scene = even choice; BV_LIGHT_PICK=0) and, at a
+    path's first surface, learned per 8x8-pixel tile from what each light actually returned so far (LaunchParams::lightStats
+    / lightStatsNew, copied between launches; BV_LIGHT_LEARN=0). Variance -16% on the shot; built-in scenes: same picture
+    (means equal to 4 digits), pick on vs off costs +1-4% time (basic 6.63 / 6.77 s, materials 7.74 / 7.65, lights 9.45 /
+    9.28, cells 9.40 / 9.07 at 1280x720 1024 spp on the 5080). NOT measured: yesterday's build against today's on the
+    built-in scenes (the path carries a float3 + bool more: pickFrom / pickLearned).
+  * Bucket pool 384^2 -> 1024^2 pixels at once (BV_BUCKET_POOL): 5% faster on the 5080.
+  * Result: 52 s render at the same threshold (was 67.5 s), 503 samples a pixel on average (was 632). Scene 28 s first
+    frame, 11 s the next (tangents 9 s are recomputed every frame: not kept with the meshes yet).
+- **Bug fixed (all scenes): subsurface was black with GI off**, and lost its light at the last GI bounce (the SSS branch
+  stopped before lighting the exit). First-surface SSS light is now direct light: no longer capped by the indirect clamp.
+- **Redshift SubSurfaceScatter, measured** (ssscal/make.py: ray-traced mode, colour .8, scatter (.38, .155, .11)):
+  * Include Mode All Objects: two slabs side by side read exactly as one slab; a neighbour with another SSS shader gives light
+    too (the receiver's own profile); a plain matte neighbour gives nothing; across a 0.5 cm gap ~1%. Ours: LobeSssAll /
+    Material::subsurfaceAllObjects, the spread probe accepts any object whose material has subsurface. Edge profile within 0.004.
+  * Light through thin parts (sheet lit only from behind, share of the lit level, red): 26% through 0.2 cm, 6.4% at 0.5,
+    1.2% at 1 cm at radius 1; scales with the radius (radius 0.4: 6.4% at 0.2 cm). Ours: 15% of spread samples probe
+    straight through from the entry point, weight 0.45 x (e^(-T/d) + 3 e^(-T/3d)) / 4 per channel, d = 0.62 x our spread
+    width (pathtracer.cu subsurfaceWalk, kSssThrough...; sssSideProbes bit 8 = off). Matches at 0.5 and 1 cm, 28% low at 0.2.
+  * A texture on Diffuse Amount is read (subsurface weight = 1 - it, a MathReverse node); Scatter Radius textures still not.
+- **Classic RedshiftMaterial sheen measured** (ball under a headlight and a dome): Redshift's is a plain quarter of the
+  sin^(1/r) lobe (no rise at grazing angles, where ours was 4-5x brighter) and weaker at low roughness (0.57 at 0.1, 0.94 at
+  0.3). Material::rsSheen / LobeRsSheen (sheenBrdf with a negative roughness), set for the classic Material only; it doesn't
+  dim what is below. The converter does NOT carry it yet (a converted classic material gets BrianVision's own sheen).
+- **Maya noise node**: Amplitude scales around mid grey (0.85 x amplitude of our noise's contrast, measured); it was ignored
+  (bump from a low-amplitude noise 2.5x too strong). noiseType (wispy etc.) still not copied.
+- Catheter now matches Redshift closely (it was the sheen and that bump). Left: its tip slightly greyer, faint bump streaks.
+- **Still different on the shot**: Redshift has more RED (green / blue equal) on the shadowed right wall (+18%), next to the
+  right rim (+54%) and on the valve tissue (2.3x): frame means (sRGB) ours 0.372 / 0.228 / 0.197 vs 0.408 / 0.235 / 0.201.
+  Cause NOT found: thin-wall light at this material's radius (0.4) is far too weak by the measurements above.
+- **Redshift on this PC**: it takes ~10 GB of GPU memory even for a tiny scene (percentageOfGPUMemoryToUse 90), and with
+  ~4 GB used by the desktop apps that pages: the shot took 12+ minutes instead of 2. Set redshiftOptions.
+  percentageOfGPUMemoryToUse 30-40 in test scenes (then ~1 min each). For BV_Test.mb itself: Render.exe -preRender did not
+  run; a scratch copy saved from mayapy with that setting rendered in 2 min but nearly BLACK (alpha right): not understood, so
+  no Redshift A/B on the real shot yet. Redshift's EXRs from the shot are DWAA: convert with Arnold's oiiotool
+  (C:\Program Files\Autodesk\Arnold\Maya2026\bin) before reading them with our tools.
+
+2026-11-30, session 16 (cont.; user asked what makes the scene slow to respond when Render is pressed, and for cheap SSS ideas).
+Maya smoke test 166 OK. GUI not seen by the user. Scratch: scratchpad bvtest/ (rv_test.py = Render View start timing on the
+shot, layers.py = SSS / SSS Scatter sheets, v11-v15).
+- **Where the wait after Render went** (BV_Test.mb, BV_TIMING=1): first render 27 s = 10.5 s reading Maya (subdividing three big
+  meshes, main thread, can't be threaded) + 4.5 s textures + 10 s MikkTSpace tangents + 2 s rest. EVERY later render: 10.7 s,
+  all of it tangents recomputed (one 3.6M-triangle mesh; MikkTSpace is one thread per mesh).
+- **Tangents kept between uploads** (Renderer::Impl::tangentCache, by a hash of points / normals / uvs / triangles; dropped when
+  an upload doesn't use them; BV_NO_TANGENT_CACHE=1 off; host memory 48 bytes a triangle of the meshes that need them).
+  Later renders: upload 10.7 s -> 0.6 s. First render unchanged (a faster own tangent maker would be the next step).
+- **Full uploads run on the render thread** (RenderSession::start takes the scene, launch() calls setScene in the worker;
+  preparing() / status JSON "preparing"; the window says "Preparing scene"; renderer warnings reach the Script Editor through
+  the next -status poll: takeWarnings). While preparing, the main thread leaves the renderer alone (postFx, marks, aovPixel,
+  objectAt guarded); stop() / an IPR change during it waits for the upload to finish. Measured in mayapy with bvRenderView on
+  the shot: first Render blocks Maya 10.5 s (was ~25 s), then 14.7 s in the background; later Renders block 0.06 s and the
+  first pixels come after 0.6 s. Batch bvRender is unchanged (it uploads on its own thread as before).
+- **Fast Subsurface** (bvRenderGlobals.sssFast, Render Settings > Optimize; RenderSettings::subsurfaceFast, sssSideProbes bit 16;
+  bvrender --sss-fast): no scatter rays, the light comes out where it went in but stays in the SSS pass (for a Post FX blur).
+  Shot, 1080p: 128 samples 8.4 -> 7.0 s; adaptive 53.2 -> 39.9 s (502 -> 445 samples); red mean 0.2080 -> 0.2043. It still
+  costs a second shadow ray per hit against plain diffuse ("Off": 5.0 s at 128); folding it into the ordinary light sample
+  would reach that. Off by default.
+- **The missing red, what was ruled out by rendering the shot** (frame mean, linear red; Redshift 0.2536, ours 0.2080): scatter
+  distance x3 0.2147, x10 0.2196; a long tail (BV_SSS_TAIL 0.5 / 0.75) no change; thin-wall light off 0.2044. The SSS Scatter
+  pass on this shot is 2% of the SSS pass and has the SAME colour balance as it (no extra red): on this softly lit cavity our
+  SSS moves almost nothing, so "Off" looks like "Point". Redshift's extra is red only, strongest at thin rims and folds: looks
+  like light through the wall. Not yet checked: whether the heart's walls are closed shells or single sheets (a single sheet
+  has no far side for our straight-through probe, so it gets no back light at all).
+- **SSS look-at passes** (user asked, "might be thrown away"; AOV tab, then the Render View's AOV list; black and white, only
+  where the first surface has subsurface; guides programs, `sssBackGuides` in pathtracer.cu, a __noinline__ function):
+  `sss_thinness` (e^(-thickness in cm) from a probe straight in to the first surface facing away, any object; 0 = none within
+  50 cm), `sss_back_light` (one shadowed light sample on that far side, as a white matte surface is lit, x the thinness; no far
+  side: the back of the surface itself), `sss_back_point` (every light's unshadowed light on the back of the surface itself: no
+  rays, no thickness). Shot, 128 samples: 9.8 s -> 12.8 s with all three. Sheet: renders/bsc284_sss_back_passes_2026-11-30.png.
+  What they show on the shot: walls are closed shells (cavity ~0.38-0.42 cm thick, right wall 0.15 cm, cut rim ~1.4 cm); the
+  cavity's outside gets ~6x the light its inside does (back 0.31 unattenuated vs front SSS 0.053); the right wall's outside is
+  in shadow (rays 0.008, point 1.0). Redshift / ours, red: cavity centre 0.221 / 0.192, cavity left 0.386 / 0.337, right wall
+  0.298 / 0.178. Our straight-through light adds under 1% there (same with the test switch BV_SSS_SIDE bit 32 = any object's
+  far side counts: bit-identical, so the probe isn't rejecting far sides). The right wall has Redshift's biggest extra red and
+  almost no direct light behind it: so that red is NOT direct light straight through the wall. Cause still open.
+- 2026-11-30 (later; user showed Disney's "Splat" shader talk and asked for scatter that is redder on thin parts, plus a faux
+  volume node). Maya smoke test 167 OK, light AOVs sum 1.00000. GUI not seen by the user.
+  * **Measured: Redshift's SubSurfaceScatter with Sub-Surface Colour black renders pure black** (scratchpad ssscal/black: thick
+    slab + shadow edge, sheets 0.2 / 0.5 / 1 cm lit from the front and from behind, scatter colour (.38, .155, .11)). The user's
+    recipe "main black, scatter red -> red only on thin spots" is therefore from another shader (not asked which yet).
+  * **Redshift on the CPU on MAYA-08** when the GPU is busy: copy C:\ProgramData
+edshift\preferences.xml to a scratch folder, set
+    SelectedComputeDevices to the CPU entry only, point env REDSHIFT_PREFSPATH at the copy (ssscal/rsprefs). A control scene
+    (thin0.5, edge) rendered the same on CPU and GPU to 3 decimals.
+  * **Thin Scatter dial** (bvRenderGlobals sssThinScatter / sssThinScatterDepth, Render Settings > Optimize; RenderSettings::
+    subsurfaceThinAmount / Depth; LaunchParams::sssThroughAmount / Depth; bvrender --sss-thin / --sss-thin-depth): strength and
+    reach of the light straight through thin parts, as multiples of the Redshift sheet measurement (1, 1 = default, unchanged
+    render). More samples go that way as it grows (share 0.15 x sqrt(amount x depth), max 0.5).
+    **On BV_Test.mb, Amount 2 / Depth 6 matches Redshift**: frame mean 0.2424 / 0.0910 / 0.0683 vs Redshift 0.2536 / 0.0895 /
+    0.0671 (default: 0.2068 / 0.0829 / 0.0637); cavity centre 0.2221 / 0.0465 / 0.0303 vs 0.2210 / 0.0471 / 0.0315; cavity left
+    0.3923 / 0.1069 / 0.0693 vs 0.3856 / 0.1070 / 0.0709; right wall 0.2168 / 0.0458 / 0.0293 vs 0.2980 / 0.0454 / 0.0284 (red
+    still short there). Amount 5 / Depth 3 overshoots (frame red 0.269). So the missing red IS light through the walls, reaching
+    ~6x deeper in this scene than the sheet calibration says. WHY is not known (suspects: the Scatter Radius texture on the
+    cavity's material, read as 1.0 everywhere; sheets vs a curved closed wall). Defaults were NOT changed: the user decides.
+    (These renders ran with the user's Maya holding 4 GB of the GPU: 80 textures loaded smaller, times not comparable.)
+  * **SSS Scatter pass** now holds everything that came through the wall: a first-surface sample that leaves facing away from
+    where it went in adds its whole exit light (no entry light subtracted), and the path's later bounce light too (sssThrough,
+    AOV programs). Shot at 2 / 6: scatter mean 0.029 / 0.007 / 0.004 (was 0.006 at 1 / 1). One more bool carried by AOV paths:
+    speed not measured.
+  * The three SSS look-at passes are in the Post FX guides ("guides 1" renders them; panel buttons; shown as grey, back light
+    to the 99th percentile). They cost a probe + shadow ray per camera sample on SSS surfaces whenever guides are on (the Render
+    View's never-set-up default): drop them from the guides list in postfx.cpp once the user is done looking.
+  * **bvFauxVolume** (0x00143505, claimed in NODE_IDS.csv; ShaderNodes.cpp table, AE template, icon; OpFauxVolume in
+    shader_graph.h; translator kind "FauxVolume"): after Disney's Splat talk (Litaker et al. 2023): glow built up along the
+    camera ray's way through the object (kTraceSurface rays to the first surface facing away, other objects passed when
+    Ignore Other Objects Inside is on), density x length, the density from fractal noise at ONE random point on the way, in
+    object space (rigid moves carry it; deforming meshes would need a rest position: not built). Mode Thick Parts Glow
+    (1 - e^-x) / Thin Parts Glow (e^-x). Plug into Emission Color. bvrender `--scene fauxvolume` (three blobs: thick, thick +
+    noise, thin). In Maya only node creation is tested, not a render through the translator. Not built from the talk: the
+    limb "bleed" control, rest-pose (PRef) lookup, region gradients, the chromatic edge (multiple-scattering sheen).
+- 2026-11-30 (evening): **the user's own SSS look scene** Z:/_PersonalFiles/Matt Peroutka/MayaTests/Maya/scenes/
+  BrianTest_Scene_SSS.mb (never save over it; camera cameraShape1, layer rs_Beauty; Redshift's render images/SSS_Test.exr;
+  scratchpad mattsss/: bv_render.py = variants with env + bvRenderGlobals settings, cmp.py = region table + sheet). It is the
+  "black with red SSS" recipe: RedshiftSubSurfaceScatter, Sub-Surface Colour DARK RED (0.16, 0.01, 0) not black, scatter
+  (0.47, 0.06, 0.04), radius 1, Point-Based, Only Self, on two balls (8 / 6 cm), a 4 cm cube and a one-sided floor, ONE area
+  light from behind and below. What Redshift shows: thick bodies stay dark, the glow hugs silhouettes and wraps round edges
+  onto faces next to the lit ones. **This is the look the user wants from the SSS Scatter pass.**
+  * **Spread mode changed to match it (all classic Redshift SSS: Material, SubSurfaceScatter, Skin):** probes along the surface
+    too (sssSideProbes bit 1, now the renderer's default) and the spread width x 2.3 (kSssWider in classicSssScale; the
+    renderer's sssSpreadRatio 1 / 2.3 keeps the straight-through light's reach where it was measured). Red x 1000, Redshift /
+    before / now: top sphere rim 8.67 / 5.05 / 8.61, sphere body 0.27 / 0.21 / 0.31, cube right edge 37.3 / 8.7 / 33.2, cube
+    top face 20.1 / 4.6 / 21.6, left sphere rim 5.26 / 3.46 / 4.07, floor 10.94 / 10.78 / 10.81, whole frame 3.69 / 3.06 /
+    3.58. Ours is grainier than Redshift's there at equal-looking settings (not measured).
+    Re-checked against the slabs (ssscal/side, Redshift = the earlier GPU renders): shadow edge within 0.012 (was 0.004),
+    back-lit sheets as before (0.5 and 1 cm match, 0.2 cm 0.045 vs 0.066), two touching slabs read as one (0.220 vs 0.219),
+    a slab next to a 0.5 cm gap 0.231 vs 0.250 one cm from the gap (worst case found).
+    Seams: a spread probe that meets a wall from inside looks 100 cm ahead; if the next surface is another subsurface
+    object's, also met from inside, the wall was a seam and the probe goes on (All Objects only; one more ray there).
+    Tried and dropped: only counting walls met from outside (cube edge fell to 16-21 against 37: light that went in on a
+    lit face close by IS found from inside).
+    Test knobs: BV_SSS_SIDE (all the bits: 1 side probes, 4 matte in bounced light, 8 no straight-through, 16 fast, 32),
+    BV_RS_SSS_SCALE with BV_SSS_WIDER = scale / old scale. Old behaviour: BV_SSS_SIDE=4 BV_SSS_WIDER=1 BV_RS_SSS_SCALE=0.34
+    (point) or 0.42 (ray).
+  * **On BV_Test.mb (the heart) this changes almost nothing** (frame red 0.2080 -> 0.2033, cavity 0.192 -> 0.190): its
+    missing red is NOT the wrap. Thin Scatter 2 / 6 is still the only thing that matched it; cause open (Scatter Radius
+    texture not read is the suspect). Speed of the new probes on the heart NOT measured (the user's Maya was rendering on the
+    same GPU: 19 s instead of 8.5 s for both old and new).
+  * **SSS Scatter Pass option** (bvRenderGlobals.sssScatterFrom, Optimize; RenderSettings::subsurfaceScatterFrom; bvrender
+    --sss-scatter-from n): 0 What Scattering Adds (as before), 1 / 2 / 3 = the first surface's SSS light x SSS Thinness /
+    Back Light (rays) / Back Light (point), per sample (guides programs). "Under options for now, to clean up later" (user).
+    What drives those look-at passes: thinness = e^(-thickness in cm), a fixed 1 cm scale; back light = the lights only
+    (as a white matte surface is lit). Neither reads the material's scatter colour, radius or amount.
+    Sheet on the user's scene: renders/sss_backlit_scatter_options_2026-11-30.png (each normalised to its own 99.5th
+    percentile); renders/sss_backlit_rs_old_new_2026-11-30.png = Redshift / before / now.
+  * mayapy hung at exit several times this evening after os._exit (renders done): wrap calls in `timeout`.
+  * Maya smoke test 167 OK. GUI not seen by the user.
+- 2026-11-30 (night; user: read the Scatter Radius texture, drop the SSS look-at passes, auto AOVs, "GI pass isn't blurring").
+  Maya smoke test 168 OK, furnace unchanged, light AOVs sum 1.00000. GUI not seen by the user. Scratch: scratchpad radius/
+  (make_radius*.py + cal*/ = Redshift vs BV slabs, run.py = heart variants + Post FX blur variants).
+  * **Scatter Radius texture read** (RedshiftSubSurfaceScatter): Material::subsurfaceRadiusTexture multiplies the radius per
+    point. On the GPU it rides in the thin-film thickness texture slot (LobeSssRadiusTex; a material with both thin film and
+    a radius map keeps the thin film): no new slot, speed unchanged (basic 6.54 s, materials 7.42 s, 5080 720p 1024 spp).
+    Measured against Redshift (CPU; slab + shadow edge): a texture's value IS the radius in cm (x scatter colour); a Color
+    Layer's alpha with base alpha 0, layer 1 mask 0.4, layer 2 mask m is 0.4 + 0.6 m. Ours within ~0.01 of Redshift's profile.
+  * **File Out Alpha without an alpha channel = luminance in Redshift** (measured with plain red / green / blue / grey RGB
+    PNGs driving the radius: Rec.709 weights; Maya alone gives 1). Translator: alphaIsBrightness() (Alpha Is Luminance on, or
+    the file node's fileHasAlpha off). Applies to every file node, bv materials too. Colour-managed (sRGB) files not measured.
+  * **Neither changes the heart** (BV_Test.mb frame red 0.2031 with or without; Redshift 0.2536): the Scatter Radius texture
+    is ruled out as the cause of the missing red. Thin Scatter 2 / 6 still matches (0.2371; cavity 0.2224 vs 0.2210). Cause open.
+  * **Removed**: the AOVs sss_thinness / sss_back_light / sss_back_point, sssBackGuides, bvRenderGlobals.sssScatterFrom (and
+    RenderSettings::subsurfaceScatterFrom, bvrender --sss-scatter-from). SSS Scatter is back to one meaning: what scattering
+    adds + light through walls. A scene saved with sssScatterFrom set prints a harmless setAttr error on load.
+  * **Skip AOVs the Scene Can't Have** (bvRenderGlobals.aovAutoSkip, AOV tab, default ON; TranslatedScene::Output::aovAutoSkip):
+    ticked passes that would be black are neither rendered nor written, per frame: SSS + SSS Scatter (no subsurface
+    material), Refractions (no transmission), Emission (no emissive material, visible light or volume), Background (no dome),
+    Volume Lighting (no volumes), GI (GI off). Script Editor lists what was skipped. Risk told to the user: a frame range
+    where a pass appears part-way has that layer in some frames only (switch off then).
+  * **"GI pass isn't blurring"**: measured on the heart (960x540, 128 spp, pass gi blur 40): the blur works (edge-aware on or
+    off about the same), but the GI pass is 4% of that picture (mean 0.0043 of 0.1164): bounce light landing on subsurface
+    tissue is in the SSS pass (passes split by the first surface's lobe). Blurring SSS changes the picture 4x as much.
+  * Seen, NOT fixed: with the GPU nearly full (the user's Maya open), the dome's HDRI is uploaded again on every render of a
+    session and then shrunk to 1280x640 ("Textures need 536 MB but the GPU has room for 0 MB"): the dome texture isn't kept
+    between renders and the budget counts our own earlier textures as taken.
+
+2026-11-30 (late; user: fix the dome HDRI reloading smaller, prepare a small farm test). Checked by scripts only.
+- **Dome HDRI reload fixed**: setScene uploads textures twice (materials first, lights later); the first upload freed every
+  image not yet asked for, so light images (dome HDRI, back plate, softbox) were freed and read again on every render, and
+  shrunk when the GPU was nearly full. `TextureManager::keepForLater` (called for every light's texture / backPlate before the
+  first upload) keeps them. Check: second frame in one Maya says "0 files loaded, 2 reused" with no dome line.
+- **GPU numbers follow nvidia-smi / FarmerJoe** (PCI bus order; Renderer constructor sorts CUDA's devices by bus). CUDA's own
+  order is fastest-first: on RENDER-13 (only GPU listed by the farm is index 1) BV_GPU=1 could have been the other card.
+  A number past the PC's GPUs throws "CUDA error: GPU n was asked for..." (FarmerJoe's fatal pattern). NOT tested on a
+  two-GPU PC (none here). OIDN / the AI denoisers still pick their own GPU (the first) on two-GPU PCs.
+- **bvRenderFrames fails when nothing rendered** (no renderable camera): it used to end OK with no files (farm: packet "done").
+- **Farm package**: `python -I tools/publish_module.py [folder]` (default C:\build\BrianVision\publish): BrianVision.mod with
+  a RELATIVE path (./BrianVision; checked: Maya loads it), no .pdb / *.old-* files, 351 MB (254 MB of it AI denoise models).
+  Meant to be moved by the user to Z:\_SharedResources\Maya\Modules\2026\BrianVision (don't write there: see that folder's
+  AGENTS.md). `Z:\_SharedResources\Programs\Maya\2026\Maya.env` (the template the user pushes to every PC with FarmerJoe) got
+  `;%MEDITECH_PATH%\Modules\%MEDITECH_MAYA_VERSION%\BrianVision` on MAYA_MODULE_PATH (backup .bak_2026-11-30 beside it).
+- Farm facts (Z:\_farm\workers\*\launcher.json, 2026-11-30): every PC has Maya 2026 and driver 610.88 / 616.92; GPUs 2080
+  SUPER, 3070 (Ti) 8 GB (some PCs two), 4070 Ti S, 5070 12 GB, 3090, 4080, 4090, 5080. FarmerJoe source on MAYA-08:
+  E:\Dropbox\Art_Misc\scripts\Renderfarm\FarmManager (has the brianvision job type; farm folder Z:\_farm). The Shotlist
+  Manager submits with the scene's current renderer, so a scene set to BrianVision becomes a brianvision job; `--only` limits PCs.
+- Dry run (scratchpad farm/: make_scene.py, dry_run.py): mayabatch -prompt with FarmerJoe's own packet scripts, module found
+  only through a Maya.env MAYA_MODULE_PATH line pointing at the published folder: two packets in one Maya (frames 1-2, then
+  3 with the scene kept open) OK, FarmerJoe's parser saw every "Saved file" / "Frame done" line, Maya quit cleanly (1.3 s).
+- (Superseded below: the denoiser guides are now off by default.)
+- This PC's own Documents/maya/2026/Maya.env was overwritten by the template (a FarmerJoe push) at 20:54 and restored by
+  hand (dev lines: C:/build/BrianVision/maya, BRIANS_PLUGINS_DEV). It keeps differing from the template on purpose: leave
+  MAYA-08 out of FarmerJoe's Maya.env push.
+
+2026-11-30/12-01 (night; user ran the first farm test, then: guides switch, BV_Test.mb layers, Post FX switches, FarmerJoe's
+requests). Maya smoke test (new checks below), furnace, panel switch test (scratchpad farm/panel_switch_test.py, 9 OK).
+GUI not seen by the user. Scratch: scratchpad bvtest/layer_render.py (one render-setup layer of BV_Test.mb: FRAME, BV_ATTRS,
+SG_INFO=1), layers_dump.py / ovr_dump.py (layers, collections, shader overrides), valve_obj.py (objects under pixels).
+- **Batch output for FarmerJoe** (all lines printf'd straight to the console in batch / mayapy, not in the GUI):
+  * Version line at plugin load and at the start of bvRenderFrames: `BrianVision 0.1 build 2026-11-30 23:15` (the .mll's file
+    date; `bvRender -version` returns it; brianVisionVersion()). `BrianVision: GPU n: <name> (<MB>)` when the renderer starts.
+  * `BrianVision: compiling GPU programs (first render after an update)` after 5 s of renderer start-up, then
+    `BrianVision: still compiling GPU programs, N s so far` every 30 s; `BrianVision: building the scene, N s so far` every
+    30 s during scene read + upload (maya/src/Heartbeat.h: helper thread, nothing in interactive Maya).
+  * Per frame: `BrianVision: stats frame=1795 seconds=48.7 gpu_mb_peak=2804 triangles=10945844 lights=8 scene_seconds=30.8
+    render_seconds=17.7 average_samples=172`. gpu_mb_peak = RenderResult::gpuPeakMb = drop in the card's free memory since
+    the renderer was made (Renderer::gpuMemoryPeakMb; textures kept from earlier frames included, CUDA context not; other
+    programs' changes meanwhile count too).
+  * Out of GPU memory (CUDA "out of memory" / OptiX OUT_OF_MEMORY): only `BrianVision: GPU out of memory (needs ~N MB, has M
+    MB)` (no "CUDA error" text, so FarmerJoe doesn't treat it as fatal); N = what BrianVision held when it ran out (a lower
+    bound). Not tested with a real out-of-memory.
+  * Warning prefixes: `PROBLEM:` (picture will be wrong: no lights while something needs light, mesh light without mesh,
+    volume without file, `texture not found: '<path>'` from textures.cpp) and `UNSUPPORTED: <node> (<type>): ...` (node not
+    read in a material, unknown material type, light type, displacement shader, bump input). "No lights" is no longer a
+    problem when every visible material is a glow-only Surface Shader (UV / AO / Fresnel layers).
+  * Per-AOV / Cryptomatte / guide files: `Saved pass '<layer>' '<path>'` (bvRender); the beauty stays `Saved file` (MEL).
+  * EXR header on every file: software = version, bv/frame, bv/renderLayer, bv/camera, bv/samples, bv/averageSamples,
+    bv/renderSeconds, bv/sceneSeconds, bv/gpu, bv/gpuMemoryPeakMB, bv/hostname.
+  * The empty line after every farm log line is Maya's: mayabatch ends EVERY line (Maya's own too) with CR CR LF (raw bytes
+    checked, scratchpad farm/nl_test.py); FarmerJoe's session.py reads with text=True, which splits that in two. Fix belongs
+    in FarmerJoe (read bytes, split on LF, strip CR). Not changed (FarmerJoe is another project).
+- **Denoiser guides off by default**: bvRenderGlobals.writeDenoiseGuides ("Write Denoiser Guides", AOV tab); on = written to
+  `<frame folder>/_guides/<name>.albedo.exr / .normal.exr`. They were written by every batch frame since session 2 (meant for
+  compositing denoisers, before AOVs existed); the Render View and our own denoisers never needed them.
+- **Per-channel colour inputs** (perChannelNode in SceneTranslator.cpp): a colour wired channel by channel (samplerInfo.uCoord
+  -> outColorR, vCoord -> outColorG: BV_Test.mb's Heart_UV layer, a Surface Shader) becomes one graph node; before, all three
+  channels took the first child's source (a grey U ramp). Checked: R = u, G = v. Redshift's own Heart_UV frames (Oct 10) show
+  another view of frame 1600, so no pixel comparison.
+- **Shader nodes see the bumped surface** (runHitGraphs: normal / bump maps first, then ctx.N = detailNormal for the other
+  inputs): Redshift's AO and Fresnel nodes show the bump (BV_Test.mb AO layer: a Surface Shader AO override over shading
+  groups whose rsBumpmapShader stays). Ours showed the AO smooth. Now matches by eye (sheet scratchpad bvtest/layers/
+  ao2_crop_cmp.png); ours grainier at 256 spp. Speed not measured (one detailNormal per graph hit with bump/normal maps).
+- **Several normal maps per material** (combineNormalMaps): a Bump Blender's normal-map layers (and any under a textured
+  weight) are added as tilts (x/z, y/z x strength x weights x mask textures) and encoded as one normal-map graph. Before:
+  only the first was used ("only one normal map per material" warning). BV_Test.mb's valve tissue (rsBumpBlender1/2/3) now
+  shows Redshift's ripples in the AO layer and the beauty (sheets layers/valve3_cmp.png, beauty_valve3_cmp.png).
+- **Post FX panel**: the Denoiser section has an on/off box (= the toolbar's Denoise, kept in sync); Exposure has one
+  (text `exposure <stops> on 0|1`; off keeps the value; postfx.cpp reads it, old texts = on).
+- **Denoising a finished render runs on the render thread** (RenderSession::denoiseInBackground; status "denoising"; the
+  window shows "Denoising..." and a moving progress bar, also while preparing a scene). Before, an AI denoiser froze Maya
+  for seconds. While it runs the main thread leaves the renderer alone (busy(): aovPixel, objectAt, marks, Post FX).
+- Deployed by the user (not me) to Z:/_SharedResources/Maya/Modules itself (BrianVision.mod + BrianVision folder + BUILD.txt);
+  the template Maya.env's MAYA_MODULE_PATH is now %MEDITECH_PATH%/Modules (user's edit, 22:06). New build published to
+  C:/build/BrianVision/publish (plugin 2026-11-30 23:25) for the user to copy there.
+- Farm test 2026-11-30 (user, with the old build): BrianVision frames were written into Shot00030AB folders that hold
+  Redshift frames of the same names (e.g. Tools_Cut_Heart_AO: Redshift 1300-1559 from Oct 9, BrianVision 1560-1599 today).
+
+2026-12-01, session 17 (MAYA-08, RTX 5080; user: "run the frosted bones denoiser test, and look for ways to speed up our renders").
+Everything measured on BV_Test.mb at 1920x1080 unless said. GUI not seen by the user. Scratch: scratchpad bvtest/ (frames_render.py =
+frames of one layer as the farm renders them, or VARIANTS=<file> lines `name | ENV=.. | bvRenderGlobals attr=.. | node.attr=..`;
+frost_test.py = sample counts x every denoiser through bvRenderView; score.py = display-space RMS against a reference with
+Arnold's oiiotool; beam_info.py), C:\build\bench (bench.sh <folder with bvrender.exe> = built-in scenes at 720p 1024 spp; base\ =
+the build before this session).
+- **What the first farm test spent its time on** (Z:\_farm\jobs\20261130-2116*\logs, old build): frosted bones 47 s render a
+  frame (4070 Ti S) and 0.3 s scene from the second frame of a packet; heart AO 2.5 s render + 1.3-4.5 s scene; ICE layers ~17 s
+  scene on EVERY frame (16 of 31 meshes deform) + 11 s (Rays) / 105-127 s (Reflect) render. The first frame of every 10-frame
+  packet: scene open + 25 s first read + the GPU program compile (143 s once per PC per build).
+- **Tangents without MikkTSpace** (computeTangents in renderer.cpp): our meshes are already welded, so MikkTSpace's own grouping
+  (seconds per million triangles, one thread) isn't needed: per triangle the direction of rising u, per vertex the angle-weighted
+  sum in the normal's plane, mirrored and unmirrored triangles summed apart. Against the library on the heart meshes: 99.94-99.995%
+  of corners within 1 degree (the rest: degenerate triangles; fans touching at one vertex), signs equal. Heart scene: 9.8 s ->
+  0.3 s per read. BV_MIKK=1 = the library, BV_TANGENT_CHECK=1 prints the comparison. (fur.cpp still uses the library.)
+- **Meshes that only change shape keep their layout** (KeptMesh::topoKey / sources / cornerVertex, SceneTranslator.cpp): same
+  faces, corners, uvs and materials as at the last read -> vertices and uvs kept, points and normals fetched, triangles listed
+  again (Maya cuts quads differently as the shape moves, so the triangle list is not part of the key). Welding 1.5 s -> 0.3 s a
+  frame; image equal to 2e-7. BV_NO_TOPO_CACHE=1 off. BV_TIMING now prints "Maya meshes: smoothing by Maya / reading arrays /
+  welding". **ICE layers: scene 15.9 s -> 5.25 s a frame**; what is left is Maya's own smoothing (generateSmoothMesh, 3.9 s a
+  frame for the deforming heart): only our own subdivision (OpenSubdiv stencils kept per layout) would remove it. Not built.
+- **Solid objects skip the shadow any-hit program** (Impl::applySolidFlags: instances whose material has no cut-out and no
+  transmission get OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT; shadow rays TERMINATE_ON_FIRST_HIT; the nested-glass probe ENFORCE_ANYHIT;
+  updateShading rebuilds the top level when a material's solidity changes). Built-in scenes 1-3% faster (basic 6.34 -> 6.26 s,
+  materials 7.31 -> 7.08, lights 9.04 -> 8.89, cells 8.96 -> 8.78). BV_NO_SOLID_FLAGS=1 off.
+- **Low-discrepancy sampling** (Rng in pathtracer.cu; LaunchParams::patternDims): the first 16 numbers of every camera sample
+  come in pairs from the first two Sobol dimensions, Owen-scrambled by hash per pixel, sample order reshuffled per pair (Burley
+  2020). Error at equal samples against 8192-spp references (display RMS, 720p): basic -18 / -21% (64 / 256 spp), lights -10 /
+  -10%, materials -11 / -9%, textures -12 / -7%, cells -5 / 0%. Time unchanged except cells +5%. 4 or 8 numbers: less gain; 32
+  and up: no more gain, cells slower. Furnace and the AOV sum unchanged. BV_SAMPLER=random = as before; BV_PATTERN_DIMS=<n>.
+  **It does NOT shorten adaptive renders**: the stop test reads each pixel's raw sample spread, which stratifying doesn't change
+  (frosted bones 41.0 vs 40.6 s, heart beauty 62.4 vs 62.3 s, same sample counts); the image is just cleaner at the same time.
+  A stop test that knows about the pattern (e.g. comparing half-buffers) is the way to turn it into time. Not built.
+- **Cut-outs passed inside the traversal** (LaunchParams::cutoutAnyHit; radiance branch at the top of __anyhit__shadow): built,
+  measured, left OFF (BV_CUTOUT_ANYHIT=1 turns it on): ICE_Reflect 104.6 s vs 102.2 s. Lesson: its first version tested the
+  probe flag (payload 3) before knowing the ray kind; radiance rays carry a random seed there, so half of them were read as
+  probes and glass vanished at random. The furnace test caught it (thin translucent 0.965 -> 0.997).
+- **ICE_Reflect is slow because it is noisy**, not because of a pathology: 45,000 glowing thin-glass cards with Fresnel opacity
+  (BeamGrid01, primary visibility off) seen in a bumpy coat; the object pixels run to the 1024-sample cap. Transparency depth 2
+  made it 3x faster by cutting paths short (wrong picture). Note: that layer overrides redshiftOptions.GIEnabled off, which
+  BrianVision does not see (it reads bvRenderGlobals): render-setup overrides on redshiftOptions don't carry over.
+- **Adaptive sampling has no scheduling overhead** (suspected, ruled out): frosted bones 444 samples on average takes 41 s while
+  a fixed 512 takes 21 s because the frosted pixels (the expensive ones) all run to 1024 and the black background stops at 16.
+  BV_BUCKET_POOL=2048: 41.2 -> 39.1 s there (not changed: the heart showed no gain earlier).
+- **Frosted bones denoiser test** (frame 1300, progressive, reference 4096 spp = 170 s; display RMS): raw 32 / 64 / 128 / 256 /
+  512 spp (1.3 / 2.6 / 5.2 / 10.4 / 20.9 s): 0.045 / 0.037 / 0.030 / 0.024 / 0.019. OptiX: 0.0132 / 0.0123 / 0.0116 / 0.0110 /
+  0.0104 (0.02 s). OIDN: 0.0139 / 0.0127 / 0.0119 / 0.0112 / 0.0105 (0.08 s). SCUNet 0.033 .. 0.013 (1.2 s), NAFNet 0.058 ..
+  0.020 (0.4 s), NLM 0.041 .. 0.016 (2.2 s, CPU). So OptiX / OIDN on 32 spp beat raw 512 spp; the AI photo denoisers and NLM
+  are far behind on render noise. By eye (crop sheet frostden/crop_sheet.png) OIDN at 64 spp is close to the reference,
+  slightly softer.
+- **Recipes with adaptive sampling + OIDN, frosted bones** (render s / error / change between frames 1300 and 1301 of a still
+  subject): 0.01 max 1024 raw (the farm's settings) 41.0 / 0.0178 / 0.0214; same + OIDN 41.1 / 0.0107 / 0.0058; 0.03 max 1024
+  28.9 / 0.0119 / 0.0069; 0.03 max 256 9.2 / 0.0121 / 0.0073; 0.05 max 128 4.4 / 0.0130 / 0.0082; 0.1 max 64 1.9 / 0.0141 /
+  0.0093. Denoised frames differ less from each other than raw ones, but what is left is low-frequency (can read as boiling):
+  to be judged by the user on a played sequence.
+- **Same recipes on the heart beauty** (frame 1795, reference 2048 spp = 156 s; render s / error): 0.01 max 1024 raw 59.3 /
+  0.0064; + OIDN 59.3 / 0.0051; 0.03 (max 1024 or 256, ~79 samples) 9.7-10.3 / 0.0080; 0.05 max 128 4.1 / 0.0099; 0.1 max 64
+  1.6 / 0.0122. By eye (rec_heart/crop_sheet.png): 0.03 softens the fine wrinkles a little, 0.05 more, 0.1 loses them. The
+  denoiser's normal guide already holds the bumped normal (checked), so that softening is the denoiser's own.
+- Redshift's per-lobe sample counts (more samples for reflection / refraction only): not built, on purpose. Adaptive sampling
+  already does the same job per pixel (frosted pixels 1024 samples, background 16); splitting only the first surface's lobe
+  would save the camera ray and first shading of each path at most. Not measured.
+- Tests: byte-for-byte file comparisons need BV_NO_EXR_INFO=1 (leaves the bv/* header data out); both Maya tests set it.
+  Maya smoke test 172 OK, fur_tests 52 OK, maya_fur_test 6 OK, furnace unchanged, light AOVs sum 1.00000.
+- Ideas left, by expected gain: (1) own subdivision with kept stencils (3.9 s a frame on deforming meshes); (2) an adaptive
+  stop test that sees the pattern's gain; (3) the glowing-card case (emission through stacked see-through cards) summed in
+  one pass instead of by chance; (4) 1-channel textures stored as 4 (memory on 8 GB cards).
+
+2026-12-01, session 17 (cont.; user: Post FX per render layer, the panel as the AOV output list, Depth as a pass, pass order).
+`mayapy tools/maya_postfx_layers_test.py` (new: the real panel, Qt offscreen, on real Render Setup layers + small renders; 25 OK).
+GUI not seen by the user (the panel's new look least of all: offscreen Qt has no fonts and a light theme).
+- **Per-layer settings = ordinary Render Setup overrides** of bvRenderGlobals attributes, kept in one collection per layer called
+  `bvLayerSettings` (`maya/scripts/brianvision/layer_settings.py`: current_layer, is_claimed, overridden, set_value, release; the
+  only file that knows Render Setup, so a C4D-takes version later replaces just it). Checked in mayapy: absolute overrides work for
+  the postFx string, the aov_<key> switches and enums; batch renders per layer pick them up (layer A's file has Z, B's not).
+  No new node (so no node ID): bvRenderGlobals stays hidden like redshiftOptions; the overrides show in the Render Setup editor.
+- Panel top: "Only on layer: <name>" (greyed on the master layer). Ticked: the layer gets its own copy of the Post FX text and
+  everything changed in the panel after that (Post FX, disk buttons, denoiser) is an override on that layer (PostFxPanel._set).
+  Unticked: changes go to the shared values. Unticking asks, then deletes the layer's collection. The Render View reloads the
+  panel when the visible layer changes (checked about once a second). Render Settings' own AOV tab still writes plain values.
+- **Pass rows**: box (use), eye (was S), disk = bvRenderGlobals.aov_<key> (the same switch as the AOV tab; turns AOV mode on if it
+  was Disable), small up / down arrows. **Pass order = the order of the pass lines in the text** (the GPU already composited in
+  that order; parse() now keeps it). Blend **None** (PostBlend::None) = no effect.
+- **Depth is a pass row** (key depth, blend None by default): the free depth (normals' 4th value) as a layer, 0 at Near cm .. 1 at
+  Far cm and beyond / background, Invert, x tint (kDepthLayer; text depthNear / depthFar / invert; Far 0 = twice the median depth).
+  It needs no AOV (postFxNeededPasses leaves depth out, so no AOV-program cost). Test: Multiply + Invert 168.7 -> 78.9, Screen ->
+  179.1, None = unchanged.
+- **"More AOVs"** replaces "Guides (view only)": Normals, World Position, UV, Motion Vectors, Object ID, the three Cryptomattes,
+  Reflection Strength, Refraction Depth / Direction, each with eye + disk. The "render the guide passes" switch is gone (panel
+  writes "guides 0"; the Render View's never-set-up default is now "post 1 / render all 1"): an eye on a pass the shown render
+  doesn't have adds its key to the optionVar `bvViewAovs` (per user, not in the scene, cleared when the window opens) and renders
+  again; the translator adds those passes for Render View renders only (Cryptomatte too).
+- Not done: object groups' rows have no disk / reorder (they are settings of the same pass); dragging rows; the AOV tab's lists
+  don't know about layers; legacy render layers (not Render Setup) are treated as "no layers".
+- 2026-12-01 (later; user saw the panel in Maya: line things up, soloed pass should show its effects, groups in the pass list,
+  Redshift-style Depth settings as "AOV settings", no auto re-render). Checked by `tools/maya_postfx_layers_test.py` only.
+  * **A pass shown alone is drawn by Post FX with its own settings** (PostFxSettings::solo, not part of the text;
+    RenderSession::displayed sets it for the shown AOV when Post FX is on and the panel has a row for it: light passes,
+    sss_scatter, diffuse_filter, ao, depth): on black, added plainly (amount, tint, blurs, its object groups), without the
+    whole-image effects. A pass that is off or has no line: as rendered. Depth alone = the Depth layer, from the free depth
+    (no Depth AOV needed). Other AOVs (normals, IDs...) as before. Test: diffuse alone 75.2, amount 0.25 -> 26.2.
+  * **One list**: s["layout"] = ("pass", key) / ("group", id) entries (layout_of); the text's line order is the comp order,
+    object groups between the whole-image passes; small arrows move either. "Add Object Group" sits below the list. Group rows
+    leave the disk / arrow room empty so columns line up; sections without an on/off box are indented by one box; names and
+    blend boxes have fixed widths (NAME_WIDTH / BLEND_WIDTH).
+  * **Depth AOV settings as Redshift's** (attribute names from Redshift's Depth AOV node, prefixed): bvRenderGlobals depthMode
+    (Z / Z Normalized / Z Normalized Inverted), depthUseCameraNearFar (default on), depthMinDepth, depthMaxDepth,
+    depthSetEnvironmentRaysToBlack, depthFilterMode (greyed: ours is the average over the pixel; Min / Max / Centre not built).
+    Applied when the Z layer is saved (RenderCommand; mode Z = cm as before; background 1, or 0 inverted / set to black) and to
+    the Post FX Depth layer (translator fills the depth pass's depthNear / depthFar / invert / envBlack; the panel does the same
+    live in _sync_depth; mode Z = the layer's automatic range). Render Settings > AOV > Depth AOV has them too. The panel's own
+    Near / Far / Invert on the Depth row are gone.
+  * "AOV Settings" block inside a pass's fold-down (PostFxPanel._aov_settings): Depth (above), Ambient Occlusion (spread, fall
+    off, max distance; bright / dark colours stay in Render Settings), Motion Vectors (in More AOVs). Through _set, so they
+    follow "Only on layer".
+  * **The eye never starts a render.** Status JSON "aovsEmpty" (TranslatedScene::Output::emptyAovs: passes nothing in the scene
+    makes); pass names turn grey with "- not rendered" / "- not in scene". The eyed pass (only that one) is in optionVar
+    bvViewAovs, so the next render the user starts makes it.
+  * Render Settings: AOV lists in a formLayout (two equal columns from the top), Colour Management button in a row layout.
+    Not seen in the GUI.
+- 2026-12-01 (later still; user saw the panel again: group rows like pass rows, groups start at the top, sliders struck out per
+  pass, guides back, black outline in the Depth layer). `tools/maya_postfx_layers_test.py` 40 OK, smoke test 172 OK. GUI not seen.
+  * **Object group header = a pass row's columns**: arrow, box (new: group on / off), eye, room where the disk would be, up /
+    down, name. Text: `groupoff N` line + the group's pass lines written `on <row and group> own <row>` (the renderer reads
+    "on" only; postfx.cpp untouched). A new group goes to the TOP of the list.
+  * **Per-pass controls** (post_fx_panel.py DEPTH_BLUR / KEEP_HIGHLIGHTS): Depth Blur only on GI, Refractions, Volume, Depth;
+    Keep Highlights only on Specular Lighting, Reflections, Refractions, Depth. A pass without the control has its value set to 0.
+  * "AOV Settings" is a fold-down (closed to start) inside the pass's fold-down.
+  * **Normals, Depth, Object ID viewable from every render** (Renderer::currentAov falls back to the normal buffer / object-ID
+    image when the pass wasn't asked for; panel FREE_GUIDES: never "not rendered", eye asks for nothing). Reflection Strength,
+    Refraction Depth / Direction, World Position, UV, Motion Vectors, Cryptomatte still need their eye on + the next render.
+  * **Depth outline fixed**: the free depth was averaged over all samples, so a pixel half on the background read as half the
+    distance (a near = dark line round every object). kGuides divides by the samples that hit (albedo's 4th value, PostGpuInputs::
+    cover); the Depth layer and the saved normalized Z mix object value and background value by coverage. Background = far
+    (white; black when inverted or Set Environment Rays to Black), as Redshift. Lens blur / edge-aware read the same depth.
+- 2026-12-01 (evening; user: decal normals look off, a no-bump normal pass, Spread, what Keep Highlights / Hold Strength do).
+  Panel test 40 OK, smoke 172 OK. GUI not seen by the user. Sheet: scratchpad spread/sheet.png (textures scene, plain / bump /
+  spread 20 / both).
+  * New AOV `normals_smooth` (AovNormalsSmooth, "Normals (No Bump)", layer NNoBump; AOV programs; More AOVs list): the shading
+    normal before bump / normal maps. Follow Bumps asks for it (postFxNeededPasses) and then reads the bumps alone: kBumpRelief =
+    bulge of the bumped guide minus bulge of the smooth normals, neighbours only on the same object (PassFx::pureBump; no ring
+    average). Without the pass: the old kRelief + ring average. Bevels, plain curves and object edges (decals) no longer count.
+  * Spread (PostPass::spread, "Spread px", reflections / specular): only light standing out above its local bell average spreads;
+    max filter (by luminance) with a bell falloff, across then down (kBellLine, kSpread), on squeezed values x/(1+x) so HDR glints
+    don't reach further than plain highlights; adds max(grown - own, 0); Follow Bumps keeps it off hollows (x clamp(1 + 6 a b, 0,
+    1)). Edge Aware = same object only. Strong at 20 px on the very bright textures scene.
+  * Relief / spread now applied after the edge-pixel blend in kComposite (they were mixed out at edges before).
+  * Decal normals (user's screenshot of a handle with L / R / lock decals; scene not found among recent files): not diagnosed.
+    The normal buffer is faced to the camera; a back-wound decal shows its flat geometric normal.
+- 2026-12-01 (night; user: see the bump-only result, order spread -> blur -> follow bumps, decal normals on BV_Test.mb's
+  handle, do we have Redshift's BRDF / diffuse models). Panel test 43 OK, smoke 172 OK. GUI not seen by the user.
+  * **Bump Only (temporary)** in More AOVs (panel key bump_relief): `bvRenderView -aov bump_relief` shows the Normals (No Bump)
+    pass as what Follow Bumps reads (RenderSession::setReliefView / reliefFx_, PostFx solo "bump_relief" -> kReliefView: 0.5 x
+    clamp(1 + 6 x relief, 0, 2): grey flat, bright tops, black hollows). Its eye asks for normals_smooth. Remove when done.
+  * Spread is now added to the pass BEFORE its blur (kAddInto), and Follow Bumps multiplies the blurred result (spread included)
+    afterwards: order spread -> blur -> follow bumps (user's request). Sheet: scratchpad spread/sheet2_*.png.
+  * BV_Test.mb handle decals (LuxeraRig1 HandleMain, dark-grey rsDarkGrayPlastic pieces polySurface5.001 / 7.001 / 11.001 /
+    13.001 / 14.001 "Remeshed"): flat pieces whose stored vertex normals point AGAINST their faces at 16-18% of corners
+    (healthy meshes here: 1-5%), no UVs at all, plus an SG bump (rsBumpMap6) that can't do anything without UVs. The odd
+    Normals-pass look is the meshes' own normals (scratchpad bvtest/handle.py). Fix is in the mesh (Set to Face / Conform).
+  * Redshift classic refl_brdf: Beckmann and GGX built, Ashikhmin-Shirley drawn as GGX (warned). Diffuse Model (Oren-Nayar /
+    d'Eon Lambertian Spheres / EON) and diffuse roughness: attributes exist on bvStandardMaterial, NOT built (plain Lambert).
+
+2026-12-01, session 18 (MAYA-08; user: EON + Ashikhmin-Shirley, Architectural / Car Paint / Skin / Shadow Catcher / Toon, test scene
+Z:/_PersonalFiles/Matt Peroutka/MayaTests/Maya/scenes/BrianTest_Scene1.mb (never save over it), "Redshift broke"). Furnace as before
+except glass skip inside (below), light AOVs sum 1.00000, Maya smoke test (see end). GUI not seen by the user. Scratch: scratchpad
+calib2/ (mk.py builds 116 Redshift test scenes: ortho ball r5, 'dir' / 'side' / 'dome' lights; rs_render.ps1 renders them with
+Redshift GPU; bv_render.py renders them with BrianVision; cmp.py compares; onfit.py; bench_maya.py), scene1/ (scratch copies).
+- **Hypershade bug (ours, all sessions since 4):** `callbacks -clearAllCallbacks -owner brianvision` IGNORES -owner and clears every
+  plug-in's hooks (checked in mayapy), so loading our plugin wiped Redshift's Hypershade hooks (its nodes fell into Maya's sections:
+  the user's "Redshift broke"). hypershade.py now removes only its own callbacks (removeCallback with the same function objects, kept
+  in a sys.modules entry that survives reloads). NEVER use clearAllCallbacks. Needs a Maya restart with the new build.
+- **BrianTest_Scene1's missing spheres are the scene, not Redshift**: its Render Setup layer's "AllObjects" collection lists only
+  Floor, pSphere1, pCube1; the Car Paint / Architectural / Toon spheres were added later and are only in the legacy layer membership
+  (editRenderLayerMembers lists them; Redshift follows the collection and leaves them out). BrianVision follows the legacy
+  membership (MFnRenderLayer::inCurrentRenderLayer) and renders them: OPEN, differs from Redshift / Render Setup when they disagree.
+- **Hair flag clash fixed (all scenes):** LobeHair was 128 = LobeRsSheen, so every classic RedshiftMaterial was shaded AS HAIR in the
+  full programs (any scene with hair, photon caustics or volumes, and now the new materials). LobeHair = 4096.
+- Full programs ("kHair") now also run when a material needs: rough diffuse, Ashikhmin-Shirley, a reflection strength curve, full-
+  colour metal (flakes) or a shadow catcher (Impl::anyFullShading). prepareClosure / resolveMaterial / specularFresnel are templated
+  <kFull>: their new fields are written only there. **Speed lesson**: the closure is passed by address to directLight, so fields
+  written in the plain programs cost even if never read (+14-31% measured until the writes went under `if constexpr (kFull)`).
+- **EON** (eonBrdf, microfacet.h; Material::diffuseRoughness > 0): matches Redshift's EON exactly (1.000, roughness 0.5 / 1, albedo
+  0.8 / 0.2, side light and dome). White furnace 1.002.
+- **Classic Oren-Nayar** (orenNayarBrdf; diffuseRoughness < 0): Redshift's "Oren-Nayar" (Standard Material's default model, the
+  classic Material's and Architectural's diffuse roughness) is the 1994 simplified ON with sigma = pi x roughness (radians): within
+  0.6% under directional, rect and point lights. Redshift's DOME lights it far brighter (0.93 of Lambert at the centre where the
+  formula allows 0.56): ours 0.65-0.68 of Redshift under a dome. Not copied (a dome-only exception; ask the user). d'Eon Lambertian
+  Spheres ignores roughness in Redshift and is within 3-4% of Lambert: drawn as Lambert. Translator diffuseRoughness(fn, model).
+- **Ashikhmin-Shirley** (ashikhminD / ashikhminReflection; Material::ashikhmin / coatAshikhmin, sampled as Beckmann): exponent
+  2/alpha^2 - 2, normalised (e+2) (the paper's e+1 read 7% dark at roughness 0.6), f = D / (4 (h.wo) max(n.wo, n.wi)). Within
+  0.5% of Redshift at roughness 0.1 / 0.3 / 0.6, dome and light, reflection and coat. Read for classic Material, SubSurfaceScatter,
+  Skin, Architectural, Car Paint; bvStandardMaterial.rs_ashikhmin (converter sets it from refl_brdf 2).
+- **Reflection strength curves** (Material::specularCurve* / coatCurve*: facing + (edge - facing) (1 - cos)^curve, at the VIEWING
+  angle n.wo, not the facet's: Redshift's, measured): Car Paint spec / clear coat, Architectural with BRDF Fresnel off.
+- **Architectural** (redshiftArchitectural): diffuse + roughness (ON), reflection (IOR Fresnel locked to refr_ior or own, conductor
+  n/k -> metal with the diffuse under it lit by 1 - reflectivity x F, or the curve), base-layer reflection (top -> coat), Refl Is Metal
+  = reflection tinted by the diffuse colour (diffuse unchanged), glass WITHOUT rsTransmission (conserves energy: 1.000 in a white dome,
+  as Redshift), anisotropy, falloff, cutout, additional colour. Translucency: Redshift renders it as plain glass, so ignored. All 12
+  cases within ~1-4% of Redshift (dir light cases: the mirror dot, see below). Not read: AO, hl_vs_refl_balance, refl_hl_only, No Bump.
+- **Car Paint** (redshiftCarPaint): measured: layers stack (not added). Base = diffuse x diffuse_weight with the colour blended
+  base -> edge by (1 - cos)^edge_color_bias (OpFresnel user curve: within 0.2%); spec layer + clear coat with curves; flakes = metal
+  patches (OpFlakes: cubes of flake_scale cm in object space, chance 0.19 x density^2, Material::metalFullColour so they keep the base
+  colour). Default paint in a white dome within 1-2% of Redshift; flakes alone ~1.25x. Flake normals / strength / decay not read.
+- **Toon** (redshiftToon): no Tonemap = Lambert + GGX highlight (exact, 1.000) + rim: unlit band of rim colour x weight x 0.52 where the
+  facing ratio ramps from width + 0.13 softness down to width - 0.03 softness (fitted at width 0.2 / softness 1 only; 2-3%). Tonemaps
+  (Redshift's Tonemap Pattern halftones; a Maya ramp there renders BLACK in Redshift) and light lists not read.
+- **Matte Shadow Catcher** (redshiftShadowCatcher; LobeShadowCatcher, catcherVisibility in pathtracer.cu, camera hits, full programs):
+  background (colour + alpha, or the environment behind with alpha 0) mixed towards the shadow colour / alpha by one light sample's
+  transmittance (lights picked as for shading; the dome gives a soft contact shadow). Matches Redshift's colours and alpha closely;
+  the dome's contact shadow a bit weaker (floor alpha 0.011 vs 0.016) and grainier. Not read: Catch Diffuse, reflections, AO, ambient,
+  emissive, transparency (warned). Other rays see a plain diffuse.
+- **Skip Inside Reflections** now lets the light out (c.rsTransmission when inside): Redshift's glass ball reads 1.000 in a white dome;
+  furnace "glass skip inside" 0.897 -> 0.963. Inside-glass renders a little slower (+4% on a glass ball: longer paths).
+- Skin: already read (session 13); the test scene has none (its SubSurfaceScatter uses preset 5). Shader Switch is in the scene but
+  unassigned: not read yet.
+- BrianTest_Scene1 (scratch copy with all spheres in the collection, cameraShape1, 960x540) vs Redshift: Car Paint 0.94-0.98, SSS
+  ball 0.97, Architectural 0.95, Toon 1.03, floor / background 1.00. Glass cube still differs (older open item).
+- Pre-existing, seen today: a 0-angle directional light leaves a tiny bright dot in perfect mirrors (Redshift: none); classic Material
+  anisotropy 11-19% darker than Redshift (Beckmann / GGX); roughness-0.1 highlights under a directional light 4-9% brighter.
+- Speed: bvrender was 11% / 28% slower (basic / cells) than the 01:14 build: found and fixed next session (the sampling pattern).
+- Maya smoke test 172 OK. Published to C:/build/BrianVision/publish.
+- mayapy gotcha: a script named copy.py (or any stdlib name) next to itself crashes maya.standalone.initialize.
+
+2026-12-02, session 18 (cont.; user: curves rendered from object settings, Redshift Skin on a curve to match, set overrides off by
+default, find the slowdown). GUI not seen by the user. Scratch: scratchpad scene1/ (scene1_skin.mb = scratch copy with rsSkin1
+plugged into rsCurveSet1.shader; curve_test.py headless set / curve checks, all OK).
+- **The slowdown found and fixed**: session 17's low-discrepancy pattern drew the first 16 numbers of every camera sample through
+  Rng::next(): the Sobol + 3 Owen scrambles written out at every one of the dozens of call sites (and 6 words of Rng state carried
+  everywhere) cost every render 9-28% (cells 11.2 s vs 8.6 s before it). Tried and dropped, all slower: the work in a __noinline__
+  function taking the Rng by reference (~2x: Rng forced into memory), one taking plain values (~2x: a call at every site), a cheap
+  R2 lattice (still +5-8% and NO noise gain: -5 / +6 / +3%), a CPU-made Sobol table read per draw (+20%). Now: Rng is one hash
+  again; patternPair() (the Owen-scrambled Sobol) gives only the pixel and lens positions, once per sample. bvrender 1280x720 1024
+  spp: basic 5.73 / materials 6.50 / lights 8.05 / cells 8.59 s vs the 01:14 build 5.98 / 6.77 / 8.39 / 8.68 s. Noise at 64 spp vs
+  plain random: 0 to -1% (the 16-number pattern gave -10..-18% at a fixed sample count but, as session 17 found, no time saved
+  with adaptive sampling, the default for finals). BV_SAMPLER=random still turns the pattern off.
+  **Lesson**: anything added to Rng::next() is paid at every draw site; never put per-draw work there.
+- **Curves as geometry** (curve() / curveMesh() in SceneTranslator.cpp): NURBS curves render when they are in a Redshift Curve Set
+  (now also its `shader` slot: Redshift's way to give a curve set a material; rsHairShader / bvHairShader still read), in a
+  bvObjectSettings set with the new Curves section on (curveOverride, curveRender, mode Ribbon / Thick, width, sampleRate,
+  curveSides, curveCaps, shader message; Redshift's names where it has them; nearest set wins over Redshift's), or with
+  bvRenderCurve. A hair material (or none: default hair) -> OptiX round strands as before; any other material -> a mesh made here:
+  Thick = round tube (parallel-transport frames, the twist of a closed curve spread along it, caps on open ends, uvs u along /
+  v around), Ribbon = a strip across the view (camera at translate time; turns stale if only the camera moves in IPR). Built in the
+  curve's object space, placed by its world matrix. Segments: Sample Rate per span AND at least one per half radius (40 segments on
+  a 39 cm ring showed bands). **Redshift's Width is the RADIUS in world cm** (measured: Thick width 1 = 2 cm thick, independent of
+  the curve's scale 6.26); ours the same (bvRenderCurve's bvCurveWidth keeps its old meaning, the width across). Sides default 32
+  (16 showed faint bands under subsurface).
+- **BrianTest_Scene1 ring** (nurbsCircle1, Redshift Curve Set Thick width 1, RedshiftSkin): in the user's file the Skin is NOT plugged
+  in (Redshift logs "Invalid material being set for mesh 'rsCurveSet1'! Using the RED material." and draws it red). Plug
+  rsSkin1.message into rsCurveSet1.shader. With that (scratch copy): ring thickness equal to the pixel, whole ring 1.01 / 1.01 /
+  1.01 of Redshift (front 1.07-1.09, lit top 0.96-0.97).
+- Maya smoke test 172 OK; published. Pixel / lens pattern still draws (and drops) the four stream numbers it replaced: skipping them
+  lined the Material Blender pick up with another choice (25% blend read 66%).
+- bvObjectSettings made by BrianVision > Object Settings > Create start with every override off (set by bvCreateObjectSettings, not as
+  attribute defaults: sets saved earlier keep their overrides). The user's bvObjectSettings2 (pSphere3) has Matte on, alpha 0:
+  Matte isn't behind an override switch, so that sphere is a hole in our renders (Redshift ignores our sets).
+
+2026-12-02, session 18 (cont. 2; user: curve sides faceted; our own nodes for every Redshift node we read; Store To AOV x3;
+UV Projection; start a particle-instancing set for Alembic points). Maya smoke test 184 OK (12 new node types), furnace
+unchanged, light AOVs sum 1.00000. GUI not seen by the user (AE layouts only checked to parse). Scratch: scratchpad scene1/
+nodes_test.py (twins render pixel-identical to Redshift's, store passes, UV projection, flakes, shader switch: all OK),
+curve_test.py (all OK).
+- Curve tubes: Sides is now a minimum (default 8); sides and segments follow the tube's size on screen (edges ~3 px, as
+  Redshift's 4 px tessellation; pixelsPerCmAt1cm_ at the curve's nearest point). The skin ring is smooth now.
+- **Node IDs claimed 2026-12-02** (NODE_IDS.csv, 0x00143507-12): bvSkin, bvCarPaint, bvArchitectural, bvToonMaterial,
+  bvMatteShadowCatcher, bvSubSurfaceScatter, bvStoreColorToAOV, bvStoreScalarToAOV, bvStoreIntegerToAOV, bvUVProjection, bvFlakes,
+  bvShaderSwitch (all in ShaderNodes.cpp g_types). (NODE_IDS.csv also shows the user's Alembic points node: abcPointsShape
+  0x00143503, AbcImport.mll upgrade.)
+- **Twins**: attribute tables generated from the installed Redshift by `mayapy tools/make_redshift_twin_tables.py` ->
+  maya/src/RedshiftTwinTables.h (names, defaults, enums, ranges; bump inputs as K::Vector; new AttrKind::Float3 = children 0/1/2);
+  AE templates by `python -I tools/make_twin_ae_templates.py` from Redshift's AE templates (same sections and labels; our bump
+  control). The translator reads twin and Redshift node through the same function (dispatch by `kind`, the type minus its
+  bv / Redshift prefix). Converter: Redshift Skin and SubSurfaceScatter now become their exact twins (no longer an approximating
+  Standard Material); Store To AOV lists -> our 8 fixed slots (_store_aov). Icons: make_node_icons.py entries.
+- **Store Color / Scalar / Integer To AOV**: material plugged into beauty_input passes through; each named value goes to a custom
+  pass. Scene::customAovs (names, at most 8), Material::aovStores; AovCustom0..7 (AovCount 30; aovMask still fits 32 bits;
+  bv::customAovId / kMaxCustomAovs for the Maya side); saved under the scene's names (AovImage::name / layer()). On whenever the
+  scene has store nodes and AOVs are on (finishCustomAovs); no aov_custom switches on bvRenderGlobals. GPU: written by the graph
+  closest hit at the camera's first hit (HitShading::pixel), atomicAdd into the pass. Materials with stores use their own closest
+  hits (__closesthit__*Stores, runHitGraphs<kStores>) so the ordinary graph programs keep their old loop. **Speed lesson**: a
+  second runGraph call site in runHitGraphs cost node-graph renders 18%; folded into the one loop it was still 4-6%: hence the
+  separate programs. Integer passes are averaged over the pixel like any AOV (warned).
+- **UV Projection** (OpUvProjection + OpSetUv mode 5: planar / spherical / cylindrical / ball / cubic, world or object space,
+  coord scale / rotate / offset, angle u / v, uv scale / offset / rotate; the compiler adds the step for the nodes feeding Color).
+  Reference Object space read as object (warned). Not compared with Redshift.
+- **Flakes** (Redshift's Flakes and bvFlakes): OpFlakes mode i1 = 1 gives a tangent-space normal map (cells 0.05 cm / In Scale,
+  density, flake size, randomize = tilt; world / object / uv space). Its scale and look are NOT measured against Redshift.
+- **Shader Switch**: Selector + Selector Offset picks shader0..9, else Default; a connected selector (per-object user data) isn't
+  read yet (warned).
+- **Particle instancing set** (bvObjectSettings "Particle Instancing", no longer greyed): Alembic point clouds (abcPointsShape:
+  reads its outInstanceData = position, rotation in degrees, scale, objectIndex, visibility, velocity + passed-through attributes)
+  in a set with Override Particle Instancing on render as Spheres (radius = the points' scale x Radius Scale, else Radius), Points
+  (Radius x Radius Scale) or Instanced Objects (new multi message attribute instanceObjects; objectIndex picks one; a group keeps its
+  children's layout; colour Cd / color / rgbPP carried as per-copy user data; copies share geometry through copies_). Sphere mode
+  makes every point attribute readable by attribute / user-data nodes; velocity -> motion. Material: the set's Material slot
+  (shader, shared with curves). NOT tested: the user's AbcImport plugin isn't installed on MAYA-08 (user will hook up a scene).
+  A Maya instancer fed by abcPointsShape already rendered through the existing instancer reader.
+- Speed: plain scenes unchanged (basic / materials / cells 0.97-1.00 of the 01:14 build). The `nodes` scene is ~5% slower than
+  the 01:14 build (19.2 vs 18.3 s); ruled out: the store code, stack sizes, the graph loop's shape, the UV projection code. Possibly
+  session 17's "shader nodes see the bumped surface" (runHitGraphs runs detailNormal first). Open.
+
+2026-12-06 (user: FarmerJoe now manages every PC's Maya environment; dev paths via dev.env; publish as a module).
+- FarmerJoe rewrites Documents\maya\<version>\Maya.env every few minutes and hands plug-ins out as Maya modules
+  (%LOCALAPPDATA%\FarmerJoe\maya\mods\<version>\*.mod, first on MAYA_MODULE_PATH). Never edit Maya.env. A developer's own
+  extras: Documents\maya\dev.env (all versions) / Documents\maya\2026\dev.env (KEY = value; path lists appended after the
+  farm's; merged within seconds, this PC only). The rules are in FarmerJoe's farmerjoe/modules.py (maya_note). The team
+  Maya.env template moved to the MayaScripts git repo (Z:\_SharedResources\Maya\maya2026.env; never edit Z: directly).
+- MAYA-08: Documents\maya\2026\dev.env = MAYA_MODULE_PATH = C:/build/BrianVision/maya (the dev build's module; the line
+  FarmerJoe's first rewrite on 12-04 had dropped).
+- tools/publish_module.py: .mod line now `+ MAYAVERSION:2026 PLATFORM:win64 BrianVision 0.1.<build yyyymmddhhmm> ./BrianVision`
+  (version = build date, shown by moduleInfo); `--zip` also writes C:uild\BrianVision\BrianVision-module-<date>.zip with one
+  top folder (FarmerJoe unpacks that). Checked with FarmerJoe's own mod_text(): it makes the path absolute correctly. For the
+  farm: Admin > Plugins > Maya > "Module or plug-in", kind ".mod file", the publish folder or the zip; leave MAYA-08 out of that
+  item (else the farm copy, first on MAYA_MODULE_PATH, shadows the dev build).

@@ -479,6 +479,23 @@ Scene furnaceScene(bool meshBalls)
     m.skipInsideReflections = true;
     m.name = "glass skip inside";
     mats.push_back(m);
+    // BV_FURNACE_FULL=1: also materials only the full programs draw (the scene then runs those).
+    if (std::getenv("BV_FURNACE_FULL"))
+    {
+        m = Material{};
+        m.baseColor = white;
+        m.specularWeight = 0.0f;
+        m.diffuseRoughness = 1.0f;
+        m.name = "rough diffuse r1";
+        mats.push_back(m);
+        m = Material{};
+        m.metalness = 1.0f;
+        m.baseColor = white;
+        m.specularRoughness = 0.5f;
+        m.ashikhmin = true;
+        m.name = "ashikhmin metal r0.5";
+        mats.push_back(m);
+    }
     s.materials = mats;
 
     const float radius = 9.0f, spacing = 22.0f;
@@ -1072,6 +1089,64 @@ Scene nodesScene(const std::string& tex)
     s.lights = {domeLight(dayGradient(), 0.6f), sunLight({0.4f, 0.8f, 0.5f}, 2.5f)};
     s.camera.position = {0, 95, 150};
     s.camera.target = {0, 2, 3};
+    s.camera.focalLengthMm = 35.0f;
+    return s;
+}
+
+// Faux Volume node: three blobs (a ball with an arm and a thin fin, one mesh each) whose emission is the node:
+// thick parts glow, the same with noise inside, thin parts glow.
+Scene fauxVolumeScene()
+{
+    Scene s;
+    s.materials = {diffuse("floor", {0.5f, 0.5f, 0.5f}, 0.6f)};
+    s.meshes.push_back(makeFloor(2000.0f, 0));
+    s.instances.push_back({0, identityTransform()});
+    auto append = [](Mesh& to, const Mesh& part, Vec3 scale, Vec3 move) {
+        const uint32_t base = uint32_t(to.positions.size());
+        for (size_t i = 0; i < part.positions.size(); ++i)
+        {
+            const Vec3 p = part.positions[i];
+            to.positions.push_back({p.x * scale.x + move.x, p.y * scale.y + move.y, p.z * scale.z + move.z});
+            Vec3 n = part.normals[i];
+            n = {n.x / scale.x, n.y / scale.y, n.z / scale.z};
+            const float l = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+            to.normals.push_back({n.x / l, n.y / l, n.z / l});
+            to.uvs.push_back(part.uvs[i]);
+        }
+        for (uint32_t i : part.indices)
+            to.indices.push_back(base + i);
+    };
+    for (int k = 0; k < 3; ++k)
+    {
+        Material m = diffuse(k == 0 ? "thick glow" : k == 1 ? "thick glow, noise" : "thin glow", {0.25f, 0.3f, 0.45f}, 0.4f);
+        ShaderNode n = node(m.name.c_str(), OpFauxVolume);
+        n.in[0] = k == 2 ? colour(1.0f, 0.25f, 0.1f) : colour(0.2f, 0.8f, 1.0f);
+        n.in[1] = colour(1, 1, 1);
+        n.f[0] = k == 2 ? 0.5f : 0.12f;
+        n.f[1] = 3.0f;
+        n.f[2] = k == 1 ? 1.0f : 0.0f;
+        n.f[3] = 100.0f;
+        n.f[4] = 1.0f;
+        n.i = {1, 4, k == 2 ? 1 : 0, 3};
+        m.emissionWeight = 1.0f;
+        m.emissionColor = {1, 1, 1};
+        m.emissionColorTexture.node = int(s.shaderNodes.size());
+        s.shaderNodes.push_back(n);
+        s.materials.push_back(m);
+        const Mesh ball = makeSphereMesh(1.0f, 48, 96, uint32_t(k + 1));
+        Mesh blob;
+        blob.materialId = uint32_t(k + 1);
+        append(blob, ball, {8, 8, 8}, {0, 10, 0});         // body
+        append(blob, ball, {7, 1.6f, 1.6f}, {10, 12, 0});   // arm
+        append(blob, ball, {0.5f, 5, 5}, {-9, 10, 0});      // thin fin
+        append(blob, ball, {1.5f, 6, 1.5f}, {-3, 4, 0});    // legs
+        append(blob, ball, {1.5f, 6, 1.5f}, {3, 4, 0});
+        s.meshes.push_back(blob);
+        s.instances.push_back({uint32_t(k + 1), translate(float(k - 1) * 34.0f, 0, 0)});
+    }
+    s.lights = {domeLight(dayGradient(), 0.5f), sunLight({0.4f, 0.8f, 0.5f}, 1.5f)};
+    s.camera.position = {0, 30, 120};
+    s.camera.target = {0, 10, 0};
     s.camera.focalLengthMm = 35.0f;
     return s;
 }
@@ -2134,6 +2209,7 @@ bool makeTestScene(const std::string& name, const std::string& textureFolder, Sc
     else if (name == "bumptest") out = bumpTestScene(textureFolder);
     else if (name == "nodes") out = nodesScene(textureFolder);
     else if (name == "motion") out = motionScene();
+    else if (name == "fauxvolume") out = fauxVolumeScene();
     else if (name == "texfloor") out = texFloorScene(textureFolder);
     else if (name == "nested") out = nestedScene(textureFolder);
     else if (name == "cup") out = cupScene(textureFolder);

@@ -98,22 +98,35 @@ HOOKS = [
 ]
 
 
+# The functions actually registered, kept where a reload of this module can still find them:
+# removeCallback needs the very same function object. NEVER use "callbacks -clearAllCallbacks":
+# it ignores -owner and wipes every plug-in's hooks (Redshift's nodes then fell into Maya's
+# own Hypershade sections; checked in mayapy 2026-12-01).
+import sys as _sys
+_REGISTERED = _sys.modules.setdefault("_brianvision_hypershade_registered", type(_sys)("_bv"))
+if not hasattr(_REGISTERED, "items"):
+    _REGISTERED.items = []
+
+
 def register():
     if cmds.about(batch=True):
         return
     unregister()
     for hook, fn in HOOKS:
         cmds.callbacks(addCallback=fn, hook=hook, owner=OWNER)
+        _REGISTERED.items.append((hook, fn))
     _refresh_open_hypershades()
 
 
 def unregister():
     if cmds.about(batch=True):
         return
-    try:
-        cmds.callbacks(clearAllCallbacks=True, owner=OWNER)
-    except RuntimeError:
-        pass
+    for hook, fn in _REGISTERED.items:
+        try:
+            cmds.callbacks(removeCallback=fn, hook=hook, owner=OWNER)
+        except RuntimeError:
+            pass
+    _REGISTERED.items = []
     _refresh_open_hypershades()
 
 

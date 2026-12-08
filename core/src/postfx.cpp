@@ -17,6 +17,7 @@ PostBlend blendNamed(const std::string& n)
     if (n == "softlight") return PostBlend::SoftLight;
     if (n == "overlay") return PostBlend::Overlay;
     if (n == "normal") return PostBlend::Normal;
+    if (n == "none") return PostBlend::None;
     return PostBlend::Add;
 }
 
@@ -29,6 +30,7 @@ const char* blendName(PostBlend b)
     case PostBlend::SoftLight: return "softlight";
     case PostBlend::Overlay: return "overlay";
     case PostBlend::Normal: return "normal";
+    case PostBlend::None: return "none";
     default: return "add";
     }
 }
@@ -93,7 +95,14 @@ PostFxSettings parsePostFx(const std::string& text)
             else if (what == "guides")
                 s.guides = v != 0;
             else
-                s.exposure = v;
+            {
+                // "exposure <stops> [on 0|1]": off keeps the value for when it's turned on again.
+                std::string key;
+                int on = 1;
+                if (in >> key && key == "on")
+                    in >> on;
+                s.exposure = on ? v : 0.0f;
+            }
             continue;
         }
         while (in >> name)
@@ -138,6 +147,11 @@ PostFxSettings parsePostFx(const std::string& text)
             p.bumpFollow = f("bumpFollow", 0);
             p.highlights = f("highlights", 0);
             p.holdStrength = f("holdStrength", 0);
+            p.spread = f("spread", 0);
+            p.depthNear = f("depthNear", 0);
+            p.depthFar = f("depthFar", 0);
+            p.invert = f("invert", 0) != 0;
+            p.envBlack = f("envBlack", 0) != 0;
             tint(p.tint);
             s.passes.push_back(p);
         }
@@ -236,7 +250,8 @@ std::string postFxText(const PostFxSettings& s)
         o << "pass " << p.key << " group " << p.group << " on " << (p.on ? 1 : 0) << " blend " << blendName(p.blend) << " amount " << p.amount
           << " blur " << p.blur << " depthBlur " << p.depthBlur << " chroma " << p.chroma << " edgeAware "
           << (p.edgeAware ? 1 : 0) << " distanceBlur " << p.distanceBlur << " dispersion " << p.dispersion << " bendBlur " << p.bendBlur
-          << " bumpFollow " << p.bumpFollow << " highlights " << p.highlights << " holdStrength " << p.holdStrength << " tint "
+          << " bumpFollow " << p.bumpFollow << " highlights " << p.highlights << " holdStrength " << p.holdStrength << " spread " << p.spread << " depthNear " << p.depthNear
+          << " depthFar " << p.depthFar << " invert " << (p.invert ? 1 : 0) << " envBlack " << (p.envBlack ? 1 : 0) << " tint "
           << p.tint[0] << " " << p.tint[1] << " " << p.tint[2] << "\n";
     const auto& d = s.diffusion;
     o << "diffusion on " << d.on << " mode " << d.mode << " intensity " << d.intensity << " radius " << d.radius
@@ -271,8 +286,8 @@ std::string postFxText(const PostFxSettings& s)
 
 bool passAdjusted(const PostPass& p)
 {
-    return p.on && (p.blend != PostBlend::Add || p.amount != 1.0f || p.blur > 0.0f || p.depthBlur > 0.0f ||
-                    p.chroma != 0.0f || p.distanceBlur > 0.0f || p.dispersion != 0.0f || p.bendBlur > 0.0f || p.bumpFollow > 0.0f || p.tint[0] != 1.0f ||
+    return p.on && p.blend != PostBlend::None && (p.blend != PostBlend::Add || p.amount != 1.0f || p.blur > 0.0f || p.depthBlur > 0.0f ||
+                    p.chroma != 0.0f || p.distanceBlur > 0.0f || p.dispersion != 0.0f || p.bendBlur > 0.0f || p.bumpFollow > 0.0f || p.spread > 0.0f || p.tint[0] != 1.0f ||
                     p.tint[1] != 1.0f || p.tint[2] != 1.0f || !isLightPass(p.key));
 }
 
@@ -289,13 +304,16 @@ std::vector<std::string> postFxNeededPasses(const PostFxSettings& s)
     for (const PostPass& p : s.passes)
         if (passAdjusted(p))
         {
-            add(p.key);
+            if (p.key != "depth") // (depth comes with every render)
+                add(p.key);
             if ((p.distanceBlur > 0.0f || p.dispersion != 0.0f) && p.key == "refractions")
                 add("refr_depth");
             if (p.holdStrength > 0.0f && (p.key == "reflections" || p.key == "specular_lighting"))
                 add("refl_strength");
             if (p.bendBlur > 0.0f && p.key == "refractions")
                 add("refr_vector");
+            if (p.bumpFollow > 0.0f)
+                add("normals_smooth"); // (Follow Bumps: bumped minus smooth normals = the bumps alone)
         }
     if (s.guides)
         for (const char* k : {"normals", "depth", "object_id", "refl_strength", "refr_depth", "refr_vector"})

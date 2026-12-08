@@ -57,6 +57,8 @@ struct ResolvedMaterial
     float3 baseColor;
     float baseWeight;
     float metalness;
+    float diffuseRoughness;
+    float3 specCurve, coatCurve; // reflection strength curves (full programs), see GpuMaterial
 
     float3 specularColor;
     float specularWeight;
@@ -149,6 +151,10 @@ struct Closure
     bool beck, coatBeck; // Beckmann highlight shape (reflection/refraction, coat)
     bool noInsideReflect; // inside glass with Skip Inside Reflections: only refraction
     bool rsTransmission;  // refraction not reduced by the surface's reflection (Redshift match)
+    // Read only by the full programs (kHair): the plain ones drop them (written, never read).
+    float diffRough;      // rough diffuse: > 0 EON, < 0 classic Oren-Nayar (-value), 0 = Lambert
+    float3 specCurve, coatCurve; // reflection strength curves: (facing, edge, exponent), exponent 0 = off
+    bool ashik, coatAshik; // Ashikhmin-Shirley highlights (beck / coatBeck are on too: sampled as Beckmann)
     // Hair fibres (makeHairClosure; only in the kHair programs) reuse the fields above (glassReflect < 0
     // marks them). (A HairParams member here made the programs carrying it 57% slower, hair or not.)
 };
@@ -156,9 +162,20 @@ struct Closure
 __device__ __forceinline__ float3 toLocal(const Closure& c, float3 w) { return f3(dot(w, c.t), dot(w, c.b), dot(w, c.n)); }
 __device__ __forceinline__ float3 toWorld(const Closure& c, float3 w) { return c.t * w.x + c.b * w.y + c.n * w.z; }
 
-// Dielectric base reflection colour for a facet, with the thin film blended in.
+// A reflection strength curve (Redshift's Car Paint / Architectural BRDF curve): facing + (edge - facing) (1 - cos)^e.
+__device__ __forceinline__ float curveFresnel(float3 curve, float cosI)
+{
+    const float x = fminf(fmaxf(1.0f - cosI, 0.0f), 1.0f);
+    return curve.x + (curve.y - curve.x) * powf(x, curve.z);
+}
+
+// Dielectric base reflection colour for a facet, with the thin film blended in. kFull: the full programs, which
+// also draw strength curves.
+template <bool kFull = false>
 __device__ __forceinline__ float3 specularFresnel(const Closure& c, float cosI)
 {
+    if (kFull && c.specCurve.z > 0.0f) // (at the viewing angle, not the facet's: as Redshift's, measured)
+        return f3(curveFresnel(c.specCurve, c.wo.z));
     const float f = fresnelDielectric(cosI, c.eta);
     if (c.filmWeight <= 0.0f)
         return f3(f);
@@ -191,6 +208,7 @@ __device__ __forceinline__ float reflectStrength(const Closure& c, const Resolve
 // minAlpha blurs very sharp lobes ("filter glossy"): used once a path has gone matte or
 // rough, where sharp reflections would only add noise to soft indirect light.
 // ggxTable / sheenTable: the directional-albedo tables (see microfacet.h).
+template <bool kFull = false>
 __device__ inline Closure prepareClosure(const ResolvedMaterial& m, float3 n, float3 tangent, float3 woWorld, bool front,
                                          float minAlpha, const float* ggxTable, const float* sheenTable,
                                          const float* anisoTable, const float* glassTable, float etaNested = 0.0f)
@@ -223,7 +241,19 @@ __device__ inline Closure prepareClosure(const ResolvedMaterial& m, float3 n, fl
     c.beck = (m.lobeFlags & LobeBeckmann) != 0;
     c.coatBeck = (m.lobeFlags & LobeCoatBeckmann) != 0;
     c.noInsideReflect = !front && !m.thinWalled && (m.lobeFlags & LobeSkipInsideRefl) != 0;
-    c.rsTransmission = (m.lobeFlags & LobeRsTransmission) != 0;
+    // Skip Inside Reflections: the light that would reflect inside leaves instead (Redshift: a glass ball
+    // with it reads 1.000 in a white dome; dropping that light lost 4%, measured 2026-12-01).
+    c.rsTransmission = (m.lobeFlags & LobeRsTransmission) != 0 || c.noInsideReflect;
+    // Only the full programs read these; written only there (the closure is passed by address to directLight, so
+    // the plain programs would keep the writes and pay for them: measured +14-31% before this).
+    if constexpr (kFull)
+    {
+        c.diffRough = m.diffuseRoughness;
+        c.specCurve = m.specCurve;
+        c.coatCurve = m.coatCurve;
+        c.ashik = (m.lobeFlags & LobeAshikhmin) != 0;
+        c.coatAshik = (m.lobeFlags & LobeCoatAshikhmin) != 0;
+    }
     // Seen from inside the material only where there is an inside: solid glass. The back of an opaque
     // surface (a plane from behind, the inside of a cut-out shell) is a surface in air like its front;
     // it was shaded with glass-from-inside reflectance (a mirror past 42 degrees, losing 7% in the furnace).
@@ -247,8 +277,9 @@ __device__ inline Closure prepareClosure(const ResolvedMaterial& m, float3 n, fl
     c.glassReflect = 0.0f;
     c.coatIor = m.coatIor;
     c.specWeight = m.specularWeight;
-    c.sheenRoughness = m.sheenRoughness;
-    c.metalF0 = m.baseColor * m.baseWeight;
+    const bool rsSheen = (m.lobeFlags & LobeRsSheen) != 0;
+    c.sheenRoughness = rsSheen ? -fmaxf(m.sheenRoughness, 0.02f) : m.sheenRoughness; // (negative: Redshift's formula in sheenBrdf)
+    c.metalF0 = (kFull && (m.lobeFlags & LobeMetalFullColour)) ? m.baseColor : m.baseColor * m.baseWeight;
     c.metalTint = m.specularColor;
     c.specColor = m.specularColor;
     if (c.refrSplit)
@@ -265,19 +296,20 @@ __device__ inline Closure prepareClosure(const ResolvedMaterial& m, float3 n, fl
 
     // Coat sits on the outside only.
     const float coatW = inside ? 0.0f : m.coatWeight; // (not on the inside of solid glass)
-    const float coatF = coatW > 0.0f ? fresnelDielectric(nv, m.coatIor) : 0.0f;
+    const float coatF = coatW > 0.0f ? ((kFull && m.coatCurve.z > 0.0f) ? curveFresnel(m.coatCurve, nv) : fresnelDielectric(nv, m.coatIor)) : 0.0f;
     float3 below = f3(1.0f - coatW * coatF) * lerp(f3(1.0f), m.coatColor, coatW);
 
     // Sheen. The light it reflects (from the table, for this view angle) is taken from the
     // layers below, so the material stays energy conserving.
-    const float sheenAlbedo = m.sheenWeight > 0.0f ? lookupAlbedo(sheenTable, nv, sheenTableV(c.sheenRoughness)) : 0.0f;
+    const float sheenAlbedo = m.sheenWeight > 0.0f ? lookupAlbedo(sheenTable, nv, sheenTableV(m.sheenRoughness)) : 0.0f;
     const float3 sheen = below * m.sheenColor * m.sheenWeight;
-    below = below * (1.0f - m.sheenWeight * maxComponent(m.sheenColor) * sheenAlbedo);
+    if (!rsSheen) // (Redshift's classic sheen adds on top without dimming what is below: measured)
+        below = below * (1.0f - m.sheenWeight * maxComponent(m.sheenColor) * sheenAlbedo);
 
     const float metal = m.metalness;
     const float3 dielectric = below * (1.0f - metal);
     const float trans = m.transmissionWeight;
-    const float3 specF3 = specularFresnel(c, nv);
+    const float3 specF3 = specularFresnel<kFull>(c, nv);
     const float specF = luminance(specF3) * m.specularWeight;
     const float3 underSpec = dielectric * ((1.0f - trans) * (1.0f - specF));
     const float sss = m.subsurfaceWeight;
@@ -316,7 +348,9 @@ __device__ inline Closure prepareClosure(const ResolvedMaterial& m, float3 n, fl
     // reflect at this angle (measured: Redshift's diffuse weight 0 darkens those bands ~40%).
     if (metal > 0.0f && (m.diffuseUnderMetal.x + m.diffuseUnderMetal.y + m.diffuseUnderMetal.z) > 0.0f)
     {
-        const float3 fm = metalFresnel(c, nv);
+        // (Lit by what the metal doesn't reflect; a reflection weight below 1 leaves more: Redshift's
+        // Architectural conductor, measured.)
+        const float3 fm = metalFresnel(c, nv) * metalWeight;
         c.weight[LobeDiffuse] += below * metal * (f3(1.0f) - fm) * m.diffuseUnderMetal;
     }
     // Thin walls: translucency tinted by the colour here. Solid: the random walk makes the colour
@@ -554,11 +588,15 @@ __device__ inline float3 evalClosure(const Closure& c, float3 wi, float& pdf, ui
         const float3 h = normalize(wo + wi);
         const float woh = dot(wo, h);
 
+        // Ashikhmin-Shirley (full programs only): same sampling as Beckmann, its own lobe value.
+        auto reflect = [&](float2 a, bool bk, bool as, float& p) {
+            return (kHair && as) ? ashikhminReflection(wo, wi, a, h, p) : mfReflection(wo, wi, a, h, p, bk);
+        };
         if (c.prob[LobeCoat] > 0.0f)
         {
-            const float g = mfReflection(wo, wi, c.coatAlpha, h, lobePdf, coatBeck);
+            const float g = reflect(c.coatAlpha, coatBeck, c.coatAshik, lobePdf);
             if (!noCoat)
-                f += c.weight[LobeCoat] * (fresnelDielectric(woh, c.coatIor) * g);
+                f += c.weight[LobeCoat] * (((kHair && c.coatCurve.z > 0.0f) ? curveFresnel(c.coatCurve, wo.z) : fresnelDielectric(woh, c.coatIor)) * g);
             pdf += c.prob[LobeCoat] * lobePdf;
         }
         if (c.prob[LobeSheen] > 0.0f)
@@ -568,15 +606,15 @@ __device__ inline float3 evalClosure(const Closure& c, float3 wi, float& pdf, ui
         }
         if (c.prob[LobeMetal] > 0.0f)
         {
-            const float g = mfReflection(wo, wi, c.specAlpha, h, lobePdf, beck);
+            const float g = reflect(c.specAlpha, beck, c.ashik, lobePdf);
             if (!noSpec)
                 f += c.weight[LobeMetal] * metalFresnel(c, fmaxf(0.0f, woh)) * g;
             pdf += c.prob[LobeMetal] * lobePdf;
         }
         if (c.prob[LobeSpecular] > 0.0f || c.prob[LobeGlass] > 0.0f)
         {
-            const float g = mfReflection(wo, wi, c.specAlpha, h, lobePdf, beck);
-            const float3 fr3 = specularFresnel(c, woh);
+            const float g = reflect(c.specAlpha, beck, c.ashik, lobePdf);
+            const float3 fr3 = specularFresnel<kHair>(c, woh);
             if (!noSpec)
                 f += c.weight[LobeSpecular] * fr3 * g;
             pdf += c.prob[LobeSpecular] * lobePdf;
@@ -601,7 +639,13 @@ __device__ inline float3 evalClosure(const Closure& c, float3 wi, float& pdf, ui
         }
         if (c.prob[LobeDiffuse] > 0.0f)
         {
-            fMatte += c.weight[LobeDiffuse] * kInvPi;
+            // Rough diffuse (EON) only in the full programs (the scene's materials picked them).
+            if (kHair && c.diffRough > 0.0f)
+                fMatte += eonBrdf(c.weight[LobeDiffuse], c.diffRough, wo, wi);
+            else if (kHair && c.diffRough < 0.0f)
+                fMatte += orenNayarBrdf(c.weight[LobeDiffuse], -c.diffRough, wo, wi);
+            else
+                fMatte += c.weight[LobeDiffuse] * kInvPi;
             pdf += c.prob[LobeDiffuse] * wi.z * kInvPi;
         }
     }

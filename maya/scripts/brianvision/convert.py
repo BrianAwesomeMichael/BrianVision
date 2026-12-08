@@ -50,7 +50,20 @@ TWINS = {
     "RedshiftDisplacement": "bvDisplacement",
     "RedshiftRoundCorners": "bvRoundCorners",
     "RedshiftPrincipledHair": "bvHairMaterial",
+    # (2026-12-02: exact twins; Skin and SubSurfaceScatter used to become an approximating Standard Material)
+    "RedshiftSkin": "bvSkin",
+    "RedshiftSubSurfaceScatter": "bvSubSurfaceScatter",
+    "RedshiftCarPaint": "bvCarPaint",
+    "RedshiftArchitectural": "bvArchitectural",
+    "RedshiftToonMaterial": "bvToonMaterial",
+    "RedshiftMatteShadowCatcher": "bvMatteShadowCatcher",
+    "RedshiftFlakes": "bvFlakes",
+    "RedshiftUVProjection": "bvUVProjection",
+    "RedshiftShaderSwitch": "bvShaderSwitch",
 }
+# Store To AOV: Redshift's aov_input_list[i] (.input, .name) -> our aov_input<i> / aov_name<i> (8 slots).
+STORE_AOVS = {"RedshiftStoreColorToAOV": "bvStoreColorToAOV", "RedshiftStoreScalarToAOV": "bvStoreScalarToAOV",
+              "RedshiftStoreIntegerToAOV": "bvStoreIntegerToAOV"}
 LIGHTS = {"RedshiftPhysicalLight": "bvPhysicalLight", "RedshiftDomeLight": "bvDomeLight"}
 
 # Redshift AOV type (lower case) -> BrianVision AOV switch on bvRenderGlobals.
@@ -291,6 +304,13 @@ def _classic(src):
     _set_color(dst, "coat_color", col("coat_transmittance", (1, 1, 1)))
     _set_color(dst, "rs_coat_reflection_tint", col("coat_color", (1, 1, 1)))
     _free(dst + ".rs_beckmann"); cmds.setAttr(dst + ".rs_beckmann", 1 if _get(src, "refl_brdf", 0) == 0 else 0)
+    if cmds.attributeQuery("rs_ashikhmin", node=dst, exists=True):
+        _free(dst + ".rs_ashikhmin"); cmds.setAttr(dst + ".rs_ashikhmin", 1 if _get(src, "refl_brdf", 0) == 2 else 0)
+    # Rough diffuse: the classic Material's is Oren-Nayar, the Standard Material's Diffuse Model 0.
+    if (_get(src, "diffuse_roughness", 0) or 0) > 0:
+        _free(dst + ".diffuse_roughness"); cmds.setAttr(dst + ".diffuse_roughness", _get(src, "diffuse_roughness", 0.0))
+        _free(dst + ".diffuse_model"); cmds.setAttr(dst + ".diffuse_model", 0)
+        link("diffuse_roughness", "diffuse_roughness")
     _free(dst + ".rs_match_refraction"); cmds.setAttr(dst + ".rs_match_refraction", 1)
     _free(dst + ".rs_match_metalness"); cmds.setAttr(dst + ".rs_match_metalness", 1)
     return dst
@@ -439,22 +459,49 @@ def convert_settings(report):
         report.append("AOVs: %d turned on." % aovs)
 
 
+def _store_aov(src, bv_type, report):
+    """Redshift's Store ... To AOV (a list of AOVs) -> ours (8 fixed slots)."""
+    dst = cmds.createNode(bv_type, name=src.split(":")[-1] + "_bv", skipSelect=True)
+    s = cmds.listConnections(src + ".beauty_input", source=True, destination=False, plugs=True)
+    if s:
+        cmds.connectAttr(s[0], dst + ".beauty_input", force=True)
+    else:
+        cmds.setAttr(dst + ".beauty_input", *cmds.getAttr(src + ".beauty_input")[0], type="double3")
+    slot = 0
+    for i in cmds.getAttr(src + ".aov_input_list", multiIndices=True) or []:
+        if slot >= 8:
+            report.append("  %s: more than 8 AOVs; the rest are left out." % src)
+            break
+        p = "%s.aov_input_list[%d]" % (src, i)
+        cmds.setAttr("%s.aov_name%d" % (dst, slot), cmds.getAttr(p + ".name") or "", type="string")
+        s = cmds.listConnections(p + ".input", source=True, destination=False, plugs=True)
+        if s:
+            cmds.connectAttr(s[0], "%s.aov_input%d" % (dst, slot), force=True)
+        else:
+            v = cmds.getAttr(p + ".input")
+            if isinstance(v, list):
+                cmds.setAttr("%s.aov_input%d" % (dst, slot), *v[0], type="double3")
+            else:
+                cmds.setAttr("%s.aov_input%d" % (dst, slot), v)
+        slot += 1
+    return dst
+
+
 def convert_materials(report):
     done, kept = 0, set()
     # Leaves first (texture / utility nodes), then materials: connections move to built nodes.
-    order = [t for t in TWINS if t not in ("RedshiftStandardMaterial", "RedshiftMaterialBlender")]
-    order += ["RedshiftStandardMaterial", "RedshiftMaterial", "RedshiftSubSurfaceScatter", "RedshiftSkin", "RedshiftHair",
-              "RedshiftMaterialBlender"]
+    late = ("RedshiftStandardMaterial", "RedshiftMaterialBlender", "RedshiftShaderSwitch")
+    order = [t for t in TWINS if t not in late]
+    order += ["RedshiftStandardMaterial", "RedshiftMaterial", "RedshiftHair", "RedshiftMaterialBlender", "RedshiftShaderSwitch"]
+    order += list(STORE_AOVS)
     for t in order:
         for src in cmds.ls(type=t) or []:
             if cmds.attributeQuery("bvReplacedBy", node=src, exists=True) and cmds.listConnections(src + ".bvReplacedBy"):
                 continue  # converted before
             if t == "RedshiftMaterial":
                 dst = _classic(src)
-            elif t == "RedshiftSubSurfaceScatter":
-                dst = _sss_shader(src)
-            elif t == "RedshiftSkin":
-                dst = _skin_shader(src)
+            elif t in STORE_AOVS:
+                dst = _store_aov(src, STORE_AOVS[t], report)
             elif t == "RedshiftHair":
                 dst = _classic_hair(src)
             else:
@@ -464,7 +511,7 @@ def convert_materials(report):
             _move_outputs(src, dst)
             _remember(src, dst)
             done += 1
-    handled = set(TWINS) | set(LIGHTS) | {"RedshiftMaterial", "RedshiftSubSurfaceScatter", "RedshiftSkin", "RedshiftHair",
+    handled = set(TWINS) | set(LIGHTS) | set(STORE_AOVS) | {"RedshiftMaterial", "RedshiftHair",
                                          "RedshiftVolumeShape", "RedshiftVolume",
                                          "RedshiftOptions", "RedshiftAOV", "RedshiftPostEffects"}
     for n in cmds.ls() or []:

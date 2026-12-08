@@ -1,0 +1,22 @@
+// Attribute Editor layout for bvFauxVolume (BrianVision's own node).
+
+global proc AEbvFauxVolumeTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Faux Volume: a fake glow from inside the object, built up along the camera ray's way through it (no volume, no VDB). Plug Out Color into a material's Emission Color (and set its Emission Weight). Thick Parts Glow = a jelly-like inner glow; Thin Parts Glow = light in thin walls, rims and folds. Density is per cm.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Glow" -collapse false;
+        bvAEAdd("color intensity mode density densityMask");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Noise Inside" -collapse false;
+        bvAEAdd("noiseAmount noiseScale noiseOctaves noiseSeed");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Rays" -collapse false;
+        bvAEAdd("maxDistance sameObjectOnly");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

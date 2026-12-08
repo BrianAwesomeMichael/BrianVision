@@ -1,6 +1,7 @@
 #include "RenderCommand.h"
 
 #include "BrianVisionPlugin.h"
+#include "Heartbeat.h"
 #include "IprTracker.h"
 #include "RenderSession.h"
 #include "SceneTranslator.h"
@@ -9,6 +10,8 @@
 #include "bv/postfx.h"
 
 #include <maya/M3dView.h>
+#include <maya/MAnimControl.h>
+#include <maya/MFnRenderLayer.h>
 #include <maya/MArgDatabase.h>
 #include <maya/MComputation.h>
 #include <maya/MDagPath.h>
@@ -22,6 +25,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <vector>
 
 const char* RenderCommand::name = "bvRender";
@@ -40,6 +44,23 @@ const char* kSamples = "-s";
 const char* kSamplesLong = "-samples";
 const char* kOutput = "-o";
 const char* kOutputLong = "-output";
+const char* kVersion = "-ver";
+const char* kVersionLong = "-version";
+
+// Batch (mayabatch / Render.exe / the farm): a line straight to the console, for the farm manager to read.
+void farmLine(const std::string& line)
+{
+    if (MGlobal::mayaState() == MGlobal::kInteractive)
+        return;
+    std::printf("%s\n", line.c_str());
+    std::fflush(stdout);
+}
+
+// "out of memory" from CUDA, OUT_OF_MEMORY from OptiX.
+bool outOfGpuMemory(const std::string& message)
+{
+    return message.find("out of memory") != std::string::npos || message.find("OUT_OF_MEMORY") != std::string::npos;
+}
 
 bool findCamera(const MString& name, MDagPath& path)
 {
@@ -133,6 +154,7 @@ MSyntax RenderCommand::newSyntax()
     s.addFlag(kHeight, kHeightLong, MSyntax::kUnsigned);
     s.addFlag(kSamples, kSamplesLong, MSyntax::kUnsigned);
     s.addFlag(kOutput, kOutputLong, MSyntax::kString);
+    s.addFlag(kVersion, kVersionLong);
     return s;
 }
 
@@ -143,6 +165,12 @@ MStatus RenderCommand::doIt(const MArgList& args)
     if (!status)
         return status;
 
+    if (db.isFlagSet(kVersion))
+    {
+        // "BrianVision 0.1 build 2026-11-30 20:56" (bvRenderFrames prints it at the start of farm renders).
+        setResult(MString(brianVisionVersion().c_str()));
+        return MS::kSuccess;
+    }
     MString cameraName, output;
     unsigned w = 0, h = 0, samples = 0;
     if (db.isFlagSet(kCamera))
@@ -166,9 +194,13 @@ MStatus RenderCommand::doIt(const MArgList& args)
     if (!width || !height)
         defaultResolution(width, height);
 
+    const double frame = MAnimControl::currentTime().as(MTime::uiUnit());
     try
     {
+        renderSession().stop(); // the Render View window's render uses the same GPU renderer
+        bv::Renderer& renderer = brianVisionRenderer(); // (made first: compiling GPU programs has its own progress lines)
         const auto t0 = std::chrono::steady_clock::now();
+        auto building = std::make_unique<Heartbeat>("", "BrianVision: building the scene", 0.0, 30.0);
         TranslatedScene translated;
         if (!translateMayaScene(camera, width, height, translated))
         {
@@ -187,11 +219,10 @@ MStatus RenderCommand::doIt(const MArgList& args)
         for (const std::string& warning : translated.warnings)
             displayWarning(MString("BrianVision: ") + warning.c_str());
 
-        renderSession().stop(); // the Render View window's render uses the same GPU renderer
-        bv::Renderer& renderer = brianVisionRenderer();
         renderer.setScene(translated.scene);
         for (const std::string& warning : renderer.warnings())
             displayWarning(MString("BrianVision: ") + warning.c_str());
+        building.reset();
         const auto t1 = std::chrono::steady_clock::now();
 
         const bool toRenderView = output.length() == 0 && MRenderView::doesRenderEditorExist();
@@ -248,7 +279,6 @@ MStatus RenderCommand::doIt(const MArgList& args)
             const fs::path out(output.asChar());
             if (out.has_parent_path())
                 fs::create_directories(out.parent_path());
-            const std::string stem = (out.parent_path() / out.stem()).string();
             std::vector<float> rgba(size_t(result.width) * result.height * 4);
             for (size_t i = 0; i < size_t(result.width) * result.height; ++i)
             {
@@ -282,24 +312,75 @@ MStatus RenderCommand::doIt(const MArgList& args)
                 noPost.swap(rgba);
                 rgba.swap(withPost);
             }
+            // Depth AOV as Redshift's Depth Mode: normalized between Min and Max (or that inverted); the
+            // background white (far) unless inverted or set to black. Mode Z: centimetres, as rendered.
+            for (bv::AovImage& a : result.aovs)
+                if (std::string(a.info->key) == "depth" && opts.depthMode != 0)
+                {
+                    const float span = std::max(opts.depthMax - opts.depthMin, 1e-6f);
+                    const float bg = (opts.depthMode == 2 || opts.depthEnvBlack) ? 0.0f : 1.0f;
+                    const size_t pixels = result.alpha.size();
+                    const size_t per = pixels ? a.pixels.size() / pixels : 0;
+                    for (size_t i = 0; i < a.pixels.size(); ++i)
+                    {
+                        float& v = a.pixels[i];
+                        // A pixel partly on an object: the object's own depth (the stored value is averaged with
+                        // the background's 0), then that share of its value and the rest background.
+                        float share = v > 0.0f ? 1.0f : 0.0f;
+                        if (per && per * pixels == a.pixels.size() && v > 0.0f)
+                            share = std::clamp(result.alpha[i / per], 0.0f, 1.0f);
+                        const float d = share > 0.01f ? v / share : v;
+                        float t = v > 0.0f ? std::clamp((d - opts.depthMin) / span, 0.0f, 1.0f) : 1.0f;
+                        if (opts.depthMode == 2)
+                            t = 1.0f - t;
+                        v = share * t + (1.0f - share) * bg;
+                    }
+                }
             // Clamp Colour AOVs: light passes only (they then no longer add up to the beauty exactly).
             if (opts.aovClamp > 0.0f)
                 for (bv::AovImage& a : result.aovs)
                     if (a.info->light || std::string(a.info->key) == "sss_scatter")
                         for (float& v : a.pixels)
                             v = std::min(v, opts.aovClamp);
+            // Header: what made the file (the farm manager reads it: which build, which PC's GPU, how long).
+            std::vector<std::pair<std::string, std::string>> info;
+            // (BV_NO_EXR_INFO=1 leaves it out: the tests compare files byte for byte, and render times differ.)
+            if (!std::getenv("BV_NO_EXR_INFO"))
+            {
+                char buf[64];
+                info.push_back({"software", brianVisionVersion()});
+                std::snprintf(buf, sizeof(buf), "%g", frame);
+                info.push_back({"bv/frame", buf});
+                MStatus ls;
+                MObject layerObj = MFnRenderLayer::currentLayer(&ls);
+                if (ls && !layerObj.isNull())
+                    info.push_back({"bv/renderLayer", MFnDependencyNode(layerObj).name().asChar()});
+                info.push_back({"bv/camera", camera.partialPathName().asChar()});
+                info.push_back({"bv/samples", std::to_string(translated.settings.samples)});
+                std::snprintf(buf, sizeof(buf), "%.1f", result.averageSamples);
+                info.push_back({"bv/averageSamples", buf});
+                std::snprintf(buf, sizeof(buf), "%.2f", result.seconds);
+                info.push_back({"bv/renderSeconds", buf});
+                std::snprintf(buf, sizeof(buf), "%.2f", std::chrono::duration<double>(t1 - t0).count());
+                info.push_back({"bv/sceneSeconds", buf});
+                info.push_back({"bv/gpu", renderer.gpuInfo().name});
+                std::snprintf(buf, sizeof(buf), "%.0f", result.gpuPeakMb);
+                info.push_back({"bv/gpuMemoryPeakMB", buf});
+                if (const char* host = std::getenv("COMPUTERNAME"))
+                    info.push_back({"bv/hostname", host});
+            }
             std::vector<bv::ExrLayer> layers{{"", 4, rgba.data()}};
             if (!noisy.empty())
                 layers.push_back({"noisy", 4, noisy.data()});
             if (!noPost.empty())
                 layers.push_back({"nopost", 4, noPost.data()});
             std::vector<std::vector<float>> storage;
-            std::vector<std::pair<std::string, std::string>> attributes;
+            std::vector<std::pair<std::string, std::string>> attributes = info;
             if (opts.multilayer)
             {
                 for (const bv::AovImage& a : result.aovs)
                     if (opts.aovMask & (1u << a.info->id)) // (Post FX's own passes only when ticked)
-                        layers.push_back({a.info->exrLayer, a.info->channels, a.pixels.data()});
+                        layers.push_back({a.layer(), a.info->channels, a.pixels.data()});
                 for (const bv::CryptoImage& c : result.crypto)
                 {
                     for (const bv::ExrLayer& l : c.exrLayers(storage))
@@ -317,11 +398,12 @@ MStatus RenderCommand::doIt(const MArgList& args)
                         continue;
                     // One file per AOV in a folder named after it (<folder>/<AOV>/<same file name>),
                     // so frame sequences stay sequences. Depth is channel Z, the others R G B.
-                    const fs::path folder = out.parent_path() / a.info->exrLayer;
+                    const fs::path folder = out.parent_path() / a.layer();
                     fs::create_directories(folder);
                     const bv::ExrLayer layer{a.info->channels == 1 ? "Z" : "", a.info->channels, a.pixels.data()};
-                    bv::writeExrLayers((folder / out.filename()).string(), result.width, result.height, {layer},
-                                       opts.halfFloat, opts.zip);
+                    const std::string file = (folder / out.filename()).generic_string();
+                    bv::writeExrLayers(file, result.width, result.height, {layer}, opts.halfFloat, opts.zip, info);
+                    farmLine(std::string("Saved pass '") + a.layer() + "' '" + file + "'");
                 }
             if (!opts.multilayer)
                 for (const bv::CryptoImage& c : result.crypto)
@@ -330,12 +412,26 @@ MStatus RenderCommand::doIt(const MArgList& args)
                     const fs::path folder = out.parent_path() / c.info->layer;
                     fs::create_directories(folder);
                     std::vector<std::vector<float>> cryptoStorage;
-                    bv::writeExrLayers((folder / out.filename()).string(), result.width, result.height,
-                                       c.exrLayers(cryptoStorage), opts.halfFloat, opts.zip, c.attributes());
+                    std::vector<std::pair<std::string, std::string>> cryptoAttributes = info;
+                    for (const auto& a : c.attributes())
+                        cryptoAttributes.push_back(a);
+                    const std::string file = (folder / out.filename()).generic_string();
+                    bv::writeExrLayers(file, result.width, result.height, c.exrLayers(cryptoStorage), opts.halfFloat,
+                                       opts.zip, cryptoAttributes);
+                    farmLine(std::string("Saved pass '") + c.info->layer + "' '" + file + "'");
                 }
-            // Denoiser guides for compositing-side denoisers (float, uncompressed).
-            bv::writeExrRgb(stem + ".albedo.exr", result.width, result.height, result.albedo);
-            bv::writeExrRgb(stem + ".normal.exr", result.width, result.height, result.normal);
+            if (opts.writeGuides)
+            {
+                // Denoiser guides for compositing-side denoisers (float, uncompressed; ~33 MB each at 1080p, so only
+                // when asked for, and in their own folder).
+                const fs::path folder = out.parent_path() / "_guides";
+                fs::create_directories(folder);
+                const std::string base = (folder / out.stem()).generic_string();
+                bv::writeExrRgb(base + ".albedo.exr", result.width, result.height, result.albedo);
+                farmLine("Saved pass 'albedo' '" + base + ".albedo.exr'");
+                bv::writeExrRgb(base + ".normal.exr", result.width, result.height, result.normal);
+                farmLine("Saved pass 'normal' '" + base + ".normal.exr'");
+            }
         }
 
         const double prep = std::chrono::duration<double>(t1 - t0).count();
@@ -343,14 +439,45 @@ MStatus RenderCommand::doIt(const MArgList& args)
                       " triangles, " + unsigned(translated.scene.lights.size()) + " lights. Scene " + prep +
                       " s (read from Maya " + std::chrono::duration<double>(tRead - t0).count() + " s, to the GPU " +
                       std::chrono::duration<double>(t1 - tRead).count() + " s), render " + result.seconds + " s (" + width + "x" + height + ", " +
-                      translated.settings.samples + " samples)" + (stopped ? ", stopped early" : "") + ".";
+                      translated.settings.samples + " samples, average used " + result.averageSamples + ")" + (stopped ? ", stopped early" : "") + ". GPU memory for the scene " +
+                      unsigned(result.sceneMemoryMb + 0.5) + " MB (peak " + unsigned(result.sceneMemoryPeakMb + 0.5) + " MB).";
         if (output.length())
             msg += " Wrote " + output;
         displayInfo(msg);
+        {
+            // One fixed-format line per frame for the farm manager (it learns each layer's GPU memory needs).
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "BrianVision: stats frame=%g seconds=%.1f gpu_mb_peak=%.0f triangles=%llu lights=%u "
+                          "scene_seconds=%.1f render_seconds=%.1f average_samples=%.0f",
+                          frame, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                          result.gpuPeakMb, (unsigned long long)translated.triangleCount,
+                          unsigned(translated.scene.lights.size()), prep, result.seconds, result.averageSamples);
+            farmLine(buf);
+        }
         setResult(output.length() ? output : MString("done"));
     }
     catch (const std::exception& e)
     {
+        if (outOfGpuMemory(e.what()))
+        {
+            // Its own line (no "CUDA error" in it): the farm hands the frame to a PC with a bigger card instead of
+            // failing the scene. "needs" = what BrianVision held when it ran out (the real need is more).
+            double needs = 0, has = 0;
+            try
+            {
+                bv::Renderer& renderer = brianVisionRenderer();
+                needs = renderer.gpuMemoryPeakMb();
+                has = double(renderer.gpuInfo().memoryBytes) / (1024.0 * 1024.0);
+            }
+            catch (...)
+            {
+            }
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "BrianVision: GPU out of memory (needs ~%.0f MB, has %.0f MB)", needs, has);
+            displayError(buf);
+            return MS::kFailure;
+        }
         displayError(MString("BrianVision: ") + e.what());
         return MS::kFailure;
     }
@@ -431,6 +558,7 @@ struct LastRender
 // a failed command only gives Python a bare "kFailure", and the window's status line is
 // otherwise rewritten ten times a second.
 std::string g_commandError;
+static uint32_t g_emptyAovs = 0; // AOVs nothing in the last-read scene can make (status "aovsEmpty")
 
 void commandFailed(const MString& message)
 {
@@ -472,12 +600,12 @@ bool startFull(RenderSession& session)
     showWarnings(translated.warnings);
     session.setViewTransform(translated.output.viewTransform, translated.output.viewLut);
     session.setPostFx(translated.output.postFx);
-    session.start(translated, RenderSession::Upload::Full);
-    showWarnings(brianVisionRenderer().warnings());
+    g_emptyAovs = translated.output.emptyAovs;
+    g_last.motionBlur = translated.scene.motionBlur;
+    session.start(translated, RenderSession::Upload::Full); // (takes translated.scene; the GPU upload runs on the render thread)
     g_last.materialNodes = translated.materialNodes;
     g_last.instancePaths = translated.instancePaths;
     g_last.meshHashes = translated.meshHashes;
-    g_last.motionBlur = translated.scene.motionBlur;
     g_commandError.clear();
     return true;
 }
@@ -703,7 +831,7 @@ MStatus RenderViewCommand::doIt(const MArgList& args)
             const bv::AovInfo* a = bv::findAov(key.asChar());
             float v[4];
             clearResult();
-            if (a && brianVisionRenderer().aovPixel(a->id, x, y, v))
+            if (a && !session.busy() && brianVisionRenderer().aovPixel(a->id, x, y, v))
                 for (int k = 0; k < 4; ++k)
                     appendToResult(double(v[k]));
             return MS::kSuccess;
@@ -756,6 +884,9 @@ MStatus RenderViewCommand::doIt(const MArgList& args)
         {
             MString key;
             db.getFlagArgument(kAov, 0, key);
+            session.setReliefView(key == "bump_relief"); // (temporary look-at: shown from Normals (No Bump))
+            if (key == "bump_relief")
+                key = "normals_smooth";
             const bv::AovInfo* info = bv::findAov(key.asChar());
             const bv::CryptoInfo* crypto = bv::findCrypto(key.asChar());
             if (!info && !crypto && key.length() && key != "beauty")
@@ -791,7 +922,7 @@ MStatus RenderViewCommand::doIt(const MArgList& args)
             unsigned x = 0, y = 0;
             db.getFlagArgument(kObjectAt, 0, x);
             db.getFlagArgument(kObjectAt, 1, y);
-            setResult(MString(brianVisionRenderer().objectAt(x, y).c_str()));
+            setResult(MString(session.busy() ? "" : brianVisionRenderer().objectAt(x, y).c_str()));
             return MS::kSuccess;
         }
 
@@ -888,13 +1019,16 @@ MStatus RenderViewCommand::doIt(const MArgList& args)
         if (db.isFlagSet(kStatus))
         {
             const RenderSession::Status st = session.status();
+            showWarnings(session.takeWarnings()); // (from a scene upload that ran on the render thread)
             char buf[512];
             std::snprintf(buf, sizeof(buf),
-                          "{\"running\": %s, \"samples\": %u, \"total\": %u, \"seconds\": %.3f, "
+                          "{\"preparing\": %s, \"denoising\": %s, \"running\": %s, \"samples\": %u, \"total\": %u, \"seconds\": %.3f, "
                           "\"version\": %llu, \"width\": %u, \"height\": %u, \"ipr\": %s, "
                           "\"lockGeometry\": %s, \"denoise\": %s, \"denoised\": %s, "
                           "\"region\": [%u, %u, %u, %u], \"error\": ",
-                          st.running ? "true" : "false", st.samplesDone, st.samplesTotal, st.seconds,
+                          session.preparing() ? "true" : "false", session.denoising() ? "true" : "false",
+                          st.running ? "true" : "false", st.samplesDone,
+                          st.samplesTotal, st.seconds,
                           (unsigned long long)st.version, st.width, st.height, ipr::active() ? "true" : "false",
                           ipr::lockGeometry() ? "true" : "false", st.denoise ? "true" : "false",
                           st.denoised ? "true" : "false", st.region[0], st.region[1], st.region[2], st.region[3]);
@@ -923,6 +1057,18 @@ MStatus RenderViewCommand::doIt(const MArgList& args)
             aovs += "], \"aov\": " + jsonString(shown) + ", \"view\": " + jsonString(session.viewTransform()) +
                     ", \"denoiser\": " + jsonString(session.denoiserName()) +
                     ", \"commandError\": " + jsonString(g_commandError);
+            // AOVs nothing in the scene can make (as of the last scene read).
+            aovs += ", \"aovsEmpty\": [";
+            {
+                bool firstEmpty = true;
+                for (const bv::AovInfo& a : bv::aovList())
+                    if (g_emptyAovs & (1u << a.id))
+                    {
+                        aovs += std::string(firstEmpty ? "" : ", ") + jsonString(a.key);
+                        firstEmpty = false;
+                    }
+            }
+            aovs += "]";
             aovs += std::string(", \"post\": ") + (session.postEnabled() ? "true" : "false") + ", \"postMissing\": [";
             {
                 const std::vector<std::string> missing = session.postMissing();

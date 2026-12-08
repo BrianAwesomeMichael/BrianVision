@@ -22,7 +22,12 @@
 #include <maya/MSceneMessage.h>
 #include <maya/MSwatchRenderRegister.h>
 
+#include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <filesystem>
+
+#include "Heartbeat.h"
 
 namespace
 {
@@ -57,18 +62,56 @@ bv::Renderer& brianVisionRenderer()
         int device = 0;
         if (const char* gpu = std::getenv("BV_GPU"))
             device = std::max(0, std::atoi(gpu));
-        g_renderer = new bv::Renderer(g_pluginFolder, device);
+        {
+            // The first render after an update compiles the GPU programs (minutes on some cards): say so on the farm.
+            Heartbeat beat("BrianVision: compiling GPU programs (first render after an update)",
+                           "BrianVision: still compiling GPU programs");
+            g_renderer = new bv::Renderer(g_pluginFolder, device);
+        }
+        if (MGlobal::mayaState() != MGlobal::kInteractive)
+        {
+            const bv::GpuInfo gpu = g_renderer->gpuInfo();
+            std::printf("BrianVision: GPU %d: %s (%.0f MB)\n", device, gpu.name.c_str(),
+                        double(gpu.memoryBytes) / (1024.0 * 1024.0));
+            std::fflush(stdout);
+        }
     }
     return *g_renderer;
 }
 
 const std::string& brianVisionPluginFolder() { return g_pluginFolder; }
 
+const std::string& brianVisionVersion()
+{
+    static std::string version;
+    if (version.empty())
+    {
+        version = "BrianVision 0.1";
+        std::error_code ec;
+        const auto when = std::filesystem::last_write_time(std::filesystem::path(g_pluginFolder) / "BrianVision.mll", ec);
+        if (!ec)
+        {
+            const std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::clock_cast<std::chrono::system_clock>(when));
+            std::tm local{};
+            localtime_s(&local, &t);
+            char buf[32];
+            std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &local);
+            version += std::string(" build ") + buf;
+        }
+    }
+    return version;
+}
+
 PLUGIN_EXPORT MStatus initializePlugin(MObject obj)
 {
     MFnPlugin plugin(obj, "BrianVision", "0.1", "Any");
     g_pluginFolder = plugin.loadPath().asChar();
     g_exitCallback = MSceneMessage::addCallback(MSceneMessage::kMayaExiting, onMayaExiting);
+    if (MGlobal::mayaState() != MGlobal::kInteractive)
+    {
+        std::printf("%s\n", brianVisionVersion().c_str());
+        std::fflush(stdout);
+    }
 
     MStatus s = plugin.registerNode(StandardMaterialNode::typeName, StandardMaterialNode::id,
                                     StandardMaterialNode::creator, StandardMaterialNode::initialize,

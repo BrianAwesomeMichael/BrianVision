@@ -34,7 +34,8 @@ struct TranslatedScene
     std::vector<std::pair<MObjectHandle, uint64_t>> meshHashes; // each mesh read and its meshShapeHash
     std::vector<bv::Transform> transforms;
     uint32_t meshCount = 0;
-    uint32_t meshesReused = 0;    // meshes unchanged since the last read (copied from memory, not read from Maya)
+    uint32_t meshesReused = 0;
+    uint32_t meshesSameLayout = 0; // meshes that only changed shape: triangles and uvs kept from the last read    // meshes unchanged since the last read (copied from memory, not read from Maya)
     uint32_t particleCount = 0;   // Maya particles read as spheres
     uint32_t curveCount = 0;      // hair strands (curve sets, hair systems)
     uint32_t instancedCopies = 0; // copies of meshes made by particle instancers
@@ -69,9 +70,21 @@ struct TranslatedScene
         // Post FX: the settings text, whether batch files get it, and the AOVs it needs.
         std::string postFx;
         bool postFxInFile = true;
+        // Depth AOV as Redshift's: 0 Z (cm), 1 normalized between Min and Max, 2 normalized inverted; the range
+        // (the camera's clip planes with Use Camera Near/Far); background black whatever the mode.
+        int depthMode = 0;
+        bool depthCameraRange = true, depthEnvBlack = false;
+        float depthMin = 0.0f, depthMax = 10000.0f;
+        // AOVs nothing in this scene can make (no subsurface material: SSS...), bit per AovId.
+        uint32_t emptyAovs = 0;
         // Clamp Colour AOVs (Redshift's aovMaxOverbright): light passes saved with no channel above this;
         // 0 = off. The beauty and data passes (depth, normals...) are never clamped.
         float aovClamp = 0.0f;
+        // Skip AOVs the Scene Can't Have: ticked passes that would be black are taken out of aovMask.
+        bool aovAutoSkip = true;
+        // Denoiser guides (albedo + normal, float) for compositing-side denoisers: off = not written. On: written to
+        // a "_guides" folder beside the frames (<frame>.albedo.exr / .normal.exr).
+        bool writeGuides = false;
         uint32_t postMask = 0;
         uint32_t bladeCount = 0;
     } output;

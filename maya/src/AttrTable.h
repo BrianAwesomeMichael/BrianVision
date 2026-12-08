@@ -31,7 +31,8 @@ enum class AttrKind
     Vector, // a direction input: bump inputs take a bump node's outNormal
     Float2, // two floats (Redshift's repeats, uv ranges); children <name>0, <name>1
     Message,
-    ColorRamp // Maya colour ramp (<name>[i].<name>_Position / _Color / _Interp), black at 0 to white at 1 by default
+    ColorRamp, // Maya colour ramp (<name>[i].<name>_Position / _Color / _Interp), black at 0 to white at 1 by default
+    Float3     // three floats with children <name>0, <name>1, <name>2 (Redshift's coord_scale etc.)
 };
 
 struct AttrDef
@@ -88,6 +89,15 @@ inline MStatus createAttributes(const AttrDef* defs, size_t count, const std::fu
             MObject x = n.create(c0, c0, MFnNumericData::kFloat, d.x, &s);
             MObject y = n.create(c1, c1, MFnNumericData::kFloat, d.y, &s);
             a = n.create(d.name, d.name, x, y, MObject::kNullObj, &s);
+            break;
+        }
+        case AttrKind::Float3:
+        {
+            const MString c0 = MString(d.name) + "0", c1 = MString(d.name) + "1", c2 = MString(d.name) + "2";
+            MObject x = n.create(c0, c0, MFnNumericData::kFloat, d.x, &s);
+            MObject y = n.create(c1, c1, MFnNumericData::kFloat, d.y, &s);
+            MObject z = n.create(c2, c2, MFnNumericData::kFloat, d.z, &s);
+            a = n.create(d.name, d.name, x, y, z, &s);
             break;
         }
         case AttrKind::Enum:

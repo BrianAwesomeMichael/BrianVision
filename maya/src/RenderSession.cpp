@@ -73,14 +73,23 @@ void RenderSession::setRegion(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1
     region_[3] = y1;
 }
 
-void RenderSession::start(const TranslatedScene& scene, Upload upload)
+std::vector<std::string> RenderSession::takeWarnings()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    out.swap(warnings_);
+    return out;
+}
+
+void RenderSession::start(TranslatedScene& scene, Upload upload)
 {
     stop();
     bv::Renderer& renderer = brianVisionRenderer();
-    switch (upload) // main thread: uploads geometry, textures, lights
+    switch (upload)
     {
     case Upload::Full:
-        renderer.setScene(scene.scene);
+        // Geometry, textures, tangents: seconds for a big scene. Done by the render thread (launch).
+        pending_ = std::make_shared<bv::Scene>(std::move(scene.scene));
         break;
     case Upload::Shading:
         renderer.updateShading(scene.scene);
@@ -139,10 +148,13 @@ void RenderSession::launch()
     samplesDone_ = 0;
     running_ = true;
     bv::Renderer& renderer = brianVisionRenderer();
+    std::shared_ptr<bv::Scene> pending;
+    pending.swap(pending_);
+    preparing_ = pending != nullptr;
 
-    worker_ = std::thread([this, &renderer, settings] {
+    worker_ = std::thread([this, &renderer, settings, pending]() mutable {
         using clock = std::chrono::steady_clock;
-        const auto t0 = clock::now();
+        auto t0 = clock::now();
         auto lastShown = t0, lastDenoised = t0;
         std::vector<float> rgba;
         auto setSeconds = [&](double s) {
@@ -151,6 +163,26 @@ void RenderSession::launch()
         };
         try
         {
+            if (pending)
+            {
+                try
+                {
+                    renderer.setScene(*pending);
+                }
+                catch (...)
+                {
+                    preparing_ = false;
+                    haveScene_ = false; // (nothing usable on the GPU: restart() must not render it)
+                    throw;
+                }
+                pending.reset();
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    warnings_ = renderer.warnings();
+                }
+                preparing_ = false;
+                t0 = lastShown = lastDenoised = clock::now();
+            }
             const bv::RenderResult result = renderer.render(settings, [&](uint32_t done, uint32_t) {
                 samplesDone_ = done;
                 if (settings.bucket)
@@ -217,12 +249,31 @@ void RenderSession::setDenoise(bool on)
         return;
     }
     // The render has finished: denoise what's there now.
-    stop();
-    std::vector<float> rgba;
-    uint32_t w = 0, h = 0;
-    brianVisionRenderer().denoisedImage(rgba, w, h);
-    if (!rgba.empty())
-        publish(rgba, w, h, true);
+    denoiseInBackground(false);
+}
+
+void RenderSession::denoiseInBackground(bool whole)
+{
+    stop(); // (waits for a render or an earlier denoise to finish)
+    denoising_ = true;
+    worker_ = std::thread([this, whole] {
+        std::vector<float> rgba;
+        uint32_t w = 0, h = 0;
+        try
+        {
+            brianVisionRenderer().denoisedImage(rgba, w, h);
+        }
+        catch (const std::exception& e)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            warnings_.push_back(std::string("Denoising failed: ") + e.what());
+        }
+        if (!rgba.empty())
+            publish(rgba, w, h, true, whole);
+        denoising_ = false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++version_; // (the window's status shows it is done)
+    });
 }
 
 // Guide passes as something to look at: normals as colours (0.5 = facing sideways), depth and
@@ -238,7 +289,7 @@ static void guideForDisplay(uint32_t aov, std::vector<float>& rgba)
         return;
     const std::string key = info->key;
     const size_t pixels = rgba.size() / 4;
-    if (key == "normals")
+    if (key == "normals" || key == "normals_smooth")
     {
         for (size_t i = 0; i < pixels; ++i)
         {
@@ -343,13 +394,26 @@ static void guideForDisplay(uint32_t aov, std::vector<float>& rgba)
     }
 }
 
+// Guides every render has, asked for or not (Renderer::currentAov makes them from what is always rendered).
+static bool isFreeGuide(uint32_t aov)
+{
+    for (const bv::AovInfo& a : bv::aovList())
+        if (a.id == aov)
+        {
+            const std::string key = a.key;
+            return key == "normals" || key == "depth" || key == "object_id";
+        }
+    return false;
+}
+
 static bool isGuideAov(uint32_t aov)
 {
     for (const bv::AovInfo& a : bv::aovList())
         if (a.id == aov)
         {
             const std::string key = a.key;
-            return key == "normals" || key == "depth" || key == "object_id" || key == "refl_strength" || key == "refr_depth" ||
+            return key == "normals" || key == "normals_smooth" || key == "depth" || key == "object_id" ||
+                   key == "refl_strength" || key == "refr_depth" ||
                    key == "refr_vector";
         }
     return false;
@@ -363,7 +427,7 @@ void RenderSession::fetchShown(bv::Renderer& renderer, std::vector<float>& rgba,
         if (renderer.currentCrypto(aov - kCryptoBase, rgba, w, h))
             return;
     }
-    else if (aov != kBeauty && (settings_.aovMask & (1u << aov)) && renderer.currentAov(aov, rgba, w, h))
+    else if (aov != kBeauty && renderer.currentAov(aov, rgba, w, h)) // (normals, depth, object ID: always there)
         return;
     renderer.currentImage(rgba, w, h);
     if (aov != kBeauty && aov < kCryptoBase)
@@ -387,7 +451,7 @@ void RenderSession::setMarked(const std::vector<std::string>& names, bool alone)
 
 void RenderSession::drawMarked(std::vector<uint8_t>& bgra) const
 {
-    if (marked_.empty())
+    if (marked_.empty() || busy())
         return;
     bv::Renderer& renderer = brianVisionRenderer();
     std::vector<float> ids;
@@ -412,6 +476,15 @@ void RenderSession::drawMarked(std::vector<uint8_t>& bgra) const
             d[2] = uint8_t((d[2] * 82 + 255 * 18) / 100);
         }
     }
+}
+
+void RenderSession::setReliefView(bool on)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (reliefView_ == on)
+        return;
+    reliefView_ = on;
+    ++version_;
 }
 
 void RenderSession::setAov(uint32_t aov)
@@ -603,7 +676,18 @@ bool RenderSession::display(const std::string& channel, float exposure, bool srg
     // Guide passes (normals, depth, object ID, ray distances): drawn as readable pictures, without
     // exposure or a tone curve. The stored image keeps the real numbers for the pixel readout.
     const uint32_t aov = aov_;
-    if (aov != kBeauty && aov < kCryptoBase && isGuideAov(aov) && (settings_.aovMask & (1u << aov)))
+    if (reliefFx_)
+    {
+        std::vector<float> grey = image;
+        for (size_t i = 0; i < grey.size(); i += 4)
+            for (int c = 0; c < 3; ++c)
+                grey[i + c] = std::pow(std::clamp(grey[i + c], 0.0f, 1.0f), 2.2f); // plain numbers after the curve
+        toDisplay(grey, size_t(width_) * height_, channel, 0.0f, true, 0, bgra, nullptr);
+        drawMarked(bgra);
+        return true;
+    }
+    if (!soloFx_ && aov != kBeauty && aov < kCryptoBase && isGuideAov(aov) &&
+        ((settings_.aovMask & (1u << aov)) || isFreeGuide(aov)))
     {
         std::vector<float> guide = image;
         guideForDisplay(aov, guide);
@@ -670,6 +754,8 @@ void RenderSession::setDenoiseEngine(int engine, int oidnQuality, float nlmLuma,
     settings_.nlmSearchRadius = nlmRadius;
     if (!haveScene_)
         return;
+    if (denoising_)
+        stop(); // (an earlier denoise still running: let it finish before changing the denoiser)
     // Also while rendering: the render's next denoise uses it.
     bv::Renderer& r = brianVisionRenderer();
     r.setDenoiser(settings_.denoiseEngine, settings_.oidnQuality, settings_.nlmLumaStrength,
@@ -677,28 +763,57 @@ void RenderSession::setDenoiseEngine(int engine, int oidnQuality, float nlmLuma,
     if (running_)
         return;
     if (denoise_ && aov_ == kBeauty)
-    {
-        std::vector<float> rgba;
-        uint32_t w = 0, h = 0;
-        r.denoisedImage(rgba, w, h);
-        if (!rgba.empty())
-            publish(rgba, w, h, true, true);
-    }
+        denoiseInBackground(true);
 }
 
 const std::vector<float>& RenderSession::displayed() const
 {
     const std::vector<float>& image = shown();
-    if (!post_.enabled || aov_ != kBeauty || image.empty())
+    soloFx_ = false;
+    reliefFx_ = false;
+    if (image.empty() || preparing_)
         return image;
-    if (postFor_[0] == version_ && postFor_[1] == postVersion_ && postImage_.size() == image.size())
+    const bv::AovInfo* smoothInfo = bv::findAov("normals_smooth");
+    const bool relief = reliefView_ && smoothInfo && aov_ == smoothInfo->id && (settings_.aovMask & (1u << aov_));
+    if (!post_.enabled && !relief)
+        return image;
+    // A pass shown alone (the Post FX panel's eye): drawn by Post FX with that pass's own settings, so its
+    // blur / tint / amount can be dialled while looking at it. Passes the panel has no row for: as rendered.
+    std::string solo;
+    if (relief)
+        solo = "bump_relief";
+    else if (aov_ != kBeauty)
+    {
+        if (aov_ >= kCryptoBase)
+            return image;
+        for (const bv::AovInfo& a : bv::aovList())
+            if (a.id == aov_)
+                solo = a.key;
+        const bool row = bv::isLightPass(solo) || solo == "diffuse_filter" || solo == "ao" || solo == "depth";
+        const bool have = solo == "depth" || (settings_.aovMask & (1u << aov_)) != 0;
+        if (!row || !have)
+            return image;
+    }
+    const uint64_t shownKey = aov_ | (relief ? 0x100000000ull : 0ull);
+    if (postFor_[0] == version_ && postFor_[1] == postVersion_ && postFor_[2] == shownKey && postImage_.size() == image.size())
+    {
+        soloFx_ = !solo.empty();
+        reliefFx_ = relief;
         return postImage_;
+    }
+    if (denoising_)
+        return image; // (the renderer is busy denoising; Post FX again when that's done)
     // On the GPU, from the passes where the render keeps them (milliseconds).
-    if (!brianVisionRenderer().postFx(post_, image.data(), width_, height_, postImage_, settings_.motionRaw,
+    bv::PostFxSettings settings = post_;
+    settings.solo = solo;
+    if (!brianVisionRenderer().postFx(settings, image.data(), width_, height_, postImage_, settings_.motionRaw,
                                       settings_.motionMax))
         return image;
     postFor_[0] = version_;
     postFor_[1] = postVersion_;
+    postFor_[2] = shownKey;
+    soloFx_ = !solo.empty();
+    reliefFx_ = relief;
     return postImage_;
 }
 

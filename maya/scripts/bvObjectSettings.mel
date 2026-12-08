@@ -34,6 +34,11 @@ global proc string bvCreateObjectSettings()
 {
     string $sel[] = `ls -selection -long`;
     string $set = `createNode bvObjectSettings -name "bvObjectSettings1"`;
+    // Every section starts switched off: a set only changes what you switch on. (Set here, not as the attributes'
+    // defaults: sets saved before 2026-12-02 with the old defaults keep their overrides.)
+    for ($o in {"meshOverride", "visibilityOverride", "motionOverride", "instanceOverride", "curveOverride"})
+        if (`attributeQuery -exists -node $set $o`)
+            setAttr ($set + "." + $o) 0;
     if (size($sel))
         sets -edit -forceElement $set $sel;
     select -replace -noExpand $set;

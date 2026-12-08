@@ -15,6 +15,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, ".."))
 os.environ["MAYA_MODULE_PATH"] = "C:/build/BrianVision/maya" + os.pathsep + os.environ.get("MAYA_MODULE_PATH", "")
 
+import os as _os
+_os.environ["BV_NO_EXR_INFO"] = "1"  # files are compared byte for byte below
 import maya.standalone  # noqa: E402
 
 maya.standalone.initialize(name="python")

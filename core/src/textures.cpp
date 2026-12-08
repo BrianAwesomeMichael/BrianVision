@@ -1,4 +1,5 @@
 #include "textures.h"
+#include "tiff.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -8,6 +9,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi1_4.h>
+#pragma comment(lib, "dxgi.lib")
 #endif
 
 #include <cuda_fp16.h>
@@ -229,6 +232,14 @@ bool decode(const std::string& file, const std::string& stamp, Decoded& out, std
         return true;
     }
 
+    if (tiff::isTiff(bytes.data(), bytes.size()))
+    {
+        if (!tiff::decode(bytes.data(), bytes.size(), out.width, out.height, out.rgba8, out.rgbaF, error))
+            return false;
+        out.isFloat = !out.rgbaF.empty();
+        return true;
+    }
+
     const stbi_uc* mem = bytes.data();
     const int len = int(std::min<size_t>(bytes.size(), size_t(INT32_MAX)));
     int w = 0, h = 0, n = 0;
@@ -372,6 +383,13 @@ bool wantsSrgb(const TextureRef& ref, bool isColor, bool isFloatFile)
 bool isFloatFile(const std::string& path)
 {
     const std::string ext = lower(fs::path(path).extension().string());
+    if (ext == ".tif" || ext == ".tiff")
+    {
+        // Float TIFFs (displacement, HDR paintings) are linear like EXRs; 8/16-bit ones are sRGB like PNGs.
+        tiff::Info info;
+        std::string error;
+        return tiff::readInfoFromFile(path, info, error) && info.isFloat();
+    }
     return ext == ".exr" || ext == ".hdr";
 }
 
@@ -380,6 +398,19 @@ bool isFloatFile(const std::string& path)
 bool probe(const std::string& file, const std::string& stamp, uint32_t& w, uint32_t& h, std::string& error)
 {
     const std::string ext = lower(fs::path(file).extension().string());
+    if (ext == ".tif" || ext == ".tiff")
+    {
+        // TIFFs often keep their header at the end of the file: read just the header, wherever it is,
+        // instead of the whole (often 50-250 MB) file.
+        tiff::Info info;
+        if (tiff::readInfoFromFile(file, info, error))
+        {
+            w = info.width;
+            h = info.height;
+            return true;
+        }
+        // not a TIFF after all (a renamed PNG or JPEG?): fall through to the other readers
+    }
     for (size_t limit : {size_t(64) << 10, size_t(0)})
     {
         std::vector<unsigned char> bytes;
@@ -448,6 +479,7 @@ void TextureManager::clear()
     cache_.clear();
     jobs_.clear();
     warnings.clear();
+    uploadsThisScene_ = 0;
     filesLoaded = filesReused = 0;
     for (auto& [key, p] : pool_)
         p.used = false;
@@ -490,7 +522,7 @@ int32_t TextureManager::createObject(const std::string& file, bool srgb, bool cl
     const std::string stamp = fileStamp(file);
     if (stamp.empty())
     {
-        warnings.push_back(file + ": file not found");
+        warnings.push_back("PROBLEM: texture not found: '" + file + "'");
         return -1;
     }
     const auto it = pool_.find(key);
@@ -522,6 +554,18 @@ int32_t TextureManager::createObject(const std::string& file, bool srgb, bool cl
     job.stamp = stamp;
     job.srgb = srgb;
     job.clampEdges = clampEdges;
+    {
+        // GPU size: 8-bit images 4 bytes a pixel, everything else (16-bit, float) 8; mip levels add a third.
+        const std::string ext = lower(fs::path(file).extension().string());
+        bool wide = ext == ".exr" || ext == ".hdr";
+        if (ext == ".tif" || ext == ".tiff")
+        {
+            tiff::Info info;
+            std::string ignored;
+            wide = tiff::readInfoFromFile(file, info, ignored) && (info.bitsPerSample > 8 || info.isFloat());
+        }
+        job.estimate = size_t(job.probeWidth) * job.probeHeight * (wide ? 8u : 4u) * 4u / 3u;
+    }
     objects_.push_back(0);
     job.object = int32_t(objects_.size() - 1);
     w = job.probeWidth;
@@ -530,12 +574,62 @@ int32_t TextureManager::createObject(const std::string& file, bool srgb, bool cl
     return int32_t(objects_.size() - 1);
 }
 
+// Halves a decoded image `times` times (each pixel the average of 2x2; 8-bit sRGB averaged as linear light).
+static void shrink(Decoded& img, uint32_t times, bool srgb)
+{
+    for (uint32_t t = 0; t < times && img.width > 1 && img.height > 1; ++t)
+    {
+        uint32_t nw = 0, nh = 0;
+        if (img.isFloat)
+        {
+            img.rgbaF = halve(img.rgbaF, img.width, img.height, nw, nh);
+        }
+        else
+        {
+            const uint32_t w = img.width, h = img.height;
+            nw = std::max(1u, w / 2);
+            nh = std::max(1u, h / 2);
+            float lut[256];
+            for (int i = 0; i < 256; ++i)
+                lut[i] = srgb ? srgbToLinear(i / 255.0f) : i / 255.0f;
+            const uint8_t* toSrgb = linearToSrgbTable();
+            std::vector<uint8_t> dst(size_t(nw) * nh * 4);
+            const std::vector<uint8_t>& src = img.rgba8;
+            parallelRows(nh, size_t(w) * h, [&](uint32_t ya, uint32_t yb) {
+                for (uint32_t y = ya; y < yb; ++y)
+                    for (uint32_t x = 0; x < nw; ++x)
+                    {
+                        const uint32_t x0 = std::min(x * 2, w - 1), x1 = std::min(x * 2 + 1, w - 1);
+                        const uint32_t y0 = std::min(y * 2, h - 1), y1 = std::min(y * 2 + 1, h - 1);
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            const bool linear = !srgb || c == 3; // alpha is never sRGB
+                            auto v = [&](uint32_t xx, uint32_t yy) {
+                                const uint8_t b = src[(size_t(yy) * w + xx) * 4 + c];
+                                return linear ? b / 255.0f : lut[b];
+                            };
+                            const float avg = 0.25f * (v(x0, y0) + v(x1, y0) + v(x0, y1) + v(x1, y1));
+                            dst[(size_t(y) * nw + x) * 4 + c] =
+                                linear ? uint8_t(std::clamp(avg, 0.0f, 1.0f) * 255.0f + 0.5f)
+                                       : toSrgb[uint32_t(std::clamp(avg, 0.0f, 1.0f) * 65535.0f + 0.5f)];
+                        }
+                    }
+            });
+            img.rgba8.swap(dst);
+        }
+        img.width = nw;
+        img.height = nh;
+    }
+}
+
 // Decodes one file, builds its mip levels and makes the GPU texture (runs on a worker thread).
 void TextureManager::build(Job& job)
 {
     Decoded img;
     if (!decode(job.file, job.stamp, img, job.error))
         return;
+    if (job.reduce)
+        shrink(img, job.reduce, job.srgb);
     const uint32_t w = img.width, h = img.height;
     Pooled& out = job.result;
     out.width = w;
@@ -689,12 +783,170 @@ void TextureManager::build(Job& job)
     BV_TEX_CUDA(cudaCreateTextureObject(&out.object, &rd, &td, nullptr));
 }
 
+// Texture budget. Loading more textures than the GPU has room for doesn't fail on Windows: the driver
+// pages GPU memory to system memory and the render runs 10-40x slower (measured: BV_Test.mb, 12.8 GB of
+// textures on a 16 GB card, 22 min instead of ~1 min). So before decoding: if the waiting files won't
+// fit in the free memory (less reserveBytes for the rest of the scene), the biggest ones are loaded a mip
+// level down (half the width and height, a quarter of the memory) until they do, each with a warning.
+// Textures that fit are untouched. BV_TEXTURE_BUDGET_MB=<n> sets the budget, BV_TEXTURE_BUDGET=0 turns it off.
+// Windows' own allowance of GPU memory for this program on the CUDA device (what it may use before Windows
+// starts moving its memory out), and how much of it the program uses now. The allowance is smaller than the
+// card and shrinks as other programs use the GPU; CUDA's "free memory" doesn't know about it (measured on a
+// 16 GB card: CUDA said 12.3 GB free, the render slowed 20x at 10.9 GB and ran at full speed at 8.6 GB).
+static bool windowsGpuAllowance(size_t& allowance, size_t& used)
+{
+#ifdef _WIN32
+    int device = 0;
+    cudaDeviceProp prop;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess)
+        return false;
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))))
+        return false;
+    bool ok = false;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; !ok && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
+    {
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && std::memcmp(&desc.AdapterLuid, prop.luid, sizeof(LUID)) == 0)
+        {
+            IDXGIAdapter3* adapter3 = nullptr;
+            if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))))
+            {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info;
+                if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+                {
+                    allowance = size_t(info.Budget);
+                    used = size_t(info.CurrentUsage);
+                    ok = true;
+                }
+                adapter3->Release();
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return ok;
+#else
+    (void)allowance;
+    (void)used;
+    return false;
+#endif
+}
+
+// GPU memory in use by every program on the CUDA device, and the card's size, from NVIDIA's management
+// library (nvml.dll, installed with the driver; loaded at run time, nothing to link).
+static bool gpuMemoryInUse(size_t& usedByAll, size_t& cardTotal)
+{
+#ifdef _WIN32
+    struct NvmlMemory
+    {
+        unsigned long long total, free, used;
+    };
+    using Init = int (*)();
+    using ByPci = int (*)(const char*, void**);
+    using MemoryInfo = int (*)(void*, NvmlMemory*);
+    static HMODULE lib = LoadLibraryA("nvml.dll");
+    if (!lib)
+        return false;
+    static const Init init = reinterpret_cast<Init>(GetProcAddress(lib, "nvmlInit_v2"));
+    static const ByPci byPci = reinterpret_cast<ByPci>(GetProcAddress(lib, "nvmlDeviceGetHandleByPciBusId_v2"));
+    static const MemoryInfo memoryInfo = reinterpret_cast<MemoryInfo>(GetProcAddress(lib, "nvmlDeviceGetMemoryInfo"));
+    if (!init || !byPci || !memoryInfo)
+        return false;
+    static const bool started = init() == 0;
+    if (!started)
+        return false;
+    int device = 0;
+    cudaDeviceProp prop;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess)
+        return false;
+    char pci[32];
+    std::snprintf(pci, sizeof pci, "%08x:%02x:%02x.0", unsigned(prop.pciDomainID), unsigned(prop.pciBusID), unsigned(prop.pciDeviceID));
+    void* handle = nullptr;
+    NvmlMemory memory{};
+    if (byPci(pci, &handle) != 0 || memoryInfo(handle, &memory) != 0)
+        return false;
+    usedByAll = size_t(memory.used);
+    cardTotal = size_t(memory.total);
+    return true;
+#else
+    (void)usedByAll;
+    (void)cardTotal;
+    return false;
+#endif
+}
+
+void TextureManager::fitToMemory()
+{
+    if (const char* off = std::getenv("BV_TEXTURE_BUDGET"); off && std::string(off) == "0")
+        return;
+    size_t freeBytes = 0, totalBytes = 0;
+    if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess)
+        return;
+    // What can be used without Windows paging GPU memory: the card, less what every program uses now, less
+    // what Windows holds back. Measured (RTX 5080 16 GB, other programs using 4 GB): Windows settled this
+    // program's allowance at 9.75 GB = 16.3 - 4.0 - 2.6, so the hold-back is taken as 16% of the card.
+    // (Windows' allowance asked up front says 15.2 GB: it is only cut once the memory is taken.)
+    size_t usedByAll = 0, cardTotal = 0, allowance = 0, usedByUs = 0;
+    const bool haveAll = gpuMemoryInUse(usedByAll, cardTotal);
+    const bool haveAllowance = windowsGpuAllowance(allowance, usedByUs);
+    if (haveAll)
+    {
+        const size_t held = cardTotal / 100 * 16;
+        freeBytes = std::min(freeBytes, cardTotal > usedByAll + held ? cardTotal - usedByAll - held : 0);
+    }
+    if (haveAllowance)
+        freeBytes = std::min(freeBytes, allowance > usedByUs ? allowance - usedByUs : 0);
+    // The reserve is for what the scene loads after its textures; later uploads in the same scene (the dome
+    // light's image, after the geometry) only keep a little working room.
+    const size_t reserve = uploadsThisScene_++ == 0 ? reserveBytes : size_t(256) << 20;
+    if (std::getenv("BV_TIMING"))
+        std::printf("BV_TIMING   GPU memory: card %.0f MB, in use by all programs %.0f MB, Windows allows this program %.0f MB "
+                    "(using %.0f MB); room taken as %.0f MB, of which %.0f MB kept for the rest of the scene\n",
+                    double(cardTotal) / 1048576.0, double(usedByAll) / 1048576.0, double(allowance) / 1048576.0,
+                    double(usedByUs) / 1048576.0, double(freeBytes) / 1048576.0, double(reserve) / 1048576.0);
+    size_t budget = freeBytes > reserve ? freeBytes - reserve : 0;
+    if (const char* mb = std::getenv("BV_TEXTURE_BUDGET_MB"); mb && std::atof(mb) > 0.0)
+        budget = size_t(std::atof(mb) * 1024.0 * 1024.0);
+    auto bytesOf = [](const Job& j) { return j.estimate >> (2 * j.reduce); };
+    size_t total = 0;
+    for (const Job& j : jobs_)
+        total += bytesOf(j);
+    const size_t wanted = total;
+    while (total > budget)
+    {
+        // The biggest texture that is still at least 1024 pixels on its long side after one more halving.
+        Job* biggest = nullptr;
+        for (Job& j : jobs_)
+            if ((std::max(j.probeWidth, j.probeHeight) >> (j.reduce + 1)) >= 1024 && (!biggest || bytesOf(j) > bytesOf(*biggest)))
+                biggest = &j;
+        if (!biggest)
+            break;
+        total -= bytesOf(*biggest);
+        ++biggest->reduce;
+        total += bytesOf(*biggest);
+    }
+    if (total == wanted)
+        return;
+    const auto mb = [](size_t b) { return std::to_string(size_t(double(b) / (1024.0 * 1024.0) + 0.5)); };
+    warnings.push_back("Textures need " + mb(wanted) + " MB but the GPU has room for " + mb(budget) +
+                       " MB: the biggest are loaded smaller (now " + mb(total) + " MB)" +
+                       (total > budget ? "; still too much, the render will be slow." : "."));
+    for (const Job& j : jobs_)
+        if (j.reduce)
+            warnings.push_back(j.file + ": loaded at " + std::to_string(std::max(1u, j.probeWidth >> j.reduce)) + "x" +
+                               std::to_string(std::max(1u, j.probeHeight >> j.reduce)) + " instead of " +
+                               std::to_string(j.probeWidth) + "x" + std::to_string(j.probeHeight) + " to fit GPU memory.");
+}
+
 // Decodes the waiting files on several threads (file reading and decompression dominate; each
 // thread uploads its own result, so only a few decoded images are in memory at once).
 void TextureManager::runJobs()
 {
     if (jobs_.empty())
         return;
+    fitToMemory();
     int device = 0;
     cudaGetDevice(&device);
     const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
@@ -900,6 +1152,25 @@ bool TextureManager::loadLinear(const TextureRef& ref, const std::string& folder
     return true;
 }
 
+void TextureManager::keepForLater(const TextureRef& ref, const std::string& folder)
+{
+    if (ref.path.empty())
+        return;
+    const std::string prefix = resolvePath(ref.path, folder) + "|";
+    std::string stamp;
+    for (auto& [key, p] : pool_)
+        if (!p.used && key.compare(0, prefix.size(), prefix) == 0)
+        {
+            if (stamp.empty())
+                stamp = fileStamp(prefix.substr(0, prefix.size() - 1));
+            if (!stamp.empty() && p.stamp == stamp)
+            {
+                p.used = true; // (a changed file is left to be freed and read again)
+                ++filesReused;
+            }
+        }
+}
+
 void TextureManager::upload()
 {
     runJobs();
@@ -916,6 +1187,16 @@ void TextureManager::upload()
         gpuBytes += it->second.bytes;
         ++it;
     }
+    if (std::getenv("BV_TIMING"))
+    {
+        // The biggest images, to see where texture memory goes.
+        std::vector<std::pair<size_t, std::string>> sizes;
+        for (const auto& [key, p] : pool_)
+            sizes.push_back({p.bytes, key.substr(0, key.find('|')) + " " + std::to_string(p.width) + "x" + std::to_string(p.height)});
+        std::sort(sizes.rbegin(), sizes.rend());
+        for (size_t i = 0; i < sizes.size() && i < 12; ++i)
+            std::printf("BV_TIMING   texture %6.0f MB  %s\n", double(sizes[i].first) / (1024.0 * 1024.0), sizes[i].second.c_str());
+    }
     cudaFree(dObjects_);
     cudaFree(dTextures_);
     cudaFree(dUdimMap_);
@@ -929,6 +1210,30 @@ void TextureManager::upload()
         BV_TEX_CUDA(cudaMalloc(reinterpret_cast<void**>(&dst), bytes));
         BV_TEX_CUDA(cudaMemcpy(dst, src.data(), bytes, cudaMemcpyHostToDevice));
     };
+    // Textures loaded smaller than their files (to fit memory): the GPU records get the size on the GPU, which
+    // picks mip levels and bump-map steps. (UDIM sets: the first tile's.)
+    {
+        std::map<cudaTextureObject_t, std::pair<uint32_t, uint32_t>> sizeOf;
+        for (const auto& [key, p] : pool_)
+            sizeOf[p.object] = {p.width, p.height};
+        for (GpuTexture& t : textures_)
+        {
+            int32_t obj = -1;
+            if (!t.udim)
+                obj = t.first;
+            else
+                for (int k = 0; k < 100 && obj < 0; ++k)
+                    obj = udimMap_[size_t(t.first) + size_t(k)];
+            if (obj < 0 || size_t(obj) >= objects_.size())
+                continue;
+            const auto it = sizeOf.find(objects_[size_t(obj)]);
+            if (it != sizeOf.end() && it->second.first && it->second.first < t.width)
+            {
+                t.width = it->second.first;
+                t.height = it->second.second;
+            }
+        }
+    }
     copy(dObjects_, objects_);
     copy(dTextures_, textures_);
     copy(dUdimMap_, udimMap_);

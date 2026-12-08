@@ -27,6 +27,7 @@ struct PostGpuInputs
         bool ratio = false;           // .x / .y (the ray distance guides)
     };
     const float4* normals = nullptr; // device: summed first-hit normals (xyz) and depth (w), / counts
+    const float4* cover = nullptr;   // device: the albedo sums; .w = camera samples that hit something
     const float* objectIds = nullptr; // device: object under each pixel (always there)
     const float4* objectCover = nullptr; // device: the two main objects per pixel + sample counts (AOV renders)
     float3 camRight = {1, 0, 0}, camUp = {0, 1, 0};

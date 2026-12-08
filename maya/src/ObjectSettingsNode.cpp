@@ -2,6 +2,8 @@
 
 #include "AttrTable.h"
 
+#include <maya/MFnMessageAttribute.h>
+
 const MTypeId ObjectSettingsNode::id(0x001434FC);
 const MString ObjectSettingsNode::typeName("bvObjectSettings");
 
@@ -50,14 +52,36 @@ const AttrDef kAttrs[] = {
     {"motionVectorsEnable", "Motion Vectors", K::Bool, 1},
     {"motionVectorScale", "Motion Vector Scale", K::Float, 1.0f, 0, 0, 0, 2},
     {"motionBlurDeformationEnable", "Deformation Blur", K::Bool, 0},
-    // Particle instancing (a stand-in: not built yet)
+    // Particle instancing: point clouds in the set (Alembic points: abcPointsShape) as spheres, points or copies of
+    // the Instance Objects (by each point's objectIndex). Material: the Material slot (shader) below.
     {"instanceOverride", "Override Particle Instancing", K::Bool, 0},
     {"particleInstanceMode", "Particles As", K::Enum, 0, 0, 0, 0, 1, "Spheres:Instanced Objects:Points"},
+    {"particleRadius", "Radius (cm, when points have no size)", K::Float, 0.1f, 0, 0, 0, 1},
     {"particleRadiusScale", "Radius Scale", K::Float, 1.0f, 0, 0, 0, 10},
+    // Curves (NURBS curves in the set rendered as geometry; Redshift Curve Set's names where it has them)
+    {"curveOverride", "Override Curve Rendering", K::Bool, 0},
+    {"curveRender", "Render Curves", K::Bool, 1},
+    {"mode", "Mode", K::Enum, 1, 0, 0, 0, 1, "Ribbon:Thick"},
+    {"width", "Width (radius, cm)", K::Float, 1.0f, 0, 0, 0, 10},
+    {"sampleRate", "Samples per Span", K::Int, 5, 0, 0, 1, 32},
+    {"curveSides", "Minimum Sides (Thick)", K::Int, 8, 0, 0, 3, 128},
+    {"curveCaps", "Cap Open Ends (Thick)", K::Bool, 1},
+    {"shader", "Material (curves, particles)", K::Message},
 };
 } // namespace
 
 MStatus ObjectSettingsNode::initialize()
 {
-    return createAttributes(kAttrs, sizeof(kAttrs) / sizeof(kAttrs[0]), [](const MObject& a) { return addAttribute(a); });
+    MStatus s = createAttributes(kAttrs, sizeof(kAttrs) / sizeof(kAttrs[0]), [](const MObject& a) { return addAttribute(a); });
+    if (!s)
+        return s;
+    // Instance Objects: the objects (or groups) copied onto the points, picked by each point's objectIndex.
+    MFnMessageAttribute m;
+    MObject list = m.create("instanceObjects", "instanceObjects", &s);
+    if (!s)
+        return s;
+    m.setArray(true);
+    m.setIndexMatters(false);
+    m.setNiceNameOverride("Instance Objects");
+    return addAttribute(list);
 }

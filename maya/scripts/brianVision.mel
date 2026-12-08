@@ -75,6 +75,8 @@ global proc string bvImagePath(string $camera, float $frame)
 // a farm can follow: "Rendering frame N", "NN% done", "Saved file '<path>'" and the frame time.
 global proc bvRenderFrames()
 {
+    // Which build rendered (the farm manager warns when PCs render one layer with different builds).
+    print (`bvRender -version` + "\n");
     bvGlobalsNode();
     float $start = `getAttr defaultRenderGlobals.startFrame`;
     float $end = `getAttr defaultRenderGlobals.endFrame`;
@@ -98,6 +100,7 @@ global proc bvRenderFrames()
         $layers = {$current};
 
     int $failed = 0;
+    int $done = 0; // frames rendered or found already there
     for ($layer in $layers)
     {
         if ($layer != `editRenderLayerGlobals -q -currentRenderLayer`)
@@ -120,6 +123,7 @@ global proc bvRenderFrames()
                 if ($skip && `filetest -f $path`)
                 {
                     print ("BrianVision: frame " + $f + " exists, skipped: " + $path + "\n");
+                    $done++;
                     continue;
                 }
                 print ("Rendering frame " + $f + " (layer " + $layer + ", camera " + $cam + ")\n");
@@ -131,6 +135,7 @@ global proc bvRenderFrames()
                     continue;
                 }
                 print ("Saved file '" + $path + "'\n");
+                $done++;
                 print ("Frame done - total time for frame " + $f + " (BrianVision): " + `timerX -startTime $t0` + "s\n");
             }
     }
@@ -138,6 +143,9 @@ global proc bvRenderFrames()
         editRenderLayerGlobals -currentRenderLayer $current;
     if ($failed)
         error ("BrianVision: " + $failed + " frame(s) failed.");
+    // (A farm job that renders nothing must fail, not report success with no files.)
+    if (!$done)
+        error ("BrianVision: nothing was rendered: no renderable camera in the renderable layers.");
 }
 
 global proc bvBatchRenderProcedure(string $option)

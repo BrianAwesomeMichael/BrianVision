@@ -19,6 +19,23 @@
             "symbolSearchPath": "C:/build/BrianVision/maya/BrianVision/plug-ins"
         },
         {
+            // MAYA-08: builds with the maya08 preset and starts Maya with the debugger attached. No MAYA_MODULE_PATH
+            // here on purpose: Maya.env on this PC already adds C:/build/BrianVision/maya, and setting it here would
+            // replace Maya.env's value (zootools would go missing).
+            "name": "Debug in Maya 2026 (MAYA-08)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "C:/Program Files/Autodesk/Maya2026/bin/maya.exe",
+            "args": ["-command", "loadPlugin BrianVision; bvMakeCurrentRenderer;"],
+            "cwd": "C:/Program Files/Autodesk/Maya2026/bin",
+            "environment": [
+                { "name": "OPTIX_CACHE_PATH", "value": "C:/build/optixcache" }
+            ],
+            "preLaunchTask": "Build (MAYA-08)",
+            "console": "newExternalWindow",
+            "symbolSearchPath": "C:/build/BrianVision/maya/BrianVision/plug-ins"
+        },
+        {
             "name": "Attach to running Maya",
             "type": "cppvsdbg",
             "request": "attach",

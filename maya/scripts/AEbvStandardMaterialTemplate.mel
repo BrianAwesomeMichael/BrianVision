@@ -41,7 +41,7 @@ global proc AEbvStandardMaterialTemplate(string $nodeName)
     editorTemplate -endLayout;
 
     editorTemplate -beginLayout "Redshift Match" -collapse true;
-        bvAEAdd("rs_match_refraction rs_match_metalness rs_coat_reflection_tint rs_beckmann rs_classic_sss");
+        bvAEAdd("rs_match_refraction rs_match_metalness rs_coat_reflection_tint rs_beckmann rs_ashikhmin rs_classic_sss");
         editorTemplate -callCustom "bvAENote \"Redshift Glass Brightness: light through glass isn't reduced by what the surface reflects (Redshift's glass is a little brighter than physics). Redshift Metalness: the reflection weight doesn't dim metals (as Redshift's Metalness mode). On automatically for Redshift materials; tick them here for converted scenes that should keep their Redshift look.\"" "bvAENoteReplace";
     editorTemplate -endLayout;
 

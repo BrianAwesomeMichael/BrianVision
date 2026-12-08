@@ -153,6 +153,81 @@ BV_HD float mfPdf(float3 v, float3 m, float2 a, bool beck)
     return beck ? beckmannD(m, a) * fmaxf(m.z, 0.0f) : ggxVisiblePdf(v, m, a);
 }
 
+// --- Ashikhmin-Shirley (2000) ------------------------------------------------------------
+// Redshift's third highlight shape. A Phong-like lobe (exponent from alpha as Blinn-Phong matches
+// Beckmann: e = 2 / alpha^2 - 2) with no masking: f = D F / (4 (h.wo) max(n.wo, n.wi)). Sampled as
+// Beckmann (close to the same lobe), so mfPdf(.., beck = true) is its density.
+BV_HD float ashikhminD(float3 m, float2 a)
+{
+    if (m.z <= 0.0f)
+        return 0.0f;
+    const float ex = fmaxf(2.0f / (a.x * a.x) - 2.0f, 0.0f), ey = fmaxf(2.0f / (a.y * a.y) - 2.0f, 0.0f);
+    const float s2 = fmaxf(1.0f - m.z * m.z, 0.0f);
+    const float e = s2 > 1e-12f ? (ex * m.x * m.x + ey * m.y * m.y) / s2 : 0.5f * (ex + ey);
+    // ((e + 2): normalised as Blinn-Phong; the paper's e + 1 read 7% darker than Redshift at roughness 0.6.)
+    return sqrtf((ex + 2.0f) * (ey + 2.0f)) * (0.5f / kPi) * powf(m.z, e);
+}
+
+// f (without Fresnel and the cosine) and the density of the Beckmann sample that picks wi through h.
+BV_HD float ashikhminReflection(float3 wo, float3 wi, float2 a, float3 h, float& pdf)
+{
+    const float woh = dot(wo, h);
+    if (woh <= 0.0f || wi.z <= 0.0f)
+    {
+        pdf = 0.0f;
+        return 0.0f;
+    }
+    pdf = beckmannD(h, a) * fmaxf(h.z, 0.0f) / (4.0f * woh);
+    return ashikhminD(h, a) / (4.0f * woh * fmaxf(fmaxf(wo.z, wi.z), 1e-4f));
+}
+
+// --- rough diffuse: EON (Portsmouth, d'Eon et al. 2025; OpenPBR's base_diffuse_roughness) ------
+// Fujii's Oren-Nayar for the light that bounces once among the rough bumps, plus the light that
+// bounces more than once, so a white rough surface still returns all light (white furnace 1.0).
+// r: roughness 0..1. rho: the diffuse colour. Returns f (without the cosine). Cosine sampling suits it.
+constexpr float kEonC1 = 0.5f - 2.0f / (3.0f * kPi);
+constexpr float kEonC2 = 2.0f / 3.0f - 28.0f / (15.0f * kPi);
+
+// How much light the single-bounce part returns for a direction mu = cos(theta) (the paper's fit).
+BV_HD float eonAlbedo(float mu, float r)
+{
+    const float mc = 1.0f - mu;
+    const float gOverPi = mc * (0.0571085289f + mc * (0.491881867f + mc * (-0.332181442f + mc * 0.0714429953f)));
+    return (1.0f + r * gOverPi) / (1.0f + kEonC1 * r);
+}
+
+BV_HD float3 eonBrdf(float3 rho, float r, float3 wo, float3 wi)
+{
+    const float muI = wi.z, muO = wo.z;
+    const float s = dot(wi, wo) - muI * muO;
+    const float sOverT = s > 0.0f ? s / fmaxf(fmaxf(muI, muO), 1e-6f) : s;
+    const float aF = 1.0f / (1.0f + kEonC1 * r);
+    const float3 single = rho * (kInvPi * aF * (1.0f + r * sOverT));
+    const float avg = aF * (1.0f + kEonC2 * r);
+    const float3 d = f3(1.0f) - rho * (1.0f - avg);
+    const float3 rhoMs = rho * rho * avg * f3(1.0f / d.x, 1.0f / d.y, 1.0f / d.z);
+    const float eps = 1.0e-7f;
+    const float ms = fmaxf(eps, 1.0f - eonAlbedo(muO, r)) * fmaxf(eps, 1.0f - eonAlbedo(muI, r)) / fmaxf(eps, 1.0f - avg);
+    return single + rhoMs * (kInvPi * ms);
+}
+
+// Classic Oren-Nayar (the 1994 paper's simplified form), as Redshift's "Oren-Nayar" diffuse model: measured
+// against Redshift 2026 (2026-12-01) under directional, rectangle and point lights, sigma = pi x roughness radians
+// fits (0.559 / 0.516 of Lambert at roughness 0.5 / 1, measured 0.562 / 0.517). Loses light (not energy
+// preserving). (Redshift's dome lights it brighter, nearly as EON: not copied.)
+BV_HD float3 orenNayarBrdf(float3 rho, float roughness, float3 wo, float3 wi)
+{
+    const float s = kPi * roughness, s2 = s * s;
+    const float a = 1.0f - 0.5f * s2 / (s2 + 0.33f), b = 0.45f * s2 / (s2 + 0.09f);
+    const float ci = fminf(fmaxf(wi.z, 0.0f), 1.0f), co = fminf(fmaxf(wo.z, 0.0f), 1.0f);
+    const float li = sqrtf(wi.x * wi.x + wi.y * wi.y), lo = sqrtf(wo.x * wo.x + wo.y * wo.y);
+    const float cphi = li > 1e-6f && lo > 1e-6f ? (wi.x * wo.x + wi.y * wo.y) / (li * lo) : 0.0f;
+    const float cmin = fminf(ci, co), cmax = fmaxf(fmaxf(ci, co), 1e-4f);
+    const float sinAlpha = sqrtf(fmaxf(1.0f - cmin * cmin, 0.0f));
+    const float tanBeta = sqrtf(fmaxf(1.0f - cmax * cmax, 0.0f)) / cmax;
+    return rho * (kInvPi * (a + b * fmaxf(cphi, 0.0f) * sinAlpha * tanBeta));
+}
+
 // OpenPBR anisotropy: roughness and anisotropy (0..1) -> alpha along tangent and bitangent.
 BV_HD float2 anisotropicAlpha(float roughness, float anisotropy, float minAlpha)
 {
@@ -263,6 +338,18 @@ BV_HD float3 cosineSample(float u1, float u2)
 BV_HD float sheenBrdf(float3 wo, float3 wi, float roughness)
 {
     const float3 h = normalize(wo + wi);
+    if (roughness < 0.0f)
+    {
+        // The classic Redshift Material's sheen (roughness handed in negative), as measured on a ball under a
+        // headlight and under a white dome (Redshift 2026, roughness 0.1 and 0.3): the same sin^(1/r) lobe, but a
+        // plain quarter of it (no rise towards grazing angles: ours was 4-5 times brighter at the rim), and
+        // weaker at low roughness (0.57 of it at 0.1, 0.94 at 0.3; a straight line between and beyond).
+        const float r = -roughness;
+        const float invR = 1.0f / r;
+        const float sin2 = fmaxf(0.0f, 1.0f - h.z * h.z);
+        const float strength = fminf(fmaxf(0.3775f + 1.875f * r, 0.3f), 1.0f);
+        return strength * (2.0f + invR) * powf(sin2, 0.5f * invR) / (8.0f * kPi);
+    }
     const float invR = 1.0f / roughness;
     const float sin2 = fmaxf(0.0f, 1.0f - h.z * h.z);
     const float d = (2.0f + invR) * powf(sin2, 0.5f * invR) / (2.0f * kPi);

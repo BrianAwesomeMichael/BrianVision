@@ -58,6 +58,7 @@ add_library(bv_core STATIC
     core/src/renderer.cpp
     core/src/shader_compiler.cpp
     core/src/textures.cpp
+    core/src/tiff.cpp
     core/src/exr.cpp
     core/src/oidn_denoise.cpp
     core/src/image_denoise.cpp

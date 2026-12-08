@@ -102,10 +102,31 @@ cmds.setAttr("bvRenderGlobals.finalRenderingMode", 0)  # progressive: the tests 
 cmds.setAttr("bvRenderGlobals.exrCompression", 1)
 cmds.setAttr("bvRenderGlobals.exrBits", 32)
 
-if os.path.exists(OUT):
-    os.remove(OUT)
+for _old in (OUT, os.path.splitext(OUT)[0] + ".albedo.exr", os.path.splitext(OUT)[0] + ".normal.exr"):
+    if os.path.exists(_old):
+        os.remove(_old)  # (guides from builds that always wrote them beside the frame)
 result = cmds.bvRender(camera="perspShape", width=640, height=360, output=OUT)
 check(os.path.exists(OUT), "render written to " + OUT)
+version = cmds.bvRender(version=True)
+check(version.startswith("BrianVision 0.1 build 20"), "bvRender -version ('%s')" % version)
+_head = open(OUT, "rb").read(4096)
+check(b"software" in _head and version.encode() in _head and b"bv/gpu" in _head and b"bv/frame" in _head,
+      "EXR header names the build, GPU and frame")
+_guides = os.path.join(os.path.dirname(OUT), "_guides")
+_stem = os.path.splitext(os.path.basename(OUT))[0]
+check(not os.path.exists(os.path.splitext(OUT)[0] + ".albedo.exr") and
+      not os.path.exists(os.path.join(_guides, _stem + ".albedo.exr")), "denoiser guides not written by default")
+cmds.setAttr("bvRenderGlobals.writeDenoiseGuides", 1)
+cmds.bvRender(camera="perspShape", width=64, height=36, samples=4, output=OUT)
+check(os.path.exists(os.path.join(_guides, _stem + ".albedo.exr")) and
+      os.path.exists(os.path.join(_guides, _stem + ".normal.exr")), "Write Denoiser Guides -> _guides folder")
+cmds.setAttr("bvRenderGlobals.writeDenoiseGuides", 0)
+for _f in (_stem + ".albedo.exr", _stem + ".normal.exr"):
+    if os.path.exists(os.path.join(_guides, _f)):
+        os.remove(os.path.join(_guides, _f))
+# From here on files are compared byte for byte: leave the per-render header data (times...) out.
+os.environ["BV_NO_EXR_INFO"] = "1"
+cmds.bvRender(camera="perspShape", width=640, height=360, output=OUT)
 
 
 def exr_mean(path):
@@ -261,10 +282,24 @@ cmds.bvRenderView(ipr=False)
 check(not json.loads(cmds.bvRenderView(status=True))["ipr"], "IPR off")
 
 # --- Denoise ---
+def wait_denoised(limit=120.0):
+    """Denoising a finished render runs on the render thread: wait until it is done."""
+    t = time.time()
+    seen_busy = False
+    while time.time() - t < limit:
+        st = json.loads(cmds.bvRenderView(status=True))
+        seen_busy = seen_busy or st.get("denoising", False)
+        if not st.get("denoising", False):
+            return seen_busy
+        time.sleep(0.05)
+    return seen_busy
+
+
 cmds.bvRenderView(start=True, camera="perspShape", width=320, height=180, samples=16)
 wait_for_render()
 raw = cmds.bvRenderView(pixel=(160, 120))
 cmds.bvRenderView(denoise=True)
+wait_denoised()
 st = json.loads(cmds.bvRenderView(status=True))
 den = cmds.bvRenderView(pixel=(160, 120))
 check(st["denoised"] and den != raw and sum(den[:3]) > 0.01, "denoised image made (pixel %.3f -> %.3f)" % (raw[0], den[0]))
@@ -277,6 +312,7 @@ for engine, name in ((10, "AI SCUNet Real"), (13, "Non-Local Means")):
     cmds.bvRenderView(start=True, camera="perspShape", width=320, height=180, samples=16)
     wait_for_render()
     cmds.bvRenderView(denoise=True)
+    wait_denoised()
     used = json.loads(cmds.bvRenderView(status=True)).get("denoiser", "")
     check(used.startswith(name), "denoiser %s runs in Maya (%s)" % (name, used))
 cmds.setAttr("bvRenderGlobals.denoiseEngine", 4)
@@ -382,6 +418,16 @@ cmds.bvRender(camera="perspShape", width=320, height=180, samples=32, output=AOV
 chans = exr_channels(AOV_OUT)
 check(all(c in chans for c in ("R", "A", "DiffuseLighting.R", "GI.B", "SpecularLighting.G", "Z", "N.R")),
       "multilayer EXR has the AOV layers (%d channels)" % len(chans))
+# Skip AOVs the Scene Can't Have: Volume Lighting ticked in a scene without volumes.
+cmds.setAttr("bvRenderGlobals.aov_volume", 1)
+cmds.bvRender(camera="perspShape", width=160, height=90, samples=8, output=AOV_OUT)
+skipped = "VolumeLighting.R" not in exr_channels(AOV_OUT) and "GI.B" in exr_channels(AOV_OUT)
+cmds.setAttr("bvRenderGlobals.aovAutoSkip", 0)
+cmds.bvRender(camera="perspShape", width=160, height=90, samples=8, output=AOV_OUT)
+check(skipped and "VolumeLighting.R" in exr_channels(AOV_OUT),
+      "Skip AOVs the Scene Can't Have: Volume Lighting left out without volumes, written with the switch off")
+cmds.setAttr("bvRenderGlobals.aovAutoSkip", 1)
+cmds.setAttr("bvRenderGlobals.aov_volume", 0)
 cmds.setAttr("bvRenderGlobals.exrForceMultilayer", 0)
 SEP_OUT = os.path.join(ROOT, "renders", "aovtest", "maya_sep.exr").replace("\\", "/")
 cmds.bvRender(camera="perspShape", width=320, height=180, samples=32, output=SEP_OUT)
@@ -671,7 +717,9 @@ SWATCH_MATS = (skin, gold, floor_mat, lam)  # swatch test below, from the first 
 cmds.file(new=True, force=True)
 mel.eval("bvMakeCurrentRenderer()")
 for t in ("bvAmbientOcclusion", "bvFresnel", "bvNoise", "bvColorCorrection", "bvColorLayer", "bvUserDataColor",
-          "bvUserDataScalar", "bvVertexColor", "bvJitter", "bvCurvature", "bvTriPlanar"):
+          "bvUserDataScalar", "bvVertexColor", "bvJitter", "bvCurvature", "bvTriPlanar", "bvFauxVolume",
+          "bvSkin", "bvCarPaint", "bvArchitectural", "bvToonMaterial", "bvMatteShadowCatcher", "bvSubSurfaceScatter",
+          "bvStoreColorToAOV", "bvStoreScalarToAOV", "bvStoreIntegerToAOV", "bvUVProjection", "bvFlakes", "bvShaderSwitch"):
     n = cmds.createNode(t)
     check(cmds.objExists(n + ".outColor") or cmds.objExists(n + ".out"), "node type %s" % t)
 cam_xf, cam = cmds.camera(name="nodeCam")
@@ -1056,7 +1104,8 @@ def noise_at(frame, randomize):
     cmds.setAttr("bvRenderGlobals.unifiedRandomizePattern", randomize)
     cmds.currentTime(frame)
     cmds.bvRender(camera="perspShape", width=64, height=36, samples=1, output=CAM_OUT)
-    return open(CAM_OUT, "rb").read()
+    # The pixels only (the end of the uncompressed file): the header names the frame and the render time.
+    return open(CAM_OUT, "rb").read()[-30000:]
 check(noise_at(1, 1) != noise_at(2, 1), "Randomize Pattern on: a new noise pattern each frame")
 check(noise_at(1, 0) == noise_at(2, 0), "Randomize Pattern off: the same pattern")
 cmds.setAttr("bvRenderGlobals.unifiedRandomizePattern", 1)

@@ -14,36 +14,70 @@ Depth and normals come with every render; the object ID and ray distances are sm
 only when a setting needs them.
 "Render every light pass" makes all of them (to dial any live; costs render time); off renders only
 the passes you've changed (faster).
+
+Per pass row: box = use its settings, eye = show only that pass, disk = save it as an AOV in rendered files
+(the same switch as Render Settings > AOV), arrows = move it up or down (passes are put together top to
+bottom). Blend None = the pass does nothing to the picture (Depth starts that way).
+"Only on layer" (top): on a render layer, everything changed in this panel (the Post FX text, the saved
+AOVs, the denoiser) becomes that layer's own Render Setup override (brianvision/layer_settings.py).
 """
+
+import os
 
 import maya.cmds as cmds
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from brianvision import layer_settings
 from brianvision.color_picker import pick_color, to_display
+
+ICON_FOLDER = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "icons", "renderview"))
+VIEW_AOVS = "bvViewAovs"  # optionVar: passes rendered only to be looked at (the eye buttons); not saved in the scene
 
 LIGHT_PASSES = [("diffuse_lighting", "Diffuse Lighting"), ("gi", "GI"), ("specular_lighting", "Specular Lighting"),
                 ("reflections", "Reflections"), ("refractions", "Refractions"), ("sss", "SSS"),
                 ("emission", "Emission"), ("background", "Background"), ("volume", "Volume")]
 # Parts of a light pass, taken out of the picture and put back changed.
 RAW_PASSES = [("sss_scatter", "SSS Scatter")]
-EXTRA_PASSES = [("diffuse_filter", "Diffuse Filter (colour)"), ("ao", "Ambient Occlusion")]
+EXTRA_PASSES = [("diffuse_filter", "Diffuse Filter"), ("ao", "Ambient Occlusion"), ("depth", "Depth")]
+NAME_WIDTH = 190   # the pass names' column (room for "- not rendered" after a name)
+BLEND_WIDTH = 96
+# Controls only some passes have (the rest: Blur, Chroma, Tint).
+DEPTH_BLUR = ("gi", "refractions", "volume", "depth")
+KEEP_HIGHLIGHTS = ("specular_lighting", "reflections", "refractions", "depth")
+# In every render, asked for or not (the eye shows them at once).
+FREE_GUIDES = ("normals", "object_id")
 # What a new object group starts with.
 GROUP_START = ["reflections", "refractions", "sss"]
 
 
 def new_pass(key):
     extra = key in [k for k, _ in EXTRA_PASSES]
-    return {"key": key, "on": 0 if extra else 1, "blend": "softlight" if extra else "add", "amount": 0.5 if extra else 1.0,
-            "blur": 0, "depthBlur": 0, "chroma": 0, "edgeAware": 1, "distanceBlur": 0, "dispersion": 0, "bendBlur": 0,
-            "bumpFollow": 0, "highlights": 0, "holdStrength": 0, "tint": [1, 1, 1]}
+    p = {"key": key, "on": 0 if extra else 1, "blend": "softlight" if extra else "add", "amount": 0.5 if extra else 1.0,
+         "blur": 0, "depthBlur": 0, "chroma": 0, "edgeAware": 1, "distanceBlur": 0, "dispersion": 0, "bendBlur": 0,
+         "bumpFollow": 0, "highlights": 0, "holdStrength": 0, "spread": 0, "depthNear": 0, "depthFar": 0, "invert": 0,
+         "envBlack": 0, "tint": [1, 1, 1]}
+    if key == "depth":
+        p.update(on=1, blend="none", amount=1.0)  # there to look at and save; no effect until a blend is picked
+    return p
 
 
 def pass_label(key):
     return dict(LIGHT_PASSES + RAW_PASSES + EXTRA_PASSES).get(key, key)
-# Guide passes: what the edge-aware blur, distance blur and dispersion read. Only to look at.
+# The other AOVs: to look at (eye) and to save (disk). They don't go into the picture.
 GUIDE_PASSES = [("normals", "Normals", "Surface direction, bump included (what keeps bump detail in an edge-aware blur)"),
-                ("depth", "Depth", "Distance from the camera: black near, white far (lens blur, depth blur)"),
+                ("bump_relief", "Bump Only (temporary)", "What Follow Bumps reads: Normals minus Normals (No "
+                                                         "Bump), as Follow Bumps at 1 multiplies a pass. Grey = flat, "
+                                                         "brighter = bump tops, black = hollows the light is cut out of"),
+                ("normals_smooth", "Normals (No Bump)", "Surface direction before bump and normal maps. Follow Bumps takes "
+                                                        "Normals minus this, so only the bumps count, not the mesh's own "
+                                                        "bevels or the edges between objects"),
+                ("position", "World Position", "Where each pixel's surface is in the scene (cm)"),
+                ("uv", "UV", "Texture coordinates: red = u, green = v"),
+                ("motion_vectors", "Motion Vectors", "How far each pixel moves over the frame (settings: Render Settings > AOV)"),
                 ("object_id", "Object ID", "One flat colour per object (blurs stop at these edges)"),
+                ("crypto_object", "Cryptomatte Object", "Mattes per object for comp (Cryptomatte)"),
+                ("crypto_material", "Cryptomatte Material", "Mattes per material for comp (Cryptomatte)"),
+                ("crypto_asset", "Cryptomatte Asset", "Mattes per top-level group for comp (Cryptomatte)"),
                 ("refl_strength", "Reflection Strength", "How strongly each surface reflects towards the camera: black = matte, "
                                                          "white = a mirror; brighter at glancing edges. Not what is reflected. "
                                                          "(Hold Strength on reflections)"),
@@ -53,8 +87,8 @@ GUIDE_PASSES = [("normals", "Normals", "Surface direction, bump included (what k
                 ("refr_vector", "Refraction Direction", "Which way glass bends the picture, like a normal map: grey = straight "
                                                         "through, red / green = what you see sits further right / up than it "
                                                         "would without the glass. The readout gives the shift in pixels.")]
-BLENDS = ["add", "screen", "multiply", "softlight", "overlay", "normal"]
-BLEND_LABELS = ["Add", "Screen", "Multiply", "Soft Light", "Overlay", "Normal"]
+BLENDS = ["add", "screen", "multiply", "softlight", "overlay", "normal", "none"]
+BLEND_LABELS = ["Add", "Screen", "Multiply", "Soft Light", "Overlay", "Normal", "None"]
 SOURCES = [("beauty", "Beauty")] + LIGHT_PASSES
 DENOISERS = [(4, "OIDN (Intel)"), (3, "OptiX (NVIDIA)"), (10, "AI: SCUNet Real"), (11, "AI: SCUNet Real GAN"),
              (12, "AI: NAFNet SIDD"), (13, "Non-Local Means")]
@@ -70,7 +104,7 @@ def globals_node():
 
 
 def default_settings():
-    s = {"post": 1, "exposure": 0.0, "passes": [], "groups": [], "renderAll": 1, "guides": 1,
+    s = {"post": 1, "exposure": 0.0, "exposureOn": 1, "passes": [], "groups": [], "renderAll": 1, "guides": 0,
          "diffusion": {"on": 0, "mode": 0, "intensity": 0.2, "radius": 3, "falloff": 2, "threshold": 1, "source": "beauty"},
          "glow": {"on": 0, "intensity": 0.5, "threshold": 2, "softness": 0.5, "radius": 2, "tint": [1, 1, 1],
                   "source": "beauty"},
@@ -87,12 +121,32 @@ def default_settings():
     return s
 
 
+def layout_of(s):
+    """The comp order, top to bottom: ("pass", key) and ("group", id) entries. Kept in s["layout"]; entries
+    whose pass or group is gone are dropped, new passes and groups go to the bottom."""
+    passes = [p["key"] for p in s["passes"]]
+    groups = [g["id"] for g in s.get("groups", [])]
+    out = []
+    for kind, what in s.get("layout", []):
+        if (kind, what) not in out and ((kind == "pass" and what in passes) or (kind == "group" and what in groups)):
+            out.append((kind, what))
+    for key in passes:
+        if ("pass", key) not in out:
+            out.append(("pass", key))
+    for gid in groups:
+        if ("group", gid) not in out:
+            out.append(("group", gid))
+    s["layout"] = out
+    return out
+
+
 def parse(text):
     s = default_settings()
     if not text or not text.strip():
         return s  # never set up: on (the Render View renders every light pass for it; batch leaves it off)
     seen = {}
-    seen_guides = False
+    order = []
+    layout = []
     for line in text.splitlines():
         t = line.split()
         if not t:
@@ -100,13 +154,20 @@ def parse(text):
         what = t[0]
         if what in ("post", "exposure", "guides") and len(t) > 1:
             s[what] = float(t[1]) if what == "exposure" else int(float(t[1]))
-            seen_guides = seen_guides or what == "guides"
+            if what == "exposure" and len(t) > 3 and t[2] == "on":
+                s["exposureOn"] = int(float(t[3]))
             continue
         if what == "curve":
             s["curve"] = [float(v) for v in t[1:]]
             continue
         if what == "group" and len(t) > 1:
-            s["groups"].append({"id": int(float(t[1])), "objects": t[2:], "passes": []})
+            s["groups"].append({"id": int(float(t[1])), "on": 1, "objects": t[2:], "passes": []})
+            layout.append(("group", int(float(t[1]))))
+            continue
+        if what == "groupoff" and len(t) > 1:
+            for g in s["groups"]:
+                if g["id"] == int(float(t[1])):
+                    g["on"] = 0
             continue
         rest = t[1:]
         key = None
@@ -130,9 +191,14 @@ def parse(text):
                     for name, v in kv.items():
                         if name in p:
                             p[name] = v if (name in WORD_KEYS or isinstance(v, list)) else float(v)
+                    if "own" in kv:  # (a group that is off writes its passes as off; this is the row's own box)
+                        p["on"] = float(kv["own"])
                     g["passes"].append(p)
         elif what == "pass" and key:
             seen[key] = kv
+            if key not in order:
+                order.append(key)
+                layout.append(("pass", key))
         elif what == "render":
             s["renderAll"] = int(float(kv.get("all", 1)))
         elif what in s and isinstance(s[what], dict):
@@ -145,25 +211,38 @@ def parse(text):
             for name, v in kv.items():
                 if name in p:
                     p[name] = v if (name in WORD_KEYS or isinstance(v, list)) else float(v)
-    if not seen_guides:
-        s["guides"] = 0  # saved before guides existed: off, as the renderer reads it
+    # Top to bottom as saved (passes a saved text doesn't know come last).
+    s["passes"].sort(key=lambda p: order.index(p["key"]) if p["key"] in order else len(order))
+    s["guides"] = 0  # (the old "render the guide passes" switch: the eye buttons ask for what they show now)
+    s["layout"] = layout
+    layout_of(s)
     return s
 
 
 def text_of(s):
-    lines = ["post %d" % int(s["post"]), "exposure %g" % s["exposure"]]
+    lines = ["post %d" % int(s["post"]), "exposure %g on %d" % (s["exposure"], int(s.get("exposureOn", 1)))]
     def pass_line(p, group):
         return ("pass %s group %d on %d blend %s amount %g blur %g depthBlur %g chroma %g edgeAware %d distanceBlur %g "
-                "dispersion %g bendBlur %g bumpFollow %g highlights %g holdStrength %g tint %g %g %g" % (
+                "dispersion %g bendBlur %g bumpFollow %g highlights %g holdStrength %g spread %g depthNear %g depthFar %g invert %d "
+                "envBlack %d tint %g %g %g" % (
                     p["key"], group, int(float(p["on"])), p["blend"], p["amount"], p["blur"], p["depthBlur"], p["chroma"],
                     int(float(p["edgeAware"])), p["distanceBlur"], p["dispersion"], p["bendBlur"], p["bumpFollow"],
-                    p["highlights"], p.get("holdStrength", 0), *p["tint"]))
-    for p in s["passes"]:
-        lines.append(pass_line(p, 0))
-    for g in s.get("groups", []):
-        lines.append("group %d %s" % (g["id"], " ".join(g["objects"])))
-        for p in g["passes"]:
-            lines.append(pass_line(p, g["id"]))
+                    p["highlights"], p.get("holdStrength", 0), p.get("spread", 0), p.get("depthNear", 0), p.get("depthFar", 0),
+                    int(float(p.get("invert", 0))), int(float(p.get("envBlack", 0))), *p["tint"]))
+    # Top to bottom as listed in the panel: that is the order they are put together in.
+    for kind, what in layout_of(s):
+        if kind == "pass":
+            lines.append(pass_line([p for p in s["passes"] if p["key"] == what][0], 0))
+        else:
+            g = [g for g in s["groups"] if g["id"] == what][0]
+            lines.append("group %d %s" % (g["id"], " ".join(g["objects"])))
+            group_on = int(float(g.get("on", 1)))
+            if not group_on:
+                lines.append("groupoff %d" % g["id"])
+            for p in g["passes"]:
+                # (the renderer reads "on"; "own" keeps the row's own box while the group is off)
+                shown = dict(p, on=int(float(p["on"])) and group_on)
+                lines.append(pass_line(shown, g["id"]) + " own %d" % int(float(p["on"])))
     d = s["diffusion"]
     lines.append("diffusion on %d mode %d intensity %g radius %g falloff %d threshold %g source %s" % (
         int(d["on"]), int(d["mode"]), d["intensity"], d["radius"], int(d["falloff"]), d["threshold"], d["source"]))
@@ -394,6 +473,18 @@ class CurveEditor(QtWidgets.QWidget):
 _OPEN = {}  # section title -> open (this Maya session); everything starts rolled up
 
 
+def icon_toggle(icon, tip, colour="#b8452f"):
+    """A small on / off icon button (icons/renderview/<icon>.svg)."""
+    b = QtWidgets.QToolButton()
+    b.setIcon(QtGui.QIcon(os.path.join(ICON_FOLDER, icon + ".svg")))
+    b.setIconSize(QtCore.QSize(14, 14))
+    b.setCheckable(True)
+    b.setAutoRaise(True)
+    b.setToolTip(tip)
+    b.setStyleSheet("QToolButton { padding: 2px; } QToolButton:checked { background: %s; border-radius: 2px; }" % colour)
+    return b
+
+
 class Section(QtWidgets.QWidget):
     """A titled block that rolls up: arrow + title (click to open or close), an optional on/off
     box for the effect, and `body` for the controls."""
@@ -423,6 +514,8 @@ class Section(QtWidgets.QWidget):
             self.on.setChecked(bool(int(float(data["on"]))))
             self.on.toggled.connect(lambda v: (data.__setitem__("on", int(v)), changed and changed()))
             head.addWidget(self.on)
+        else:
+            head.addSpacing(QtWidgets.QCheckBox().sizeHint().width() + head.spacing())  # (titles line up)
         head.addWidget(self.arrow, 1)
         lay.addLayout(head)
         self.body = QtWidgets.QWidget()
@@ -443,14 +536,25 @@ class PostFxPanel(QtWidgets.QScrollArea):
     pass alone; pick_focus(callback) asks the window for a click in the image (callback(x, y))."""
 
     def __init__(self, apply, solo=None, pick_focus=None, camera=None, on_denoise=None, rerender=None, mark=None,
-                 parent=None):
+                 set_denoise=None, denoise_on=None, parent=None):
         super().__init__(parent)
+        self.set_denoise_cb = set_denoise  # the window: Denoise on / off (its toolbar button)
+        self.denoise_on_cb = denoise_on    # the window: is Denoise on
         self.mark_cb = mark  # the window: mark(names, alone) tints objects in the view or shows them alone
         self.rerender_cb = rerender  # the window: render again (a pass that wasn't rendered was asked for)
         self.apply, self.solo_cb, self.pick_cb, self.camera_cb = apply, solo, pick_focus, camera
         self.on_denoise = on_denoise  # the window: show the denoised image
         self.setWidgetResizable(True)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(500)
+        self.empty = set()       # passes nothing in the scene can make
+        self.any_render = False
+        self.row_names = {}      # pass key -> [(label widget, plain name)]
+        self.layer_only = False  # changes become overrides on the visible render layer
+        self.rendered = set()    # keys of the passes the shown render has
+        try:
+            cmds.optionVar(remove=VIEW_AOVS)  # a new window: nothing is being rendered just to look at
+        except Exception:  # noqa: BLE001
+            pass
         self._timer = QtCore.QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(30)
@@ -474,13 +578,16 @@ class PostFxPanel(QtWidgets.QScrollArea):
         if node and cmds.attributeQuery("postFx", node=node, exists=True):
             text = cmds.getAttr(node + ".postFx") or ""
         self.s = parse(text)
+        self.layer_only = layer_settings.is_claimed()
         self._loading = True
         while self.form.count():
             item = self.form.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         self.solo_buttons = {}
+        self.row_names = {}
         self._build()
+        self._show_states()
         self._loading = False
 
     def _changed(self):
@@ -489,14 +596,49 @@ class PostFxPanel(QtWidgets.QScrollArea):
 
     def _send(self):
         self._update_focus_object()
+        self._sync_depth()
         text = text_of(self.s)
-        node = globals_node()
-        if node:
-            cmds.setAttr(node + ".postFx", text, type="string")
+        self._set("postFx", text)
         self.apply(text)
 
-    def _group(self, title, data=None, tip="", collapsed=False):
-        box = Section(title, tip, data, self._changed)
+    def _set(self, attr, value):
+        """Saves a Render Settings value: on the visible layer only ("Only on layer"), else for all layers."""
+        node = globals_node()
+        if not node or not cmds.attributeQuery(attr, node=node, exists=True):
+            return
+        try:
+            layer_settings.set_value(node, attr, value, self.layer_only)
+        except Exception as e:  # noqa: BLE001
+            cmds.warning("BrianVision: couldn't set %s (%s)" % (attr, e))
+
+    def _layer_toggled(self, on):
+        if self._loading:
+            return
+        if on:
+            # This layer gets its own copy of what is shown, and every later change here stays on it.
+            self.layer_only = True
+            self._timer.stop()
+            self._send()
+            return
+        name = layer_settings.layer_name()
+        answer = QtWidgets.QMessageBox.question(
+            self, "Post FX", "Remove the layer's own Post FX, AOV and denoiser settings?\n\n'%s' will use the shared "
+            "ones again (the override collection 'bvLayerSettings' on that layer is deleted)." % name)
+        if answer != QtWidgets.QMessageBox.Yes:
+            self.layer_box.blockSignals(True)
+            self.layer_box.setChecked(True)
+            self.layer_box.blockSignals(False)
+            return
+        try:
+            layer_settings.release()
+        except Exception as e:  # noqa: BLE001
+            cmds.warning("BrianVision: couldn't remove the layer's settings (%s)" % e)
+        self.layer_only = False
+        self.load()
+        self.apply(text_of(self.s))
+
+    def _group(self, title, data=None, tip="", collapsed=False, changed=None):
+        box = Section(title, tip, data, changed or self._changed)
         grid = QtWidgets.QGridLayout(box.body)
         grid.setContentsMargins(6, 4, 6, 4)
         grid.setHorizontalSpacing(6)
@@ -541,12 +683,34 @@ class PostFxPanel(QtWidgets.QScrollArea):
         self.form.addWidget(w)
         self.enable = enable
 
+        # Per render layer: changes here as overrides on the visible layer.
+        layer = layer_settings.layer_name()
+        self.layer_box = QtWidgets.QCheckBox(("Only on layer:  " + layer) if layer else "Only on this layer  (master layer: for all layers)")
+        self.layer_box.setEnabled(bool(layer))
+        self.layer_box.setChecked(bool(layer) and self.layer_only)
+        self.layer_box.setToolTip(
+            "On: this render layer gets its own Post FX, saved AOVs and denoiser. Everything changed in this panel while "
+            "it is on is stored as a Render Setup override on this layer only (collection 'bvLayerSettings', also "
+            "visible in the Render Setup editor); the farm renders each layer with its own.\n"
+            "Off: changes go to the shared settings that every layer without its own uses.\n"
+            "Unticking it removes this layer's own settings.")
+        if self.layer_only:
+            self.layer_box.setStyleSheet("QCheckBox { color: #e8a060; font-weight: bold; }")
+        self.layer_box.toggled.connect(self._layer_toggled)
+        self.form.addWidget(self.layer_box)
+
         self.missing = QtWidgets.QLabel("")
         self.missing.setWordWrap(True)
         self.missing.setStyleSheet("color: #e0b050;")
         self.form.addWidget(self.missing)
 
-        g = self._group("Denoiser", tip="Which denoiser the Denoise button uses (Render Settings > Denoising)")
+        self.dn_state = {"on": int(bool(self.denoise_on_cb and self.denoise_on_cb()))}
+        g = self._group("Denoiser", self.dn_state,
+                        tip="Tick to show the denoised image (same as the toolbar's Denoise button). Pick the denoiser "
+                            "and its settings here; the shown image is denoised again at once. AI denoisers take a "
+                            "few seconds (the status line says Denoising...).",
+                        changed=self._denoise_switched)
+        self.dn_box = self.form.itemAt(self.form.count() - 1).widget()
         g.addWidget(QtWidgets.QLabel("Engine"), 0, 0)
         self.denoiser = QtWidgets.QComboBox()
         for value, text in DENOISERS:
@@ -576,7 +740,9 @@ class PostFxPanel(QtWidgets.QScrollArea):
             w.changed.disconnect()
             w.changed.connect(lambda v, k=key: self._denoise_setting(k, v))
 
-        g = self._group("Exposure")
+        self.exp_state = {"on": int(s.get("exposureOn", 1))}
+        g = self._group("Exposure", self.exp_state, tip="Brighter or darker in stops (untick to compare without)",
+                        changed=lambda: (s.__setitem__("exposureOn", self.exp_state["on"]), self._changed()))
         self._slider(g, 0, "Stops", s, "exposure", -5, 5, 2, (-20, 20))
 
         self._build_grade()
@@ -625,10 +791,12 @@ class PostFxPanel(QtWidgets.QScrollArea):
         self._slider(g, 1, "Softness", v, "softness", 0.01, 1)
 
         # Passes
-        box = Section("Passes (whole image)",
-                      "Each light pass is a layer of the beauty, for every object not in an Object Group. S = solo "
-                      "(show only that pass). The arrow opens Blur / Depth Blur (more blur further away: fake glossy "
-                      "blur) / Chroma / Tint.")
+        box = Section("Passes",
+                      "Each pass is a layer of the picture, put together top to bottom. Eye = show only that pass, with "
+                      "its settings (blur, tint, amount) applied. Disk = save that pass as an AOV in rendered files. "
+                      "Small arrows = move the pass (or an object group) up or down; the order matters for blends other "
+                      "than Add. The arrow at the left opens the pass's settings. Blend None = no effect on the picture. "
+                      "A greyed name: the shown render doesn't have that pass.")
         vbox = QtWidgets.QVBoxLayout(box.body)
         vbox.setContentsMargins(4, 4, 4, 4)
         vbox.setSpacing(1)
@@ -638,43 +806,54 @@ class PostFxPanel(QtWidgets.QScrollArea):
         render_all.setChecked(bool(int(float(s["renderAll"]))))
         render_all.toggled.connect(lambda on: (s.__setitem__("renderAll", int(on)), self._changed()))
         vbox.addWidget(render_all)
-        for p in s["passes"]:
-            vbox.addWidget(self._pass_row(p, pass_label(p["key"])))
-        passes_box = box  # (goes below the groups)
-
-        # Object groups: the same pass settings for picked objects only.
-        for g in s["groups"]:
-            self.form.addWidget(self._group_box(g))
-        add_group = QtWidgets.QPushButton("+  Add Object Group")
+        # Whole-image passes and object groups (the same pass settings for picked objects only), in comp order.
+        for kind, what in layout_of(s):
+            if kind == "pass":
+                p = [q for q in s["passes"] if q["key"] == what][0]
+                vbox.addWidget(self._pass_row(p, pass_label(p["key"])))
+            else:
+                vbox.addWidget(self._group_box([g for g in s["groups"] if g["id"] == what][0]))
+        self.form.addWidget(box)
+        add_group = QtWidgets.QPushButton("Add Object Group")
         add_group.setToolTip("A group of objects with their own pass settings (blur these three one way, those four "
-                             "another). On its objects a group's pass replaces the same pass in the list above.")
+                             "another). On its objects a group's pass replaces the same pass of the whole image. It joins "
+                             "the top of the Passes list; move it with its small arrows.")
         add_group.clicked.connect(self._add_group)
         self.form.addWidget(add_group)
-        self.form.addWidget(passes_box)
 
         # Guides: the passes the smart blurs read, to look at.
-        gbox = Section("Guides (view only)",
-                       "What the edge-aware blur, Distance Blur and Dispersion read. Click one to see it in the view; "
-                       "click again for the beauty. They don't change the picture.")
+        gbox = Section("More AOVs",
+                       "The passes that don't go into the picture. Eye = look at it in the view (click again for the "
+                       "beauty). Normals and Object ID come with every render (the smart blurs, Follow Bumps and the "
+                       "object groups read them); the others are made by the next render when their eye is on. Disk = "
+                       "save it as an AOV in rendered files.")
         gv = QtWidgets.QVBoxLayout(gbox.body)
         gv.setContentsMargins(4, 4, 4, 4)
-        gv.setSpacing(2)
-        self.guides_box = QtWidgets.QCheckBox("Render the guide passes")
-        self.guides_box.setToolTip("On: normals, depth, object ID and the two ray-distance passes are rendered with every "
-                                   "Render View render so they can be looked at. Off: a little faster.")
-        self.guides_box.setChecked(bool(int(float(s.get("guides", 0)))))
-        self.guides_box.toggled.connect(lambda on: (s.__setitem__("guides", int(on)), self._changed()))
-        gv.addWidget(self.guides_box)
+        gv.setSpacing(1)
         for key, label, tip in GUIDE_PASSES:
-            b = QtWidgets.QToolButton()
-            b.setText(label)
-            b.setCheckable(True)
-            b.setToolTip(tip)
-            b.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
-            b.setStyleSheet("QToolButton:checked { background: #b8452f; color: white; }")
-            b.toggled.connect(lambda v, k=key: self._solo(k, v))
-            self.solo_buttons[key] = b
-            gv.addWidget(b)
+            line = QtWidgets.QHBoxLayout()
+            line.setSpacing(4)
+            eye = icon_toggle("eye", "Show this pass in the view (click again: the beauty). " + tip)
+            eye.toggled.connect(lambda v, k=key: self._solo(k, v))
+            self.solo_buttons[key] = eye
+            line.addWidget(eye)
+            save = self._save_button(key)
+            if save:
+                line.addWidget(save)
+            else:
+                line.addSpacing(icon_toggle("save", "").sizeHint().width() + line.spacing())  # (columns line up)
+            text = QtWidgets.QLabel(label)
+            text.setToolTip(tip)
+            line.addWidget(text, 1)
+            self.row_names.setdefault(key, []).append((text, label))
+            holder = QtWidgets.QWidget()
+            holder.setLayout(line)
+            line.setContentsMargins(0, 0, 0, 0)
+            gv.addWidget(holder)
+            extra = self._aov_settings(key)
+            if extra is not None:
+                extra.setContentsMargins(40, 0, 0, 4)
+                gv.addWidget(extra)
         self.form.addWidget(gbox)
 
         self.form.addStretch(1)
@@ -693,27 +872,68 @@ class PostFxPanel(QtWidgets.QScrollArea):
     def _add_group(self):
         used = [g["id"] for g in self.s["groups"]]
         _OPEN["Object Group %d" % (max(used + [0]) + 1)] = True  # a new group opens
-        g = {"id": max(used + [0]) + 1, "objects": [], "passes": [new_pass(k) for k in GROUP_START]}
+        _OPEN["Passes"] = True
+        g = {"id": max(used + [0]) + 1, "on": 1, "objects": [], "passes": [new_pass(k) for k in GROUP_START]}
         for p in g["passes"]:
             p["on"] = 1
         self.s["groups"].append(g)
+        layout = [item for item in layout_of(self.s) if item != ("group", g["id"])]
+        self.s["layout"] = [("group", g["id"])] + layout  # (top of the list; its arrows move it)
         self._restructure()
 
     def _group_box(self, g):
-        box = Section("Object Group %d" % g["id"],
-                      "These objects get the pass settings below instead of the ones in Passes (whole image). A pass "
-                      "left as it is (Add, amount 1, no blur) changes nothing.")
-        v = QtWidgets.QVBoxLayout(box.body)
+        title = "Object Group %d" % g["id"]
+        tip = ("These objects get the pass settings below instead of the whole-image ones in this list. A pass "
+               "left as it is (Add, amount 1, no blur) changes nothing.")
+        box = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(box)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(1)
+        # The header has a pass row's columns: arrow, box, eye, (no disk), up / down, name.
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(4)
+        arrow = QtWidgets.QToolButton()
+        arrow.setAutoRaise(True)
+        arrow.setCheckable(True)
+        arrow.setToolTip("Open or close the group")
+        head.addWidget(arrow)
+        g.setdefault("on", 1)
+        on = QtWidgets.QCheckBox()
+        on.setChecked(bool(int(float(g["on"]))))
+        on.setToolTip("Use this group (off: its objects get the whole-image passes again)")
+        on.toggled.connect(lambda v_: (g.__setitem__("on", int(v_)), self._changed()))
+        head.addWidget(on)
         gkey = "group%d" % g["id"]
-        alone = QtWidgets.QToolButton()
-        alone.setText("S")
-        alone.setCheckable(True)
-        alone.setToolTip("Solo: show only this group's objects in the view (click again: everything)")
-        alone.setStyleSheet("QToolButton:checked { background: #b8452f; color: white; }")
-        alone.toggled.connect(lambda on: self._solo_group(g, None, on))
+        alone = icon_toggle("eye", "Show only this group's objects in the view (click again: everything)")
+        alone.toggled.connect(lambda on_: self._solo_group(g, None, on_))
         self.solo_buttons[(gkey, None)] = alone
-        box.head.insertWidget(0, alone)
-        v.setContentsMargins(4, 4, 4, 4)
+        head.addWidget(alone)
+        head.addSpacing(icon_toggle("save", "").sizeHint().width() + head.spacing())  # (a group has nothing to save)
+        for step, kind, mtip in ((-1, QtCore.Qt.UpArrow, "Move this group up"), (1, QtCore.Qt.DownArrow, "Move this group down")):
+            move = QtWidgets.QToolButton()
+            move.setArrowType(kind)
+            move.setAutoRaise(True)
+            move.setFixedSize(14, 18)
+            move.setToolTip(mtip + " in the Passes list (its passes are put on the picture at that point)")
+            move.clicked.connect(lambda _c=False, d=step: self._move_item(("group", g["id"]), d))
+            head.addWidget(move)
+        name = QtWidgets.QLabel("<b>%s</b>" % title)
+        name.setToolTip(tip)
+        head.addWidget(name, 1)
+        outer.addLayout(head)
+        body = QtWidgets.QWidget()
+        body.setStyleSheet("")
+        outer.addWidget(body)
+
+        def show_body(opened):
+            _OPEN[title] = opened
+            body.setVisible(opened)
+            arrow.setArrowType(QtCore.Qt.DownArrow if opened else QtCore.Qt.RightArrow)
+        arrow.toggled.connect(show_body)
+        arrow.setChecked(bool(_OPEN.get(title, False)))
+        show_body(arrow.isChecked())
+        v = QtWidgets.QVBoxLayout(body)
+        v.setContentsMargins(0, 2, 0, 6)  # (its pass rows start where the list's do: the columns line up)
         v.setSpacing(2)
         names = QtWidgets.QLabel()
         names.setWordWrap(True)
@@ -853,11 +1073,8 @@ class PostFxPanel(QtWidgets.QScrollArea):
         on.setChecked(bool(int(float(p["on"]))))
         on.setToolTip("Use this pass's settings")
         on.toggled.connect(lambda v: (p.__setitem__("on", int(v)), self._changed()))
-        solo = QtWidgets.QToolButton()
-        solo.setText("S")
-        solo.setCheckable(True)
-        solo.setToolTip("Solo: show only this pass in the view (click again: the beauty)")
-        solo.setStyleSheet("QToolButton:checked { background: #b8452f; color: white; }")
+        solo = icon_toggle("eye", "Show only this pass in the view (click again: the beauty)")
+        save = self._save_button(p["key"]) if group is None else None
         if group is None:
             solo.toggled.connect(lambda v, k=p["key"]: self._solo(k, v))
             self.solo_buttons[p["key"]] = solo
@@ -867,15 +1084,34 @@ class PostFxPanel(QtWidgets.QScrollArea):
             solo.toggled.connect(lambda v, k=p["key"]: self._solo_group(group, k, v))
             self.solo_buttons[("group%d" % group["id"], p["key"])] = solo
         name = QtWidgets.QLabel(label)
-        name.setMinimumWidth(110)
+        name.setFixedWidth(NAME_WIDTH)
+        if group is None:
+            self.row_names.setdefault(p["key"], []).append((name, label))
         blend = QtWidgets.QComboBox()
         blend.addItems(BLEND_LABELS)
+        blend.setFixedWidth(BLEND_WIDTH)
         blend.setCurrentIndex(BLENDS.index(p["blend"]) if p["blend"] in BLENDS else 0)
         blend.currentIndexChanged.connect(lambda i: (p.__setitem__("blend", BLENDS[i]), self._changed()))
         amount = SliderField(p["amount"], 0, 3, 2, (0, 50), tip="Amount (opacity; past 1 boosts)")
         amount.changed.connect(lambda v: (p.__setitem__("amount", v), self._changed()))
-        for w in (arrow, on, solo, name, blend):
-            head.addWidget(w)
+        for w in (arrow, on, solo, save):
+            if w is not None:
+                head.addWidget(w)
+        if group is None:
+            for step, kind, tip in ((-1, QtCore.Qt.UpArrow, "Move this pass up"), (1, QtCore.Qt.DownArrow, "Move this pass down")):
+                move = QtWidgets.QToolButton()
+                move.setArrowType(kind)
+                move.setAutoRaise(True)
+                move.setFixedSize(14, 18)
+                move.setToolTip(tip + " (passes are put together top to bottom; the order matters for blends other "
+                                      "than Add)")
+                move.clicked.connect(lambda _c=False, d=step: self._move_item(("pass", p["key"]), d))
+                head.addWidget(move)
+        if group is not None:
+            # (no disk or move arrows on a group's rows: the same room left empty, so the columns line up)
+            head.addSpacing(icon_toggle("save", "").sizeHint().width() + 2 * 14 + 3 * head.spacing())
+        head.addWidget(name)
+        head.addWidget(blend)
         head.addWidget(amount, 1)
         if group is not None:
             gone = QtWidgets.QToolButton()
@@ -896,12 +1132,26 @@ class PostFxPanel(QtWidgets.QScrollArea):
         edge.toggled.connect(lambda v: (p.__setitem__("edgeAware", int(v)), self._changed()))
         grid.addWidget(edge, 0, 1)
         self._slider(grid, 1, "Blur px", p, "blur", 0, 50, 1, (0, 500))
-        self._slider(grid, 2, "Depth Blur", p, "depthBlur", 0, 50, 1, (0, 500), tip="More blur further from the camera")
-        self._slider(grid, 3, "Keep Highlights", p, "highlights", 0, 3, 2, (0, 8),
-                     tip="A blur averages a highlight down and its middle goes dull. This lets the bright parts count for "
-                         "more in the blur (as a lens blurs light before it clips), so the middle of a blurred highlight "
-                         "stays hot and blows out. 0 = plain blur; 1 is a good start. Only does something with a blur.")
-        r = 4
+        r = 2
+        if p["key"] in DEPTH_BLUR:
+            self._slider(grid, r, "Depth Blur", p, "depthBlur", 0, 50, 1, (0, 500), tip="More blur further from the camera")
+            r += 1
+        else:
+            p["depthBlur"] = 0  # (no such control on this pass: an old saved value mustn't act unseen)
+        if p["key"] in KEEP_HIGHLIGHTS:
+            self._slider(grid, r, "Keep Highlights", p, "highlights", 0, 3, 2, (0, 8),
+                         tip="A blur averages a highlight down and its middle goes dull. This lets the bright parts count "
+                             "for more in the blur (as a lens blurs light before it clips), so the middle of a blurred "
+                             "highlight stays hot and blows out. 0 = plain blur; 1 is a good start. Only does something "
+                             "with a blur.")
+            r += 1
+        else:
+            p["highlights"] = 0
+        if p["key"] == "depth":
+            name.setToolTip("The Depth pass as a layer, x Tint. Blend None (the start) leaves the picture alone. Screen "
+                            "with a pale tint = fog; Multiply with Depth Mode Z Normalized Inverted = darker with "
+                            "distance. Its range and direction are the Depth AOV's settings below (AOV Settings). Move it "
+                            "with the small arrows to put it over or under other passes.")
         if p["key"] == "refractions":
             self._slider(grid, r, "Distance Blur", p, "distanceBlur", 0, 50, 1, (0, 500),
                          tip="More blur the further behind the glass the thing you see is (the Refraction Depth guide)")
@@ -913,10 +1163,17 @@ class PostFxPanel(QtWidgets.QScrollArea):
                              "for more: a strong reflection spreads over its weaker surroundings and stays as strong as "
                              "it was, instead of being averaged down. 0 = plain blur. Only does something with a blur.")
             r += 1
+            p.setdefault("spread", 0)
+            self._slider(grid, r, "Spread px", p, "spread", 0, 50, 1, (0, 256),
+                         tip="Pushes the bright light outward at full strength, fading over this many pixels. The "
+                             "highlight itself stays crisp (Blur softens it instead). With Follow Bumps the spread "
+                             "stays off the hollows of the bumps, so it lands on the bump tops only.")
+            r += 1
         if p["key"] in ("reflections", "specular_lighting"):
             self._slider(grid, r, "Follow Bumps", p, "bumpFollow", 0, 3, 2, (0, 20),
-                         tip="A blurred reflection keeps the surface's relief: brighter on the tops of bumps and outward "
-                             "curves of the mesh, darker in the hollows. Read from the normals (no AO pass needed)")
+                         tip="Brighter on the tops of the bumps, darker in the hollows, and Spread kept off the "
+                             "hollows. Reads the bumps alone: Normals minus Normals (No Bump), which is rendered for "
+                             "it, so bevels and edges between objects don't count")
             r += 1
         if p["key"] == "sss_scatter":
             name.setToolTip("Only what subsurface scattering adds over a plain matte surface: the light bleeding "
@@ -936,6 +1193,9 @@ class PostFxPanel(QtWidgets.QScrollArea):
         tint = ColorButton(p["tint"])
         tint.changed.connect(lambda t=tint: (p.__setitem__("tint", t.rgb), self._changed()))
         grid.addWidget(tint, r + 1, 1)
+        extra = self._aov_settings(p["key"]) if group is None else None
+        if extra is not None:
+            grid.addWidget(extra, r + 2, 0, 1, 3)
         lay.addWidget(details)
         arrow.toggled.connect(lambda v: (details.setVisible(v), arrow.setArrowType(
             QtCore.Qt.DownArrow if v else QtCore.Qt.RightArrow)))
@@ -1005,16 +1265,17 @@ class PostFxPanel(QtWidgets.QScrollArea):
                 b.setChecked(False)
                 b.blockSignals(False)
         self.solo_key = key if on else None
-        if on and key in [k for k, _, _ in GUIDE_PASSES] and not int(float(self.s.get("guides", 0))):
-            # Not rendered yet: switch the guides on, save, and render again.
-            self.s["guides"] = 1
-            self.guides_box.blockSignals(True)
-            self.guides_box.setChecked(True)
-            self.guides_box.blockSignals(False)
-            self._timer.stop()
-            self._send()
-            if self.rerender_cb:
-                self.rerender_cb()
+        # A pass the shown render doesn't have is not rendered for it (that would restart a slow render on every
+        # click): its name says so. The pass being looked at is made by the next render the user starts
+        # (for looking only: not saved in the scene, not in batch renders).
+        try:
+            need = "normals_smooth" if key == "bump_relief" else key
+            if on and need not in self.rendered and need not in self.empty and need != "depth" and need not in FREE_GUIDES:
+                cmds.optionVar(stringValue=(VIEW_AOVS, need))
+            else:
+                cmds.optionVar(remove=VIEW_AOVS)
+        except Exception:  # noqa: BLE001
+            pass
         if self.mark_cb:
             self.mark_cb([], False)  # (a group's solo showed its objects alone)
         if self.solo_cb:
@@ -1081,25 +1342,196 @@ class PostFxPanel(QtWidgets.QScrollArea):
             self.focus_slider.set_value(d)
 
     def _reset(self):
-        node = globals_node()
-        if node:
-            cmds.setAttr(node + ".postFx", text_of(default_settings()), type="string")
+        self._set("postFx", text_of(default_settings()))
         self.load()
         self._send()
 
+    def set_rendered(self, keys, empty=(), any_render=True):
+        """The window: which passes the shown render has, and which nothing in the scene can make."""
+        state = (set(keys), set(empty), bool(any_render))
+        if state == (self.rendered, self.empty, self.any_render):
+            return
+        self.rendered, self.empty, self.any_render = state
+        self._show_states()
+
+    def _show_states(self):
+        """Pass names say when the shown render doesn't have them."""
+        for key, labels in self.row_names.items():
+            note = ""
+            if key == "bump_relief":
+                key = "normals_smooth"
+            if self.any_render and key not in self.rendered and key != "depth" and key not in FREE_GUIDES:
+                note = "not in scene" if key in self.empty else "not rendered"
+            for label, name in labels:
+                try:
+                    label.setText(name + ("  - " + note if note else ""))
+                    label.setStyleSheet("color: #8a8a8a; font-style: italic;" if note else "")
+                    if note:
+                        label.setToolTip("Nothing in this scene makes this pass." if note == "not in scene" else
+                                         "The shown render doesn't have this pass. Click its eye and render again to "
+                                         "see it, or tick its disk to save it with every render.")
+                except RuntimeError:
+                    pass  # (the row was rebuilt)
+
+    def _move_item(self, item, step):
+        """A pass or an object group up or down the Passes list."""
+        layout = layout_of(self.s)
+        if item not in layout:
+            return
+        i = layout.index(item)
+        j = i + step
+        if 0 <= j < len(layout):
+            layout[i], layout[j] = layout[j], layout[i]
+            self.s["layout"] = layout
+            self._restructure()
+
+    def _sync_depth(self):
+        """The Depth layer follows the Depth AOV's settings (mode Z: the layer finds its own range)."""
+        node = globals_node()
+        if not node or not cmds.attributeQuery("depthMode", node=node, exists=True):
+            return
+        try:
+            mode = int(cmds.getAttr(node + ".depthMode"))
+            lo, hi = cmds.getAttr(node + ".depthMinDepth"), cmds.getAttr(node + ".depthMaxDepth")
+            if cmds.getAttr(node + ".depthUseCameraNearFar"):
+                cam = self.camera_cb() if self.camera_cb else ""
+                if cam:
+                    lo, hi = cmds.getAttr(cam + ".nearClipPlane"), cmds.getAttr(cam + ".farClipPlane")
+            black = int(bool(cmds.getAttr(node + ".depthSetEnvironmentRaysToBlack")))
+        except Exception:  # noqa: BLE001
+            return
+        rows = list(self.s["passes"]) + [p for g in self.s.get("groups", []) for p in g["passes"]]
+        for p in rows:
+            if p["key"] == "depth":
+                p.update(depthNear=lo if mode else 0, depthFar=hi if mode else 0, invert=int(mode == 2), envBlack=black)
+
+    def _aov_settings(self, key):
+        """The render-side settings of a pass (Render Settings attributes), or None when it has none."""
+        node = globals_node()
+        specs = {
+            "depth": [("depthMode", "Depth Mode", "enum", ["Z (cm)", "Z Normalized", "Z Normalized Inverted"]),
+                      ("depthUseCameraNearFar", "Use Camera Near/Far", "bool", None),
+                      ("depthMinDepth", "Min Depth", "float", (0, 1000, 3, (0, 1e7))),
+                      ("depthMaxDepth", "Max Depth", "float", (0, 10000, 3, (0, 1e7))),
+                      ("depthSetEnvironmentRaysToBlack", "Set Environment Rays to Black", "bool", None)],
+            "ao": [("aoSpread", "Spread", "float", (0, 1, 2, None)),
+                   ("aoFallOff", "Fall Off", "float", (0, 4, 2, (0, 100))),
+                   ("aoMaxDistance", "Max Distance cm", "float", (0, 100, 2, (0, 1e6)))],
+            "motion_vectors": [("motionOutputRawVectors", "Output Raw Vectors", "bool", None),
+                               ("motionMaxMotionInPixels", "Max Motion in Pixels", "float", (1, 64, 0, (1, 4096)))],
+        }.get(key)
+        if not specs or not node or not cmds.attributeQuery(specs[0][0], node=node, exists=True):
+            return None
+        live = key == "depth"
+        holder = QtWidgets.QWidget()
+        fold = QtWidgets.QVBoxLayout(holder)
+        fold.setContentsMargins(0, 2, 0, 0)
+        fold.setSpacing(0)
+        opener = QtWidgets.QToolButton()
+        opener.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        opener.setText("AOV Settings")
+        opener.setCheckable(True)
+        opener.setAutoRaise(True)
+        opener.setStyleSheet("QToolButton { font-weight: bold; border: none; padding: 2px; }")
+        fold.addWidget(opener)
+        inner = QtWidgets.QWidget()
+        fold.addWidget(inner)
+        open_key = "AOV Settings " + key
+
+        def show_inner(opened):
+            _OPEN[open_key] = opened
+            inner.setVisible(opened)
+            opener.setArrowType(QtCore.Qt.DownArrow if opened else QtCore.Qt.RightArrow)
+        opener.toggled.connect(show_inner)
+        opener.setChecked(bool(_OPEN.get(open_key, False)))
+        show_inner(opener.isChecked())
+        grid = QtWidgets.QGridLayout(inner)
+        grid.setContentsMargins(18, 2, 0, 4)
+        grid.setColumnStretch(1, 1)
+        title = QtWidgets.QLabel("The layer here follows at once; saved files on the next render." if live else
+                                 "Render again to see a change.")
+        title.setStyleSheet("color: #9a9a9a; font-style: italic;")
+        opener.setToolTip("How the renderer makes this pass (the same for every object group). Also in Render Settings > "
+                          "AOV.")
+        title.setToolTip("How the renderer makes this pass (the same for every object group). Also in Render Settings > AOV."
+                         + (" Depth Mode Z saves real distances in cm; the layer here then finds its own range. "
+                            "Redshift's Filter (Min / Max Depth, Centre Sample) is not built: depth is the average over "
+                            "the pixel." if live else ""))
+        grid.addWidget(title, 0, 0, 1, 3)
+
+        def changed(attr, value):
+            if self._loading:
+                return
+            self._set(attr, value)
+            if live:
+                self._changed()
+
+        for row, (attr, label, kind, more) in enumerate(specs, start=1):
+            value = cmds.getAttr(node + "." + attr)
+            if kind == "bool":
+                box = QtWidgets.QCheckBox(label)
+                box.setChecked(bool(value))
+                box.toggled.connect(lambda v, a=attr: changed(a, bool(v)))
+                grid.addWidget(box, row, 1, 1, 2)
+            elif kind == "enum":
+                grid.addWidget(QtWidgets.QLabel(label), row, 0)
+                combo = QtWidgets.QComboBox()
+                combo.addItems(more)
+                combo.setCurrentIndex(int(value))
+                combo.currentIndexChanged.connect(lambda i, a=attr: changed(a, int(i)))
+                grid.addWidget(combo, row, 1, 1, 2)
+            else:
+                lo, hi, decimals, hard = more
+                grid.addWidget(QtWidgets.QLabel(label), row, 0)
+                w = SliderField(float(value), lo, hi, decimals, hard)
+                w.changed.connect(lambda v, a=attr, d=decimals: changed(a, int(round(v)) if d == 0 else float(v)))
+                grid.addWidget(w, row, 1, 1, 2)
+        return holder
+
+    def _save_button(self, key):
+        """The disk button of a pass: save it as an AOV in rendered files (Render Settings' aov_<key>)."""
+        node = globals_node()
+        attr = "aov_" + key
+        if not node or not cmds.attributeQuery(attr, node=node, exists=True):
+            return None
+        b = icon_toggle("save", "Save this pass as an AOV when the image is saved (batch and farm renders). The same "
+                                "switch as Render Settings > AOV.", "#2f8f8a")
+        b.setChecked(bool(cmds.getAttr(node + "." + attr)))
+        b.toggled.connect(lambda on, a=attr: self._save_toggled(a, on))
+        return b
+
+    def _save_toggled(self, attr, on):
+        if self._loading:
+            return
+        self._set(attr, bool(on))
+        node = globals_node()
+        if on and node and cmds.getAttr(node + ".aovGlobalEnableMode") == 0:
+            self._set("aovGlobalEnableMode", 1)  # (AOVs were switched off as a whole)
+
     def _denoiser_changed(self, _i):
         """Another denoiser: saved, and the shown render denoised again with it (Denoise turns on)."""
-        node = globals_node()
-        if node:
-            cmds.setAttr(node + ".denoiseEngine", self.denoiser.currentData())
+        self._set("denoiseEngine", self.denoiser.currentData())
         self._redenoise()
 
     def _denoise_setting(self, key, value):
         self.dn[key] = value
-        node = globals_node()
-        if node and cmds.attributeQuery(key, node=node, exists=True):
-            cmds.setAttr(node + "." + key, int(round(value)) if key in ("denoiseOIDNQuality", "denoiseNlmRadius") else value)
+        self._set(key, int(round(value)) if key in ("denoiseOIDNQuality", "denoiseNlmRadius") else value)
         self._redenoise()
+
+    def _denoise_switched(self):
+        """The Denoiser section's box: Denoise on / off (the window's toolbar button follows)."""
+        if self.set_denoise_cb:
+            self.set_denoise_cb(bool(self.dn_state["on"]))
+
+    def set_denoise_checked(self, on):
+        """The window's Denoise button changed: the box follows (without calling back)."""
+        box = getattr(self, "dn_box", None)
+        if box is None or not hasattr(box, "on"):
+            return
+        self.dn_state["on"] = int(bool(on))
+        box.on.blockSignals(True)
+        box.on.setChecked(bool(on))
+        box.on.blockSignals(False)
 
     def _redenoise(self):
         try:

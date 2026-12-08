@@ -29,6 +29,9 @@ struct AovInfo
 };
 const std::vector<AovInfo>& aovList();
 const AovInfo* findAov(const std::string& key); // nullptr if unknown
+// Custom passes (Store ... To AOV): how many a scene can have, and the AOV id of custom pass i (0 ..).
+constexpr uint32_t kMaxCustomAovs = 8;
+uint32_t customAovId(uint32_t i);
 
 // Cryptomatte types. id = bit number in RenderSettings::cryptoMask.
 struct CryptoInfo
@@ -61,6 +64,8 @@ struct AovImage
 {
     const AovInfo* info = nullptr;
     std::vector<float> pixels;
+    std::string name; // custom passes: the scene's name for it (else empty: info's)
+    const char* layer() const { return name.empty() ? info->exrLayer : name.c_str(); }
 };
 
 // Linear float RGB images straight from the renderer (no tonemapping).
@@ -76,9 +81,13 @@ struct RenderResult
     std::vector<CryptoImage> crypto; // the Cryptomatte types asked for, in cryptoList order
     double seconds = 0;        // GPU render time, measured
     double sceneBuildSeconds = 0;
+    double averageSamples = 0; // samples a pixel actually got, averaged over the image (adaptive sampling stops early)
     // GPU memory the scene upload took (MB): kept for rendering, and at its peak while acceleration structures were
     // built. Measured as the drop in the device's free memory (other programs on the GPU at the same time count too).
     double sceneMemoryMb = 0, sceneMemoryPeakMb = 0;
+    // GPU memory BrianVision held at its peak while this frame was uploaded and rendered (MB; textures kept from
+    // earlier frames, the frame's buffers and the CUDA work space included; the CUDA context itself not).
+    double gpuPeakMb = 0;
 };
 
 struct GpuInfo
@@ -99,6 +108,9 @@ public:
     Renderer& operator=(const Renderer&) = delete;
 
     GpuInfo gpuInfo() const;
+    // GPU memory BrianVision has held at its peak since the last scene upload began (MB), measured as the drop in
+    // the card's free memory since this renderer was made. Also after a failure (e.g. out of GPU memory).
+    double gpuMemoryPeakMb() const;
 
     void setScene(const Scene& scene);
 

@@ -6,6 +6,7 @@
 #include "ShaderNodes.h"
 
 #include "AttrTable.h"
+#include "RedshiftTwinTables.h"
 
 #include <maya/MDataBlock.h>
 #include <maya/MDataHandle.h>
@@ -195,6 +196,21 @@ const AttrDef kRoundCorners[] = {
     {"radius", "Radius", K::Float, 0.5f, 0, 0, 0, 5},
     {"numSamples", "Num Samples", K::Int, 6, 0, 0, 1, 64},
     {"sameObjectOnly", "Same Object Only", K::Bool, 0},
+};
+
+// BrianVision's own: a fake glowing volume inside the object (plug into a material's emission colour).
+const AttrDef kFauxVolume[] = {
+    {"color", "Color", K::Color, 0.2f, 0.8f, 1.0f},
+    {"intensity", "Intensity", K::Float, 1.0f, 0, 0, 0, 10},
+    {"mode", "Mode", K::Enum, 0, 0, 0, 0, 1, "Thick Parts Glow:Thin Parts Glow"},
+    {"density", "Density", K::Float, 0.2f, 0, 0, 0, 5},
+    {"densityMask", "Density Mask", K::Color, 1, 1, 1},
+    {"noiseAmount", "Noise Amount", K::Float, 0.0f, 0, 0, 0, 1},
+    {"noiseScale", "Noise Size", K::Float, 2.0f, 0, 0, 0.01f, 50},
+    {"noiseOctaves", "Noise Octaves", K::Int, 3, 0, 0, 1, 8},
+    {"noiseSeed", "Noise Seed", K::Int, 0, 0, 0, 0, 1000},
+    {"maxDistance", "Max Distance", K::Float, 100.0f, 0, 0, 0, 1000},
+    {"sameObjectOnly", "Ignore Other Objects Inside", K::Bool, 1},
 };
 
 const AttrDef kNormalMap[] = {
@@ -390,6 +406,38 @@ const AttrDef kDisplacement[] = {
     {"newrange_max", "New Range Max", K::Float, 1.0f, 0, 0, -1, 1},
 };
 
+// Store Color / Scalar / Integer To AOV: a material passed through (beauty_input) and up to 8 values written to
+// passes by name. (Redshift's are lists, aov_input_list[i].input / .name, which the translator reads too; ours have
+// fixed slots aov_input0..7 / aov_name0..7.)
+std::vector<AttrDef> storeToAovDefs(AttrKind kind)
+{
+    static std::vector<std::string> names[3];
+    const int which = kind == K::Color ? 0 : kind == K::Float ? 1 : 2;
+    std::vector<std::string>& n = names[which];
+    n.clear();
+    for (int i = 0; i < 8; ++i)
+    {
+        n.push_back("aov_name" + std::to_string(i));
+        n.push_back("AOV " + std::to_string(i) + " Name");
+        n.push_back("aov_input" + std::to_string(i));
+        n.push_back("AOV " + std::to_string(i));
+    }
+    std::vector<AttrDef> d = {{"beauty_input", "Beauty Input (material)", K::Color, 0, 0, 0}};
+    for (int i = 0; i < 8; ++i)
+    {
+        d.push_back({n[size_t(i) * 4].c_str(), n[size_t(i) * 4 + 1].c_str(), K::String});
+        AttrDef v{n[size_t(i) * 4 + 2].c_str(), n[size_t(i) * 4 + 3].c_str(), kind, 0, 0, 0};
+        if (kind != K::Color)
+        {
+            v.softMin = 0.0f;
+            v.softMax = kind == K::Int ? 100.0f : 1.0f;
+        }
+        d.push_back(v);
+    }
+    return d;
+}
+std::vector<AttrDef> g_storeColor, g_storeScalar, g_storeInteger;
+
 std::vector<AttrDef> materialBlenderDefs()
 {
     static std::vector<std::string> names;
@@ -471,7 +519,21 @@ NodeType g_types[] = {
     {"bvDisplacement", 0x001434FD, BV_UTILITY ":shader/displacement", BV_N(kDisplacement), {{"out", true}}, 1},
     {"bvRoundCorners", 0x001434FE, BV_UTILITY, BV_N(kRoundCorners), {{"out", true}}, 1},
     {"bvHairMaterial", 0x001434FF, BV_MATERIAL, BV_N(kHairMaterial), {{"outColor", true}}, 1},
+    {"bvFauxVolume", 0x00143505, BV_TEXTURE, BV_N(kFauxVolume), {{"outColor", true}, {"outAlpha", false}}, 2},
     {"bvVolume", 0x00143501, "rendernode/brianvision/shader/volume:shader/volume", BV_N(kVolume), {{"outColor", true}}, 1},
+    // Twins of Redshift nodes (attribute tables made from Redshift: tools/make_redshift_twin_tables.py)
+    {"bvSkin", 0x00143507, BV_MATERIAL, BV_N(bvtwins::kSkin), {{"outColor", true}}, 1},
+    {"bvCarPaint", 0x00143508, BV_MATERIAL, BV_N(bvtwins::kCarPaint), {{"outColor", true}}, 1},
+    {"bvArchitectural", 0x00143509, BV_MATERIAL, BV_N(bvtwins::kArchitectural), {{"outColor", true}}, 1},
+    {"bvToonMaterial", 0x0014350A, BV_MATERIAL, BV_N(bvtwins::kToonMaterial), {{"outColor", true}}, 1},
+    {"bvMatteShadowCatcher", 0x0014350B, BV_MATERIAL, BV_N(bvtwins::kMatteShadowCatcher), {{"outColor", true}}, 1},
+    {"bvSubSurfaceScatter", 0x0014350C, BV_MATERIAL, BV_N(bvtwins::kSubSurfaceScatter), {{"outColor", true}}, 1},
+    {"bvStoreColorToAOV", 0x0014350D, BV_MATERIAL, nullptr, 0, {{"outColor", true}}, 1},
+    {"bvStoreScalarToAOV", 0x0014350E, BV_MATERIAL, nullptr, 0, {{"outColor", true}}, 1},
+    {"bvStoreIntegerToAOV", 0x0014350F, BV_MATERIAL, nullptr, 0, {{"outColor", true}}, 1},
+    {"bvUVProjection", 0x00143510, BV_TEXTURE, BV_N(bvtwins::kUVProjection), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvFlakes", 0x00143511, BV_TEXTURE, BV_N(bvtwins::kFlakes), {{"outColor", true}}, 1},
+    {"bvShaderSwitch", 0x00143512, BV_MATERIAL, BV_N(bvtwins::kShaderSwitch), {{"outColor", true}}, 1},
 };
 constexpr int kTypeCount = int(sizeof(g_types) / sizeof(g_types[0]));
 MString g_classifications[kTypeCount];
@@ -583,6 +645,20 @@ MStatus registerShaderNodes(MFnPlugin& plugin)
 {
     g_colorLayer = colorLayerDefs();
     g_materialBlender = materialBlenderDefs();
+    g_storeColor = storeToAovDefs(K::Color);
+    g_storeScalar = storeToAovDefs(K::Float);
+    g_storeInteger = storeToAovDefs(K::Int);
+    for (NodeType& t : g_types)
+    {
+        const std::string name = t.name;
+        std::vector<AttrDef>* list = name == "bvStoreColorToAOV" ? &g_storeColor : name == "bvStoreScalarToAOV" ? &g_storeScalar
+                                   : name == "bvStoreIntegerToAOV" ? &g_storeInteger : nullptr;
+        if (list)
+        {
+            t.attrs = list->data();
+            t.count = list->size();
+        }
+    }
     for (NodeType& t : g_types)
         if (std::string(t.name) == "bvColorLayer")
         {

@@ -42,6 +42,7 @@ struct Hit
     float4 sphere;        // built-in spheres: world centre and radius (w = 0 for triangles)
     float distance;
     uint32_t materialId;
+    float blendScale; // material blender with additive layers: what the picked material's light is multiplied by
     uint32_t instance; // instance index (for Cryptomatte)
     uint32_t found;
     // For shader nodes and motion vectors: the hit in the object's own space, and where on
@@ -78,6 +79,7 @@ struct HitShading
     // loop it slowed every render by 19%.)
     float4 insideSphere;
     uint32_t insideMaterial, insideInstance;
+    uint32_t pixel; // the camera sample's pixel (custom passes are added from the graph hit program)
 };
 
 // Order of the GpuTexRef members of GpuMaterial (they're read as one array).
@@ -105,10 +107,47 @@ __device__ __forceinline__ uint32_t pcgHash(uint32_t v)
     return (word >> 22u) ^ word;
 }
 
+// Owen scrambling done with a hash (Burley, "Practical Hash-based Owen Scrambling", JCGT 2020; the hash is
+// Laine and Karras's permutation as given there): shuffles a number so that sequences built from it keep
+// their even spread but stop lining up with each other.
+__device__ __forceinline__ uint32_t owenScramble(uint32_t x, uint32_t seed)
+{
+    x = __brev(x);
+    x += seed;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return __brev(x);
+}
+
+// The numbers a path draws: hashed random numbers. Where in the pixel and where on the lens a camera sample starts
+// come instead from a low-discrepancy pattern (patternPair): the first two Sobol dimensions (a (0,2)-sequence: any
+// 2^k samples in a row cover the square evenly), Owen-scrambled per pixel, with the sample order shuffled anew for
+// each pair (Burley 2020). A pixel's samples then spread evenly over the pixel and the lens: cleaner edges and
+// depth of field at the same sample count, nothing biased.
+// (Session 17 drew the first 16 numbers of every sample this way, through every Rng::next(): written out at every
+// one of the dozens of places that draw a number it made every render 9-28% slower; in a function of its own, or
+// read from a table, slower still. Measured 2026-12-02. So only these two pairs, drawn once per sample.)
+__device__ __forceinline__ float2 patternPair(uint32_t index, uint32_t scramble, uint32_t pair)
+{
+    const uint32_t pairSeed = pcgHash(scramble + pair * 0x9E3779B9u);
+    const uint32_t i = owenScramble(index, pairSeed);
+    // Sobol dimension 1: the index's bits reversed. Dimension 2: its direction numbers follow
+    // v ^= v >> 1 from 0x80000000.
+    uint32_t y = 0;
+    for (uint32_t n = i, v = 0x80000000u; n; n >>= 1, v ^= v >> 1)
+        if (n & 1u)
+            y ^= v;
+    const uint32_t x = owenScramble(__brev(i), pairSeed ^ 0x68bc21ebu);
+    y = owenScramble(y, pairSeed ^ 0x02e5be93u);
+    return make_float2((x >> 8) * (1.0f / 16777216.0f), (y >> 8) * (1.0f / 16777216.0f));
+}
+
 struct Rng
 {
     uint32_t state;
-    __device__ float next()
+    __device__ __forceinline__ float next()
     {
         state = pcgHash(state);
         return (state >> 8) * (1.0f / 16777216.0f);
@@ -178,7 +217,7 @@ __device__ __forceinline__ void traceInto(Hit* out, float3 origin, float3 dir, f
     uint32_t p0, p1, p2 = shade, p3 = seed;
     packPointer(out, p0, p1);
     optixTrace(params.scene, origin, dir, 0.0f, tMax, time, OptixVisibilityMask(mask),
-               OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2, p3);
+               params.cutoutAnyHit ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2, p3);
 }
 
 // shade / seed: see kShade (0 = just find the surface).
@@ -222,8 +261,9 @@ __device__ __noinline__ void probeMedia(float3 p, float3 dir, float gap, uint32_
     r.coincide = 3.0f * e;
     uint32_t p0, p1, p2 = 0, p3 = kShadowProbe;
     packPointer(&r, p0, p1);
+    // (ENFORCE_ANYHIT: solid objects are flagged to skip any-hit programs; the probe wants every surface.)
     optixTrace(params.scene, p - dir * e, dir, 0.0f, e + fmaxf(gap, 2.0f * e), time, OptixVisibilityMask(VisProbe),
-               OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0, 1, 1, p0, p1, p2, p3);
+               OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_ENFORCE_ANYHIT, 0, 1, 1, p0, p1, p2, p3);
 }
 
 // The medium a solid see-through object makes (IOR, absorption), from its material's plain values.
@@ -457,8 +497,11 @@ __device__ __forceinline__ float3 shadowTransmittance(float3 origin, float3 dir,
                                                      bool* passedCaster = nullptr)
 {
     uint32_t r = __float_as_uint(1.0f), g = r, b = r, flags = 0;
+    // Solid objects (instances flagged DISABLE_ANYHIT, see applySolidFlags) end the ray at once, with no program
+    // run: TERMINATE_ON_FIRST_HIT stops at the first ACCEPTED hit, and glass / cut-outs are never accepted (their
+    // any-hit tints the light and ignores the hit), so the ray passes those and the miss then reports the light.
     optixTrace(params.scene, origin, dir, 0.0f, tMax, time, OptixVisibilityMask(VisShadow),
-               OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0, 1, 1, // SBT offset, stride, miss index 1 (shadow)
+               OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 1, // SBT offset, stride, miss index 1 (shadow)
                r, g, b, flags);
     passedGlass = (flags & kShadowPassedGlass) != 0;
     if (passedCaster)
@@ -466,6 +509,23 @@ __device__ __forceinline__ float3 shadowTransmittance(float3 origin, float3 dir,
     if (!(flags & kShadowReachedLight))
         return f3(0.0f);
     return f3(__uint_as_float(r), __uint_as_float(g), __uint_as_float(b));
+}
+
+// Shadow catcher: how much of one light sample reaches the point p (normal ng): 1 = lit, 0 = blocked, tinted
+// through glass. The light is picked as for shading (by expected brightness), so the average over samples is the
+// share of the light that gets through. A light below the surface tells nothing: counted as lit.
+__device__ __noinline__ float3 catcherVisibility(float3 p, float3 ng, float u0, float u1, float u2, float time)
+{
+    if (params.lightCount == 0)
+        return f3(1.0f);
+    float pickPdf;
+    const uint32_t index = pickLight(p, u0, pickPdf);
+    const GpuLight& light = params.lights[index];
+    LightSample ls;
+    if (!light.shadows || !sampleLight(light, p, u1, u2, ls) || dot(ng, ls.wi) <= 0.0f)
+        return f3(1.0f);
+    bool passedGlass = false;
+    return shadowTransmittance(offsetRay(p, ng), ls.wi, ls.distance * 0.9999f, passedGlass, time);
 }
 
 __device__ __forceinline__ float3 cosineAround(float3 n, float u1, float u2)
@@ -479,6 +539,7 @@ __device__ __forceinline__ float3 cosineAround(float3 n, float u1, float u2)
 // --- materials ---------------------------------------------------------------------------
 
 // The material's values at a hit, with textures applied (node graphs ran in the closest hit).
+template <bool kFull = false>
 __device__ ResolvedMaterial resolveMaterial(const GpuMaterial& m, const Hit& hit, const ShadeCtx& ctx)
 {
     const GpuTexRef* refs = &m.baseColorTex;
@@ -497,6 +558,12 @@ __device__ ResolvedMaterial resolveMaterial(const GpuMaterial& m, const Hit& hit
     r.baseColor = inputColor(m.baseColorTex, ctx, m.baseColor);
     r.baseWeight = m.baseWeight;
     r.metalness = clamp01(inputValue(m.metalnessTex, ctx, m.metalness));
+    if constexpr (kFull) // (only the full programs use them; see prepareClosure)
+    {
+        r.diffuseRoughness = m.diffuseRoughness;
+        r.specCurve = m.specCurve;
+        r.coatCurve = m.coatCurve;
+    }
     r.specularColor = inputColor(m.specularColorTex, ctx, m.specularColor);
     r.specularWeight = m.specularWeight;
     r.specularRoughness = clamp01(inputValue(m.specularRoughnessTex, ctx, m.specularRoughness));
@@ -505,7 +572,8 @@ __device__ ResolvedMaterial resolveMaterial(const GpuMaterial& m, const Hit& hit
     r.specularRotation = m.specularRotation;
     r.specularIor = m.specularIor;
     r.thinFilmWeight = m.thinFilmWeight;
-    r.thinFilmThickness = m.thinFilmThickness * inputValue(m.thinFilmThicknessTex, ctx, 1.0f);
+    const float filmSlot = inputValue(m.thinFilmThicknessTex, ctx, 1.0f); // (thin film's map, or the SSS radius map)
+    r.thinFilmThickness = m.thinFilmThickness * filmSlot;
     r.thinFilmIor = m.thinFilmIor;
     r.transmissionColor = inputColor(m.transmissionColorTex, ctx, m.transmissionColor);
     r.transmissionWeight = m.transmissionWeight;
@@ -520,7 +588,7 @@ __device__ ResolvedMaterial resolveMaterial(const GpuMaterial& m, const Hit& hit
     }
     r.subsurfaceColor = inputColor(m.subsurfaceColorTex, ctx, m.subsurfaceColor);
     r.subsurfaceWeight = clamp01(inputValue(m.subsurfaceWeightTex, ctx, m.subsurfaceWeight));
-    r.subsurfaceRadius = m.subsurfaceRadius;
+    r.subsurfaceRadius = (m.lobeFlags & LobeSssRadiusTex) ? m.subsurfaceRadius * fmaxf(filmSlot, 0.0f) : m.subsurfaceRadius;
     r.sheenColor = inputColor(m.sheenColorTex, ctx, m.sheenColor);
     r.sheenWeight = m.sheenWeight;
     r.sheenRoughness = m.sheenRoughness;
@@ -611,8 +679,10 @@ __device__ float3 detailNormal(const GpuMaterial& m, const Hit& hit, const Shade
 template <bool kBeck = true, bool kHair = false>
 __device__ float3 directLight(const Closure* c, float3 position, float3 ng, float3 n, bool rough, Rng& rng,
                               float3* matte = nullptr, float3* refracted = nullptr, bool receiveShadows = true,
-                              float time = 0.5f, int sphereSide = 0, bool photonCaster = false, const float4* phase = nullptr)
+                              float time = 0.5f, int sphereSide = 0, bool photonCaster = false, const float4* phase = nullptr,
+                              int tile = -1)
 {
+    // tile: the screen tile whose learned light choice applies here (a path's first surface), -1 = none.
     // phase (kHair programs): a scattering point inside a volume instead of a surface: xyz = the direction the
     // light travels on (the path's ray), w = Henyey-Greenstein g. c is null then.
     // photonCaster (kHair programs): a caustic caster's smooth surface reached after a matte bounce. Its
@@ -626,9 +696,10 @@ __device__ float3 directLight(const Closure* c, float3 position, float3 ng, floa
     const bool caustics = params.caustics != 0;
     if (params.lightCount == 0)
         return f3(0.0f);
-    const uint32_t index = min(uint32_t(rng.next() * params.lightCount), params.lightCount - 1);
+    float pickPdf;
+    const float* learned = tile >= 0 ? params.lightStats + size_t(tile) * kLightStatsStride : nullptr;
+    const uint32_t index = pickLight(position, rng.next(), pickPdf, learned);
     const GpuLight& light = params.lights[index];
-    const float pickPdf = 1.0f / float(params.lightCount);
 
     // A glowing volume isn't light-sampled from inside a volume (the bounce ray collects its glow on the way: a
     // light sample a hair's breadth from a glowing voxel would be enormous). (The pick still counts: unbiased.)
@@ -750,7 +821,15 @@ __device__ float3 directLight(const Closure* c, float3 position, float3 ng, floa
         *matte *= scale;
     if (refracted)
         *refracted *= scale;
-    return f * scale;
+    const float3 result = f * scale;
+    if (learned)
+    {
+        // What this light gave here (as a share of all lights' light: the result x the chance of the pick).
+        const float gave = (0.2126f * result.x + 0.7152f * result.y + 0.0722f * result.z) * pickPdf;
+        if (gave > 0.0f && gave < 1e12f)
+            atomicAdd(&params.lightStatsNew[size_t(tile) * kLightStatsStride + index], gave);
+    }
+    return result;
 }
 
 // A light's contribution scale for what the last bounce was (0 matte, 1 reflection, 2 refraction).
@@ -939,6 +1018,19 @@ __device__ bool subsurfaceWalk(const ResolvedMaterial& m, float4 sphere, float3 
     const bool spread = (m.lobeFlags & LobeSssSpread) != 0;
     float probeLength = 0.0f;
     float3 spreadWeight = f3(1.0f);
+    // Light through thin parts (spread mode): Redshift's subsurface also lets light through from the far side.
+    // Measured on sheets lit only from behind (Redshift 2026 SubSurfaceScatter, ray-traced; share of the lit
+    // level that comes through, red channel: 26% through 0.2 cm, 6.4% through 0.5 cm, 1.2% through 1 cm) it
+    // follows kSssThrough x (e^(-T/d) + 3 e^(-T/3d)) / 4 per channel, d = kSssThroughWidth x our spread width:
+    // the diffusion profile's two exponentials summed over the far side. A share of the samples (kSssBackShare)
+    // probes straight through from the entry point instead of along the surface. sssSideProbes bit 8: off.
+    // (Render settings scale it: sssThroughAmount the strength, sssThroughDepth the reach; more samples go that
+    // way as it grows.)
+    const float kSssBackShare = fminf(0.15f * fmaxf(1.0f, sqrtf(params.sssThroughAmount * params.sssThroughDepth)), 0.5f);
+    // (sssSpreadRatio: the reach was measured against the scatter radius; our spread width is that x a fitted factor.)
+    const float kSssThrough = 0.45f * params.sssThroughAmount,
+                kSssThroughWidth = 0.62f * params.sssSpreadRatio * fmaxf(params.sssThroughDepth, 1e-3f);
+    bool backProbe = false;
     if (spread)
     {
         // A colour channel by how much light it carries, then a distance from its profile.
@@ -984,10 +1076,24 @@ __device__ bool subsurfaceWalk(const ResolvedMaterial& m, float4 sphere, float3 
             throughput *= spreadWeight;
             return isFinite(throughput);
         }
-        const float reach = 1.5f * r + 2.0f * d;
-        entry = surfacePoint + offset + axis * reach;
-        dir = -axis;
-        probeLength = 2.0f * reach;
+        backProbe = !(params.sssSideProbes & 8u) && rng.next() < kSssBackShare;
+        if (backProbe)
+        {
+            // Straight through from (near) where the light went in, as far as light still comes through (1%).
+            const float widest = kSssThroughWidth * fmaxf(radius.x, fmaxf(radius.y, radius.z));
+            entry = surfacePoint + offset - surfaceNormal * 1e-3f;
+            dir = -surfaceNormal;
+            probeLength = 13.8f * widest;
+        }
+        else
+        {
+            const float reach = 1.5f * r + 2.0f * d;
+            entry = surfacePoint + offset + axis * reach;
+            dir = -axis;
+            probeLength = 2.0f * reach;
+            if (!(params.sssSideProbes & 8u))
+                spreadWeight *= 1.0f / (1.0f - kSssBackShare);
+        }
     }
     const float3 sigmaT = f3(1.0f / radius.x, 1.0f / radius.y, 1.0f / radius.z);
     const float3 albedo = f3(subsurfaceAlbedo(m.subsurfaceColor.x), subsurfaceAlbedo(m.subsurfaceColor.y),
@@ -1029,16 +1135,44 @@ __device__ bool subsurfaceWalk(const ResolvedMaterial& m, float4 sphere, float3 
         }
         else
         {
-            // The nearest surface of this same object within t (others are skipped over).
+            // The nearest surface of this same object within t (others are skipped over). With LobeSssAll
+            // (Redshift's Include Mode "All Objects") another object's surface counts too if its material has
+            // subsurface: light then spreads across touching pieces of tissue as if they were one (measured in
+            // Redshift: two slabs side by side read exactly as one slab; a matte neighbour gives nothing).
+            const bool anyObject = (m.lobeFlags & LobeSssAll) != 0;
+            // (Test switch, sssSideProbes bit 32: the straight-through probe takes any object's far side.)
+            const bool backAny = backProbe && (params.sssSideProbes & 32u);
             Hit hit = traceClosest(pos, dir, t, time);
             float skipped = 0.0f;
+            // What the ray passes by: other objects (unless they count, see above); for a probe straight through,
+            // surfaces facing us (it looks for where the light leaves). A spread probe takes the nearest surface
+            // either way round (seen from inside too: light that went in on a lit face close by), except a wall
+            // met from inside whose far side is inside another subsurface object: a seam between two touching
+            // pieces, which read as one piece in Redshift (measured). The probe goes on into the neighbour.
 #pragma unroll 1
-            for (int k = 0; k < 8 && hit.found && hit.instance != instance; ++k)
+            for (int k = 0; k < 8 && hit.found; ++k)
             {
-                skipped += hit.distance + 1e-4f;
+                const float facing = dot(hit.geomNormal, dir);
+                bool pass = hit.instance != instance && !(anyObject && params.materials[hit.materialId].subsurfaceWeight > 0.0f) && !backAny;
+                float jump = 1e-4f;
+                if (backProbe)
+                    pass = pass || facing <= 0.0f;
+                else if (spread && anyObject && !pass && facing > 0.0f)
+                {
+                    // (Is the far side of this wall inside another subsurface object? Then the next surface on is
+                    // that object's, met from inside too. Walls lying exactly on each other give no second hit to
+                    // go by, so a long look ahead it is.)
+                    const Hit next = traceClosest(pos + dir * (skipped + hit.distance + 1e-4f), dir, 100.0f, time);
+                    if (next.found && next.instance != hit.instance && dot(next.geomNormal, dir) > 0.0f &&
+                        params.materials[next.materialId].subsurfaceWeight > 0.0f)
+                        pass = true;
+                }
+                if (!pass)
+                    break;
+                skipped += hit.distance + jump;
                 hit = traceClosest(pos + dir * skipped, dir, t - skipped, time);
             }
-            if (hit.found && hit.instance == instance)
+            if (hit.found && (backAny || hit.instance == instance || (anyObject && params.materials[hit.materialId].subsurfaceWeight > 0.0f)))
                 hit.distance += skipped;
             else
                 hit.found = 0;
@@ -1057,8 +1191,16 @@ __device__ bool subsurfaceWalk(const ResolvedMaterial& m, float4 sphere, float3 
         {
             // The probe found the surface there (exitPos / exitNormal), or nothing: then the light
             // comes out where it went in (set above), or is lost (sssSideProbes bit 2).
-            if (!leaves && (params.sssSideProbes & 2u))
+            if (!leaves && ((params.sssSideProbes & 2u) || backProbe))
                 return false;
+            if (backProbe)
+            {
+                const float3 w = radius * kSssThroughWidth;
+                const float T = leaveDistance;
+                spreadWeight = m.subsurfaceColor * (kSssThrough * 0.25f / kSssBackShare) *
+                               f3(__expf(-T / w.x) + 3.0f * __expf(-T / (3.0f * w.x)), __expf(-T / w.y) + 3.0f * __expf(-T / (3.0f * w.y)),
+                                  __expf(-T / w.z) + 3.0f * __expf(-T / (3.0f * w.z)));
+            }
             throughput *= spreadWeight;
             return isFinite(throughput);
         }
@@ -1483,7 +1625,8 @@ extern "C" __global__ void __raygen__photons()
         ctx.uv = hit.uv;
         setFootprint(ctx, 0.0f, hit.dpdu, hit.dpdv, dir, hit.geomNormal, 1);
         const ResolvedMaterial mat = resolveMaterial(gm, hit, ctx);
-        if (mat.opacity < 1.0f && rng.next() >= mat.opacity)
+        power *= hit.blendScale; // additive blender layers (see pickBlendedMaterial)
+        if (mat.opacity < 1.0f && (!params.cutoutAnyHit || hit.sphere.w > 0.0f) && rng.next() >= mat.opacity)
         {
             origin = offsetRay(hit.position, -ng);
             if (hit.sphere.w > 0.0f)
@@ -1637,6 +1780,10 @@ __device__ __forceinline__ void renderPixel()
     for (uint32_t s = 0; s < samplesThisLaunch; ++s)
     {
         Rng rng{pcgHash(pixel * 9781u + pcgHash(sampleOffset + s + params.seed * 0x9E3779B9u))};
+        // Where in the pixel and on the lens: the low-discrepancy pattern (patternPair), unless BV_SAMPLER=random.
+        const uint32_t patternIndex = sampleOffset + s;
+        const uint32_t patternScramble = pcgHash(pixel * 0x85EBCA6Bu + params.seed * 0xC2B2AE35u + 0x27d4eb2fu);
+        const bool usePattern = params.patternDims != 0u;
 
         // Motion blur: this sample's moment while the shutter is open (0..1), the camera there.
         // (No random number is drawn without motion blur, so those renders stay as they were.)
@@ -1653,7 +1800,16 @@ __device__ __forceinline__ void renderPixel()
         }
         const GpuCamera& cam = camAt;
         // Camera ray through a point of the pixel picked by the pixel filter.
-        const float2 jitter = filterOffset(rng.next(), rng.next());
+        // (The random stream is drawn either way, so what follows sees the numbers it always did: skipping these four
+        // lined the Material Blender's pick up with another choice and biased it, 0.66 instead of 0.75.)
+        float2 pixelUv = make_float2(rng.next(), rng.next());
+        float2 lensUv = make_float2(rng.next(), rng.next());
+        if (usePattern)
+        {
+            pixelUv = patternPair(patternIndex, patternScramble, 0u);
+            lensUv = patternPair(patternIndex, patternScramble, 1u);
+        }
+        const float2 jitter = filterOffset(pixelUv.x, pixelUv.y);
         const float sx = 2.0f * (idx.x + 0.5f + jitter.x) / params.width - 1.0f;
         const float sy = 1.0f - 2.0f * (idx.y + 0.5f + jitter.y) / params.height;
         const float3 focusPoint = cam.position + cam.forward + cam.right * sx + cam.up * sy;
@@ -1667,7 +1823,7 @@ __device__ __forceinline__ void renderPixel()
                 const float n = float(cam.bladeCount);
                 const float k = floorf(rng.next() * n);
                 const float a0 = cam.bladeAngle + 2.0f * kPi * k / n, a1 = a0 + 2.0f * kPi / n;
-                float u = rng.next(), v = rng.next();
+                float u = lensUv.x, v = lensUv.y;
                 if (u + v > 1.0f)
                 {
                     u = 1.0f - u;
@@ -1677,8 +1833,8 @@ __device__ __forceinline__ void renderPixel()
             }
             else
             {
-                const float r = sqrtf(rng.next());
-                const float phi = 2.0f * kPi * rng.next();
+                const float r = sqrtf(lensUv.x);
+                const float phi = 2.0f * kPi * lensUv.y;
                 lens = make_float2(r * cosf(phi), r * sinf(phi));
             }
             origin = origin + normalize(cam.right) * (cam.lensRadius * lens.x) +
@@ -1704,6 +1860,10 @@ __device__ __forceinline__ void renderPixel()
         float3 throughput = f3(camScale);
         float3 mediumSigmaA = f3(0.0f); // absorption of the glass we're inside, if any
         float prevPdf = 0.0f;           // density of the last bounce direction (for MIS)
+        float3 pickFrom = origin;       // where that bounce left from (light sampling there chose its light from here)
+        bool pickLearned = false;       // ... with the tile's learned choice
+        const int lightTile = params.lightStats ? int((idx.y >> kLightTileShift) * params.lightTilesX + (idx.x >> kLightTileShift)) : -1;
+        const float* lightLearned = params.lightStats ? params.lightStats + size_t(lightTile) * kLightStatsStride : nullptr;
         bool prevSpecular = true;       // the camera ray: lights it hits count in full
         // Caustics off (as Redshift and Cycles): once the path has bounced off something matte
         // or rough, later bounce rays don't count sun and area lights; light sampling alone
@@ -1741,9 +1901,11 @@ __device__ __forceinline__ void renderPixel()
         uint32_t prevLobe = 0; // what the last bounce was: 0 matte, 1 reflection, 2 refraction (light contribution scales)
         HitShading shading; // node-graph results of the current hit
         shading.insideSphere = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        shading.pixel = pixel;
         NestedState nested; // (kNested programs: see NestedState)
         nested.count = 0;
         float3 firstBounceLight = f3(0.0f);
+        bool sssThrough = false; // (AOVs) the camera's surface let this path's light through from its far side
         // Ray cone for texture filtering: width at the ray's start (cm) and growth per cm; a camera
         // ray starts as wide as a pixel's angle, rough and matte bounces widen it.
         float coneWidth = 0.0f;
@@ -1809,6 +1971,8 @@ __device__ __forceinline__ void renderPixel()
                         float pdf;
                         dir = volume::hgSample(dir, v.anisotropy, rng.next(), rng.next(), pdf);
                         origin = x;
+                        pickFrom = x;
+                        pickLearned = false;
                         prevPdf = pdf;
                         prevSpecular = false;
                         prevGlassSkipped = false;
@@ -1863,7 +2027,7 @@ __device__ __forceinline__ void renderPixel()
                 }
                 if (met)
                 {
-                    const float3 add = throughput * le * (prevSpecular ? 1.0f : misWeight(prevPdf, lpdf * pickPdf)) *
+                    const float3 add = throughput * le * (prevSpecular ? 1.0f : misWeight(prevPdf, lpdf * lightPickPdf(pickFrom, li, pickLearned ? lightLearned : nullptr))) *
                                        (bounce == 0 ? 1.0f : lobeScale(l, prevLobe));
                     lightL += add;
                     if (aovOn && bounce == 0)
@@ -1897,7 +2061,7 @@ __device__ __forceinline__ void renderPixel()
                         {
                             const float pdf = conePdfFromCos(l.cosAngle);
                             const float3 add = throughput * l.radiance * pdf *
-                                               (prevSpecular ? 1.0f : misWeight(prevPdf, pdf * pickPdf)) *
+                                               (prevSpecular ? 1.0f : misWeight(prevPdf, pdf * lightPickPdf(pickFrom, li, pickLearned ? lightLearned : nullptr))) *
                                                (bounce == 0 ? 1.0f : lobeScale(l, prevLobe));
                             lightL += add;
                             if (aovOn && bounce == 0)
@@ -1916,7 +2080,7 @@ __device__ __forceinline__ void renderPixel()
                         const float w = prevSpecular                                         ? 1.0f
                                         : prevGlassSkipped                                   ? 0.0f
                                         : (kHair && casterChain && l.photonCount && params.photonCells[0]) ? 0.0f
-                                                           : misWeight(prevPdf, domePdf(l, dir) * pickPdf);
+                                                           : misWeight(prevPdf, domePdf(l, dir) * lightPickPdf(pickFrom, li, pickLearned ? lightLearned : nullptr));
                         lightL += throughput * le * w;
                         if (bounce == 0)
                         {
@@ -1936,6 +2100,46 @@ __device__ __forceinline__ void renderPixel()
             // Absorption inside coloured glass (Beer-Lambert).
             if (mediumSigmaA.x + mediumSigmaA.y + mediumSigmaA.z > 0.0f)
                 throughput *= exp3(mediumSigmaA * -hit.distance);
+
+            // Shadow catcher (full programs): seen by the camera as its background darkened to the shadow colour by
+            // how much the lights are blocked here; alpha likewise. Other rays shade its plain material.
+            if constexpr (kHair)
+            {
+                const GpuMaterial& cm = params.materials[hit.materialId];
+                if (bounce == 0 && (cm.lobeFlags & LobeShadowCatcher))
+                {
+                    const float3 ngc = dot(hit.geomNormal, dir) < 0.0f ? hit.geomNormal : -hit.geomNormal;
+                    const float u0 = rng.next(), u1 = rng.next(), u2 = rng.next();
+                    const float3 lit = catcherVisibility(hit.position, ngc, u0, u1, u2, rayTime);
+                    float3 bg;
+                    float bgAlpha = cm.catcherBackground.w;
+                    if (cm.catcherBackground.x < 0.0f)
+                    {
+                        // The environment behind: the back plate, or the dome as the camera sees it.
+                        bg = f3(0.0f);
+                        bgAlpha = 0.0f;
+                        float3 plate;
+                        if (backPlateColor(make_float2(0.5f * (sx + 1.0f), 0.5f * (sy + 1.0f)), plate))
+                            bg = plate;
+                        else if (params.domeLight >= 0)
+                        {
+                            const GpuLight& dome = params.lights[params.domeLight];
+                            if (dome.visible)
+                                bg = domeRadiance(dome, dir) * dome.cameraScale;
+                        }
+                    }
+                    else
+                        bg = f3(cm.catcherBackground.x, cm.catcherBackground.y, cm.catcherBackground.z);
+                    const float3 sh = f3(cm.catcherShadow.x, cm.catcherShadow.y, cm.catcherShadow.z);
+                    const float3 col = bg * lit + sh * (f3(1.0f) - lit);
+                    const float litMean = (lit.x + lit.y + lit.z) * (1.0f / 3.0f);
+                    L += throughput * col;
+                    sumAlpha += bgAlpha * litMean + cm.catcherShadow.w * (1.0f - litMean);
+                    if (aovOn)
+                        addAov(AovBackground, pixel, throughput * col);
+                    break;
+                }
+            }
 
             // Per-object flags: matte (holdout / blackout) and shadows not received.
             bool receiveShadows = true;
@@ -1974,11 +2178,13 @@ __device__ __forceinline__ void renderPixel()
             ShadeCtx ctx;
             ctx.uv = hit.uv;
             setFootprint(ctx, coneWidth, hit.dpdu, hit.dpdv, dir, hit.geomNormal, bounce);
-            const ResolvedMaterial mat = resolveMaterial(gm, hit, ctx);
+            const ResolvedMaterial mat = resolveMaterial<kHair>(gm, hit, ctx);
 
             // Opacity: pass straight through by chance. Doesn't count as a bounce.
             const float3 ng = front ? hit.geomNormal : -hit.geomNormal;
-            if (mat.opacity < 1.0f && rng.next() >= mat.opacity)
+            // (With LaunchParams::cutoutAnyHit the any-hit program already let the ray through cut-out parts of
+            // meshes and strands; only built-in spheres are still decided here.)
+            if (mat.opacity < 1.0f && (!params.cutoutAnyHit || hit.sphere.w > 0.0f) && rng.next() >= mat.opacity)
             {
                 if (++passThroughs > params.maxTransparency)
                     break;
@@ -1988,6 +2194,8 @@ __device__ __forceinline__ void renderPixel()
                 --bounce; // unsigned wrap is fine: the loop's ++ brings it back
                 continue;
             }
+            // Material blender with additive layers: the picked material stands for the sum (see pickBlendedMaterial).
+            throughput *= hit.blendScale;
 
             // Nested glass: what is on each side of this surface, from what the path is inside.
             NestedStep nestedStep;
@@ -2029,7 +2237,7 @@ __device__ __forceinline__ void renderPixel()
             // first: no coat or film there, light sampling as inside glass. Entering the liquid's wall
             // as if from air sparkled where the glass-side order didn't.)
             const bool outside = front && !(kNested && etaNested > 0.0f && nestedInside);
-            Closure c = prepareClosure(mat, n, hit.tangent, -dir, outside,
+            Closure c = prepareClosure<kHair>(mat, n, hit.tangent, -dir, outside,
                                        (hadDiffuse && !caustics) ? kFilterGlossyAlpha : 0.0f, params.ggxAlbedo,
                                        params.sheenAlbedo, params.anisoAlbedo, params.glassAlbedo, etaNested);
             // Hair: only the kHair programs have it (scenes with hair run those). Five calls into the hair
@@ -2088,6 +2296,13 @@ __device__ __forceinline__ void renderPixel()
                     const float depth = dot(hit.position - cam.position, normalize(cam.forward));
                     addAov(AovDepth, pixel, f3(depth));
                     addAov(AovNormals, pixel, front ? n : -n);
+                    if (aovIs(AovNormalsSmooth))
+                    {
+                        float3 sn = front ? hit.shadingNormal : -hit.shadingNormal;
+                        if (dot(sn, ng) <= 0.0f)
+                            sn = ng;
+                        addAov(AovNormalsSmooth, pixel, front ? sn : -sn);
+                    }
                     addAov(AovPosition, pixel, hit.position);
                     addAov(AovUV, pixel, f3(hit.uv.x, hit.uv.y, 0.0f));
                     if (aovIs(AovAO))
@@ -2122,7 +2337,8 @@ __device__ __forceinline__ void renderPixel()
                                    mat.specularRoughness * mat.specularRoughness <= kPhotonAlpha;
                 const float3 d = throughput * directLight<kBeck, kHair>(&c, hit.position, ng, n, rough, rng, split ? &matte : nullptr,
                                                           split ? &refracted : nullptr, receiveShadows, rayTime,
-                                                          hit.sphere.w > 0.0f ? (front ? 1 : -1) : 0, photonCaster);
+                                                          hit.sphere.w > 0.0f ? (front ? 1 : -1) : 0, photonCaster, nullptr,
+                                                          rough ? -1 : lightTile);
                 L += d;
                 if (split)
                 {
@@ -2166,17 +2382,29 @@ __device__ __forceinline__ void renderPixel()
 
             if (bs.kind == BounceKind::Subsurface)
             {
-                if (nDiffuse >= params.maxDiffuse)
-                    break;
+                // (At the GI limit the light at the exit still counts, as a matte surface's direct light does: only
+                // the bounce after it is dropped. Before, subsurface rendered black with GI off.)
+                const bool sssLast = nDiffuse >= params.maxDiffuse;
                 ++nDiffuse;
+                // Subsurface seen only in bounced light (after a matte bounce) is drawn as matte of the same
+                // colour when the render asks for it (sssSideProbes bit 4): no walk, no probe ray.
+                // (bit 16, Fast Subsurface: at the camera's surface too. The light still goes to the SSS pass.)
+                const bool asMatte = (hadDiffuse && (params.sssSideProbes & 4u)) || (params.sssSideProbes & 16u);
+                const int sssTile = hadDiffuse ? -1 : lightTile; // (the path's first matte surface: learned light choice)
                 hadDiffuse = true;
                 prevLobe = 0;
                 throughput *= bs.weight;
                 // Enter: diffuse direction into the surface.
                 float3 exitPos, exitNormal;
-                if (!subsurfaceWalk(mat, hit.sphere, offsetRay(hit.position, -ng),
-                                    cosineAround(-n, rng.next(), rng.next()), throughput, rng, exitPos, exitNormal,
-                                    rayTime, hit.instance, hit.position, ng))
+                if (asMatte)
+                {
+                    exitPos = hit.position;
+                    exitNormal = ng;
+                    throughput *= mat.subsurfaceColor;
+                }
+                else if (!subsurfaceWalk(mat, hit.sphere, offsetRay(hit.position, -ng),
+                                         cosineAround(-n, rng.next(), rng.next()), throughput, rng, exitPos, exitNormal,
+                                         rayTime, hit.instance, hit.position, ng))
                     break;
                 coneSpread += 1.0f; // (textures seen from here: blurry is fine)
                 // Exit: a diffuse surface facing out, with the walk's colour.
@@ -2186,19 +2414,40 @@ __device__ __forceinline__ void renderPixel()
                 // subsurface render: a shadow ray inside a loop is very expensive, measured +65% elsewhere.)
                 Rng entryRng = rng;
                 const float3 exitLight = throughput * directLight<kBeck, kHair>(nullptr, exitPos, exitNormal, exitNormal, true, rng,
-                                                                         nullptr, nullptr, true, rayTime);
-                if (aovOn && bounce == 0 && aovIs(AovSssScatter))
+                                                                         nullptr, nullptr, true, rayTime, 0, false, nullptr, sssTile);
+                // A sample that came straight through the wall (it leaves facing away from where it went in) is
+                // scatter in full, and so is everything the path finds after it (added at the end of the path).
+                if (aovOn && bounce == 0 && !asMatte && aovIs(AovSssScatter) && dot(exitNormal, ng) < 0.0f)
+                {
+                    sssThrough = true;
+                    addAov(AovSssScatter, pixel, exitLight);
+                }
+                else if (aovOn && bounce == 0 && aovIs(AovSssScatter))
                 {
                     const float3 entryLight = throughput * directLight<kBeck, kHair>(nullptr, offsetRay(hit.position, ng), ng, n, true,
-                                                                              entryRng, nullptr, nullptr, true, rayTime);
+                                                                              entryRng, nullptr, nullptr, true, rayTime, 0, false, nullptr,
+                                                                              sssTile);
                     if (isFinite(exitLight - entryLight))
                         addAov(AovSssScatter, pixel, exitLight - entryLight);
                 }
-                indirect += exitLight;
+                // At the camera's first surface this is direct light, like a matte surface's: not capped by the
+                // indirect clamp (it was, which dimmed strongly lit tissue).
+                if (bounce == 0)
+                {
+                    direct += exitLight;
+                    if (aovOn)
+                        addAov(AovSSS, pixel, exitLight);
+                }
+                else
+                    indirect += exitLight;
+                if (sssLast)
+                    break;
                 dir = cosineAround(exitNormal, rng.next(), rng.next());
                 if (hit.sphere.w > 0.0f)
                     shading.insideSphere.w = 0.0f; // (the walk left the sphere)
                 origin = offsetRay(exitPos, exitNormal);
+                pickFrom = origin;
+                pickLearned = sssTile >= 0;
                 prevPdf = dot(dir, exitNormal) * kInvPi;
                 prevSpecular = false;
                 prevGlassSkipped = false;
@@ -2228,6 +2477,8 @@ __device__ __forceinline__ void renderPixel()
             const float3 wi = toWorld(c, bs.wi);
             const bool below = dot(wi, ng) < 0.0f;
             origin = offsetRay(hit.position, below ? -ng : ng);
+            pickFrom = origin;
+            pickLearned = !rough && lightTile >= 0;
             dir = wi;
             if (hit.sphere.w > 0.0f)
                 enterOrLeaveSphere(shading, hit, dir); // refracting in, reflecting off its inside, or leaving
@@ -2290,6 +2541,8 @@ __device__ __forceinline__ void renderPixel()
             {
                 addAov(lightPass, pixel, firstBounceLight);
                 addAov(pathPass, pixel, indirect * indirectScale);
+                if (sssThrough)
+                    addAov(AovSssScatter, pixel, indirect * indirectScale);
             }
         }
     }
@@ -2429,6 +2682,7 @@ extern "C" __global__ void __miss__radiance()
     hit->sphere = sphere;
     hit->distance = optixGetRayTmax();
     hit->materialId = shading->insideMaterial;
+    hit->blendScale = 1.0f;
     hit->instance = shading->insideInstance;
     // (A material with shader nodes keeps the node results of the last hit, normally this sphere's near side.)
     hit->objPosition = out * sphere.w;
@@ -2478,6 +2732,61 @@ extern "C" __global__ void __anyhit__shadow()
 {
     const HitGroupData& d = *reinterpret_cast<const HitGroupData*>(optixGetSbtDataPointer());
     const GpuMaterial& m = params.materials[d.materialId];
+    // (First: these rays' payload 3 is a random seed, not the shadow / probe flags tested below.)
+    if (!(optixGetRayFlags() & OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT))
+    {
+        // A camera or bounce ray (LaunchParams::cutoutAnyHit): cut-out parts are passed right here, by chance
+        // (opacity = the chance the surface is there), so a ray through a stack of see-through cards costs one
+        // trace instead of a trip through the path loop per card. Accepting = returning.
+        if (d.type == GeomType::Spheres ||
+            (m.opacity >= 1.0f && m.opacityTex.texture < 0 && m.opacityTex.program < 0))
+            return;
+        ShadeCtx c;
+        c.uv = anyHitUv(d);
+        if (m.opacityTex.program >= 0)
+        {
+            c.V = -optixGetWorldRayDirection();
+            c.P = optixGetWorldRayOrigin() + optixGetWorldRayDirection() * optixGetRayTmax();
+            c.Po = optixGetObjectRayOrigin() + optixGetObjectRayDirection() * optixGetRayTmax();
+            // The surface's own (smoothed) normal, facing the ray: opacity from a Fresnel / facing-ratio node.
+            float3 n = c.V;
+            if (d.type == GeomType::Triangles)
+            {
+                const float2 bc = optixGetTriangleBarycentrics();
+                const uint3 tri = d.indices[optixGetPrimitiveIndex()];
+                float3 nObj;
+                if (d.normals)
+                    nObj = d.normals[tri.x] * (1.0f - bc.x - bc.y) + d.normals[tri.y] * bc.x + d.normals[tri.z] * bc.y;
+                else
+                    nObj = cross(d.positions[tri.y] - d.positions[tri.x], d.positions[tri.z] - d.positions[tri.x]);
+                const float3 nw = optixTransformNormalFromObjectToWorldSpace(nObj);
+                if (dot(nw, nw) > 0.0f)
+                    n = normalize(nw);
+                if (dot(n, c.V) < 0.0f)
+                    n = -n;
+            }
+            c.N = n;
+            c.No = f3(0.0f, 1.0f, 0.0f);
+            c.dpdu = c.dpdv = c.dpduObj = c.dpdvObj = f3(0.0f);
+            c.bary = d.type == GeomType::Triangles ? optixGetTriangleBarycentrics() : make_float2(0.0f, 0.0f);
+            c.prim = optixGetPrimitiveIndex();
+            c.instance = optixGetInstanceId();
+            c.geom = &d;
+            c.seed = optixGetPayload_3();
+            c.bounce = optixGetPayload_2() >> 8;
+            c.lobe = (optixGetPayload_2() >> 4) & 3u;
+            c.rayLength = optixGetRayTmax();
+            c.front = optixIsFrontFaceHit();
+        }
+        const float o = clamp01(inputValue<false>(m.opacityTex, c, m.opacity));
+        if (o >= 1.0f)
+            return;
+        const uint32_t h = pcgHash(optixGetPayload_3() ^ (optixGetPrimitiveIndex() * 0x9E3779B9u) ^
+                                   (optixGetInstanceId() * 0x85EBCA6Bu));
+        if (float(h >> 8) * (1.0f / 16777216.0f) >= o)
+            optixIgnoreIntersection();
+        return;
+    }
     if (optixGetPayload_3() & kShadowProbe)
     {
         // probeMedia (nested glass): note solid see-through surfaces, let the ray go on.
@@ -2599,8 +2908,12 @@ __device__ __forceinline__ ShadeCtx hitContext(const Hit& hit, const HitGroupDat
 }
 
 // Material blender: picks the base or one of the layers for this hit, with the probability each
-// would have in the blend (base, then each layer laid over what's below by its mask).
-__device__ uint32_t pickBlendedMaterial(const GpuMaterial& b, const Hit& hit, const HitGroupData& d, float3 dir)
+// would have in the blend (base, then each layer laid over what's below by its mask). An additive
+// layer (Redshift's Additive Mode) is added on top without covering what's below, so the weights can
+// sum to more than 1: the pick is by weight / total and the picked material's light is multiplied by
+// the total (`scale`), which averages to exactly the sum. Without additive layers the total is 1.
+__device__ uint32_t pickBlendedMaterial(const GpuMaterial& b, const Hit& hit, const HitGroupData& d, float3 dir,
+                                        float& scale)
 {
     const ShadeCtx ctx = hitContext(hit, d, dir);
     const GpuTexRef* masks = &b.baseColorTex;
@@ -2612,23 +2925,42 @@ __device__ uint32_t pickBlendedMaterial(const GpuMaterial& b, const Hit& hit, co
         float m = (b.blendMaskGraphs >> (k - 1)) & 1u ? channelOf(runGraph<false>(r, ctx), r.channel)
                                                        : texValue(r, ctx.uv, 0.0f, ctx.uvFootprint);
         m = clamp01(m);
-        for (uint32_t j = 0; j < k; ++j)
-            weight[j] *= 1.0f - m;
+        if (!((b.blendAdditive >> (k - 1)) & 1u))
+            for (uint32_t j = 0; j < k; ++j)
+                weight[j] *= 1.0f - m;
         weight[k] = m;
     }
-    float u = (pcgHash(ctx.seed ^ 0x7f4a7c15u) >> 8) * (1.0f / 16777216.0f);
+    // The pick leans towards the materials that return more light (blendPick): a thin specular layer added
+    // over tissue then takes a small share of the samples instead of half, and the picture is less noisy.
+    // chance = weight x blendPick; the picked material's light is multiplied by its weight / its chance.
+    float total = 0.0f;
+    for (uint32_t k = 0; k < b.blendCount; ++k)
+    {
+        weight[k] *= b.blendPick[k];
+        total += weight[k];
+    }
+    scale = 1.0f;
+    if (!(total > 0.0f))
+        return uint32_t(b.blendMaterial[0]);
+    float u = (pcgHash(ctx.seed ^ 0x7f4a7c15u) >> 8) * (1.0f / 16777216.0f) * total;
     for (uint32_t k = b.blendCount - 1; k > 0; --k)
     {
         if (u < weight[k])
+        {
+            scale = total / b.blendPick[k];
             return uint32_t(b.blendMaterial[k]);
+        }
         u -= weight[k];
     }
+    scale = total / b.blendPick[0];
     return uint32_t(b.blendMaterial[0]);
 }
 
 // Runs the hit material's shader-node graphs (if any) into the Hit, when the ray asked for it.
 // Done here rather than in the ray generation: a call to the graph program inside the path loop
 // slows every render by ~4%, graphs or not.
+// kStores: also write the material's custom passes (Store ... To AOV); only the *Stores closest hits.
+template <bool kStores = false>
 __device__ __forceinline__ void runHitGraphs(Hit* hit, const HitGroupData& d)
 {
 #ifdef BV_NO_GRAPHS // build with -DBV_NO_GRAPHS to time renders without node graphs
@@ -2641,10 +2973,10 @@ __device__ __forceinline__ void runHitGraphs(Hit* hit, const HitGroupData& d)
     const float3 dir = optixGetWorldRayDirection();
     uint32_t materialId = d.materialId;
     if (params.materials[materialId].blendCount)
-        materialId = pickBlendedMaterial(params.materials[materialId], *hit, d, dir);
+        materialId = pickBlendedMaterial(params.materials[materialId], *hit, d, dir, hit->blendScale);
     hit->materialId = materialId;
     const GpuMaterial& m = params.materials[materialId];
-    if (!m.graphInputs && m.normalMapTex.program < 0 && m.bumpMapTex.program < 0)
+    if (!m.graphInputs && m.normalMapTex.program < 0 && m.bumpMapTex.program < 0 && !(kStores && m.aovStoreCount))
         return;
     ShadeCtx ctx;
     ctx.front = dot(hit->geomNormal, dir) < 0.0f;
@@ -2675,15 +3007,8 @@ __device__ __forceinline__ void runHitGraphs(Hit* hit, const HitGroupData& d)
     AoProbe probe;
     probe.set = 0;
     const GpuTexRef* refs = &m.baseColorTex;
-#pragma unroll 1
-    for (uint32_t mask = m.graphInputs; mask; mask &= mask - 1u)
-    {
-        const uint32_t k = __ffs(mask) - 1u;
-        const bool twice = (ao >> k) & 1u;
-        sh.graph[k] = runGraph<true>(refs[k], ctx, twice ? 1u : 0u, &probe);
-        if (twice)
-            sh.graphBlocked[k] = runGraph<true>(refs[k], ctx, 2u, &probe);
-    }
+    // Normal and bump maps first: the other inputs' nodes then see the bumped surface (as in Redshift: an
+    // AO or Fresnel node shows the bump, e.g. a Surface Shader AO pass over a shading group's Bump Map).
     if (m.normalMapTex.program >= 0)
     {
         const bool twice = (ao >> InNormalMap) & 1u;
@@ -2707,6 +3032,68 @@ __device__ __forceinline__ void runHitGraphs(Hit* hit, const HitGroupData& d)
                                       m.bumpMapTex.channel);
             (q < 3 ? sh.bumpHeight : sh.bumpBlocked)[step] = h;
         }
+    }
+    if (m.graphInputs && !(m.lobeFlags & LobeNormalWorld) &&
+        (m.normalMapTex.texture >= 0 || m.normalMapTex.program >= 0 || m.bumpMapTex.texture >= 0 ||
+         m.bumpMapTex.program >= 0))
+    {
+        const float3 nb = detailNormal(m, *hit, ctx, hit->shadingNormal);
+        ctx.N = ctx.front ? nb : -nb;
+    }
+    if constexpr (!kStores)
+    {
+        // (The loop exactly as it was before custom passes: reshaped, the plain graph programs ran 3% slower.)
+#pragma unroll 1
+        for (uint32_t mask = m.graphInputs; mask; mask &= mask - 1u)
+        {
+            const uint32_t k = __ffs(mask) - 1u;
+            const bool twice = (ao >> k) & 1u;
+            sh.graph[k] = runGraph<true>(refs[k], ctx, twice ? 1u : 0u, &probe);
+            if (twice)
+                sh.graphBlocked[k] = runGraph<true>(refs[k], ctx, 2u, &probe);
+        }
+    }
+    else
+    {
+    // The material's inputs, then (camera hits) the custom passes' values (Store ... To AOV), through ONE call of the
+    // graph interpreter: a second call site for the passes made every node-graph render 18% slower (measured).
+    const uint32_t stores = ctx.bounce == 0 ? m.aovStoreCount : 0u;
+    uint32_t store = 0;
+#pragma unroll 1
+    for (uint32_t mask = m.graphInputs; mask || store < stores;)
+    {
+        const bool isStore = mask == 0u;
+        const uint32_t k = isStore ? 0u : __ffs(mask) - 1u;
+        const GpuTexRef& ref = isStore ? m.aovStoreTex[store] : refs[k];
+        float4 g;
+        if (isStore && ref.program < 0)
+        {
+            const float4 base = m.aovStoreValue[store];
+            g = ref.texture >= 0 ? f4(texColor(ref, ctx.uv, f3(base.x, base.y, base.z), ctx.uvFootprint), 1.0f) : base;
+        }
+        else
+        {
+            const bool twice = !isStore && ((ao >> k) & 1u);
+            g = runGraph<true>(ref, ctx, twice ? 1u : 0u, &probe);
+            if (twice)
+                sh.graphBlocked[k] = runGraph<true>(ref, ctx, 2u, &probe);
+        }
+        if (!isStore)
+        {
+            sh.graph[k] = g;
+            mask &= mask - 1u;
+            continue;
+        }
+        const int32_t slot = params.aovSlot[m.aovStoreSlot[store]];
+        ++store;
+        const float3 v = (ref.program >= 0 && ref.channel) ? f3(channelOf(g, ref.channel)) : rgb(g);
+        if (slot < 0 || !isFinite(v))
+            continue;
+        float4& a = params.aovs[size_t(slot) * params.width * params.height + sh.pixel];
+        atomicAdd(&a.x, v.x);
+        atomicAdd(&a.y, v.y);
+        atomicAdd(&a.z, v.z);
+    }
     }
     // The one occlusion ray, traced last (little else is alive across the trace, which keeps
     // it cheap), picks which run's results stand.
@@ -2748,7 +3135,7 @@ __device__ __forceinline__ void runHitGraphs(Hit* hit, const HitGroupData& d)
 // Two versions of each closest-hit program: plain, and one that also runs the material's node
 // graphs (kGraphs). Each geometry gets the one its material needs, so objects without node graphs
 // run no graph code at all.
-template <bool kGraphs> __device__ __forceinline__ void hitTriangles()
+template <bool kGraphs, bool kStores = false> __device__ __forceinline__ void hitTriangles()
 {
     const HitGroupData& d = *reinterpret_cast<const HitGroupData*>(optixGetSbtDataPointer());
     const uint32_t prim = optixGetPrimitiveIndex();
@@ -2816,6 +3203,7 @@ template <bool kGraphs> __device__ __forceinline__ void hitTriangles()
     hit->sphere = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     hit->distance = optixGetRayTmax();
     hit->materialId = d.materialId;
+    hit->blendScale = 1.0f;
     hit->instance = optixGetInstanceId();
     hit->found = 1;
     if (kGraphs || (optixGetPayload_2() & kObjectData))
@@ -2829,13 +3217,14 @@ template <bool kGraphs> __device__ __forceinline__ void hitTriangles()
     hit->geom = &d;
     }
     if (kGraphs)
-        runHitGraphs(hit, d);
+        runHitGraphs<kStores>(hit, d);
 }
 
 extern "C" __global__ void __closesthit__triangles() { hitTriangles<false>(); }
 extern "C" __global__ void __closesthit__trianglesGraphs() { hitTriangles<true>(); }
+extern "C" __global__ void __closesthit__trianglesStores() { hitTriangles<true, true>(); }
 
-template <bool kGraphs> __device__ __forceinline__ void hitSpheres()
+template <bool kGraphs, bool kStores = false> __device__ __forceinline__ void hitSpheres()
 {
     const HitGroupData& d = *reinterpret_cast<const HitGroupData*>(optixGetSbtDataPointer());
     float4 s = d.spheres[optixGetPrimitiveIndex()];
@@ -2873,6 +3262,7 @@ template <bool kGraphs> __device__ __forceinline__ void hitSpheres()
     hit->sphere = make_float4(worldCentre.x, worldCentre.y, worldCentre.z, worldRadius);
     hit->distance = optixGetRayTmax();
     hit->materialId = d.materialId;
+    hit->blendScale = 1.0f;
     hit->instance = optixGetInstanceId();
     hit->found = 1;
     if (kGraphs || (optixGetPayload_2() & kObjectData))
@@ -2886,16 +3276,17 @@ template <bool kGraphs> __device__ __forceinline__ void hitSpheres()
     hit->geom = &d;
     }
     if (kGraphs)
-        runHitGraphs(hit, d);
+        runHitGraphs<kStores>(hit, d);
 }
 
 extern "C" __global__ void __closesthit__spheres() { hitSpheres<false>(); }
 extern "C" __global__ void __closesthit__spheresGraphs() { hitSpheres<true>(); }
+extern "C" __global__ void __closesthit__spheresStores() { hitSpheres<true, true>(); }
 
 // Hair strands (round Catmull-Rom curves). Texture coordinates: u = a random number per strand,
 // v = 0 at the root .. 1 at the tip (a ramp on v colours root to tip). The tangent runs along the
 // strand (the hair BSDF's fibre direction); the normal points from the strand's axis to the hit.
-template <bool kGraphs> __device__ __forceinline__ void hitCurves()
+template <bool kGraphs, bool kStores = false> __device__ __forceinline__ void hitCurves()
 {
     const HitGroupData& d = *reinterpret_cast<const HitGroupData*>(optixGetSbtDataPointer());
     const uint32_t prim = optixGetPrimitiveIndex();
@@ -2943,6 +3334,7 @@ template <bool kGraphs> __device__ __forceinline__ void hitCurves()
     hit->sphere = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     hit->distance = optixGetRayTmax();
     hit->materialId = d.materialId;
+    hit->blendScale = 1.0f;
     hit->instance = optixGetInstanceId();
     hit->found = 1;
     if (kGraphs || (optixGetPayload_2() & kObjectData))
@@ -2956,8 +3348,9 @@ template <bool kGraphs> __device__ __forceinline__ void hitCurves()
     hit->geom = &d;
     }
     if (kGraphs)
-        runHitGraphs(hit, d);
+        runHitGraphs<kStores>(hit, d);
 }
 
 extern "C" __global__ void __closesthit__curves() { hitCurves<false>(); }
 extern "C" __global__ void __closesthit__curvesGraphs() { hitCurves<true>(); }
+extern "C" __global__ void __closesthit__curvesStores() { hitCurves<true, true>(); }

@@ -51,11 +51,11 @@ int ShaderCompiler::visit(int index, int context, int depth)
         if (in.node < 0)
             continue;
         int childContext = context;
-        if ((n.op == OpTriPlanar && j < 3) || (n.op == OpMatCap && j == 0))
+        if ((n.op == OpTriPlanar && j < 3) || (n.op == OpMatCap && j == 0) || (n.op == OpUvProjection && j == 0))
         {
             // Tri-planar: the image for each axis is read with that axis's projected coordinates;
-            // matcap: with coordinates from the surface direction.
-            contexts_.push_back({n.op == OpMatCap ? 4 : int(j) + 1, &n});
+            // matcap: with coordinates from the surface direction; UV Projection: with its projection's.
+            contexts_.push_back({n.op == OpMatCap ? 4 : n.op == OpUvProjection ? 5 : int(j) + 1, &n});
             childContext = int(contexts_.size());
         }
         v.inputs[j] = visit(in.node, childContext, depth + 1);
@@ -190,8 +190,16 @@ void ShaderCompiler::compile(const TextureRef& ref, bool isColor, GpuTexRef& gpu
                 const UvContext& c = contexts_[v.context - 1];
                 set.i[0] = c.axis;
                 set.i[1] = c.node->i[1];
-                for (int q = 0; q < 9; ++q)
-                    set.f[q] = c.node->f[2 + q];
+                if (c.axis == 5)
+                {
+                    // UV Projection: all its settings; the projection kind in i2.
+                    set.i[2] = c.node->i[0];
+                    for (uint32_t q = 0; q < kNodeFloats; ++q)
+                        set.f[q] = c.node->f[q];
+                }
+                else
+                    for (int q = 0; q < 9; ++q)
+                        set.f[q] = c.node->f[2 + q];
             }
             program.push_back(set);
             context = v.context;

@@ -160,7 +160,9 @@ __global__ void kIdsWhole(float4* out, int w, int h)
 }
 
 // Normals (xyz, unit) and depth (w) from the always-rendered normal buffer.
-__global__ void kGuides(const float4* nsum, const float4* counts, float4* out, int w, int h)
+// The depth is the average over the samples that hit something (not over all of them: at an object's edge
+// against the background that read as "very near", a dark outline in the Depth layer).
+__global__ void kGuides(const float4* nsum, const float4* counts, const float4* cover, float4* out, int w, int h)
 {
     BV_PIXEL
     const float c = counts[i].w;
@@ -169,7 +171,8 @@ __global__ void kGuides(const float4* nsum, const float4* counts, float4* out, i
     float3 n = make_float3(v.x * inv, v.y * inv, v.z * inv);
     const float l = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
     n = l > 0.0f ? make_float3(n.x / l, n.y / l, n.z / l) : make_float3(0, 0, 0);
-    out[i] = make_float4(n.x, n.y, n.z, v.w * inv);
+    const float hits = cover ? fminf(cover[i].w, c) : c;
+    out[i] = make_float4(n.x, n.y, n.z, hits > 0.01f * c ? v.w / hits : v.w * inv);
 }
 
 // Edge-aware blur, one round of the "a-trous" filter (5x5 B3 spline, taps `step` apart): neighbours
@@ -273,6 +276,7 @@ constexpr int kMaxPassIds = 64;
 struct PassFx
 {
     float blur, depthBlur, distanceBlur, chroma, dispersion, bendBlur, bumpFollow;
+    bool pureBump; // the relief map is bumps only (smooth normals were there): no ring average needed
     float power; // the layer was raised to this before blurring (highlights kept): undone after sampling
     bool weighted; // the layer is colour x weight with the weight in .w (hold strength): divided after sampling
     float medianDepth, medianDist;
@@ -376,12 +380,148 @@ __global__ void kRelief(const float4* guide, float4* out, float3 right, float3 u
     out[i] = make_float4(b, 0.0f, 0.0f, guide[i].w > 0.0f ? 1.0f : 0.0f);
 }
 
+// The same from the bumps alone: the bulge of the bumped normals minus the bulge of the normals without
+// bump maps (the Normals (No Bump) pass), each only between pixels of the same object. The mesh's own
+// bevels, curves and the edges between objects (decals on a surface) cancel out.
+__device__ float3 unitDir(float4 v)
+{
+    const float l = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    return l > 0.0f ? make_float3(v.x / l, v.y / l, v.z / l) : make_float3(0.0f, 0.0f, 0.0f);
+}
+
+__device__ float bumpBulge(const float4* guide, const float4* smooth, const float4* ids, int x, int y, int r, float3 right,
+                           float3 up, int w, int h)
+{
+    const int c = y * w + x;
+    const float4 g0 = guide[c];
+    const int xs[4] = {min(x + r, w - 1), max(x - r, 0), x, x};
+    const int ys[4] = {y, y, max(y - r, 0), min(y + r, h - 1)};
+    float vb[4], vs[4];
+    bool ok[4];
+    for (int k = 0; k < 4; ++k)
+    {
+        const int q = ys[k] * w + xs[k];
+        const float4 g = guide[q];
+        ok[k] = g.w > 0.0f && fabsf(g.w - g0.w) <= 0.05f * g0.w && (!ids || fabsf(ids[q].x - ids[c].x) < 0.25f);
+        const float3 nb = make_float3(g.x, g.y, g.z);
+        float3 ns = unitDir(smooth[q]);
+        if (ns.x * nb.x + ns.y * nb.y + ns.z * nb.z < 0.0f)
+            ns = make_float3(-ns.x, -ns.y, -ns.z); // (faced like the bumped guide)
+        const float3 axis = k < 2 ? right : up;
+        vb[k] = nb.x * axis.x + nb.y * axis.y + nb.z * axis.z;
+        vs[k] = ns.x * axis.x + ns.y * axis.y + ns.z * axis.z;
+    }
+    const float bx = ok[0] && ok[1] ? (vb[0] - vb[1]) - (vs[0] - vs[1]) : 0.0f;
+    const float by = ok[2] && ok[3] ? (vb[2] - vb[3]) - (vs[2] - vs[3]) : 0.0f;
+    return 0.5f * (bx + by);
+}
+
+__global__ void kBumpRelief(const float4* guide, const float4* smooth, const float4* ids, float4* out, float3 right,
+                            float3 up, int w, int h)
+{
+    BV_PIXEL
+    if (guide[i].w <= 0.0f)
+    {
+        out[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    const float b = bumpBulge(guide, smooth, ids, x, y, 1, right, up, w, h) + bumpBulge(guide, smooth, ids, x, y, 4, right, up, w, h);
+    out[i] = make_float4(b, 0.0f, 0.0f, 1.0f);
+}
+
+// Spread: a soft "grow" of the highlights. Only light that stands out above its surroundings spreads
+// (the pass minus its local average at the spread's size: a mirror reflecting an even sky doesn't wash
+// out, a hot spot does). Each pixel takes the brightest of its neighbours' highlights, each dimmed by a
+// bell over the distance (sigma px), so the light pushes outward at full strength and the source stays
+// as it was. Done across, then down (the bell is the product of the two). edge: only from the same object.
+__device__ __forceinline__ float lumOf(float4 v) { return 0.2126f * v.x + 0.7152f * v.y + 0.0722f * v.z; }
+
+// The local average (a bell blur across or down; same object only when edge).
+__global__ void kBellLine(const float4* src, float4* dst, const float4* ids, float sigma, bool edge, bool across, int w,
+                          int h)
+{
+    BV_PIXEL
+    const int reach = min(int(ceilf(2.5f * sigma)), 160);
+    const float idc = ids ? ids[i].x : 0.0f;
+    const float k = -0.5f / (sigma * sigma);
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float wsum = 0.0f;
+    for (int d = -reach; d <= reach; ++d)
+    {
+        const int qx = across ? x + d : x, qy = across ? y : y + d;
+        if (qx < 0 || qy < 0 || qx >= w || qy >= h)
+            continue;
+        const int q = qy * w + qx;
+        if (edge && ids && fabsf(ids[q].x - idc) > 0.25f)
+            continue;
+        const float g = __expf(k * float(d * d));
+        const float4 v = src[q];
+        sum = make_float4(sum.x + v.x * g, sum.y + v.y * g, sum.z + v.z * g, 0.0f);
+        wsum += g;
+    }
+    const float inv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+    dst[i] = make_float4(sum.x * inv, sum.y * inv, sum.z * inv, src[i].w);
+}
+
+__device__ __forceinline__ float4 standsOut(float4 v, float4 mean)
+{
+    return make_float4(fmaxf(v.x - mean.x, 0.0f), fmaxf(v.y - mean.y, 0.0f), fmaxf(v.z - mean.z, 0.0f), 0.0f);
+}
+
+// The spread runs on brightness squeezed into 0..1 (x / (1 + x)) and is expanded back after: a sun glint
+// hundreds of times white then spreads as far as a plain highlight, not over the whole picture.
+__device__ __forceinline__ float4 squeeze(float4 v)
+{
+    return make_float4(v.x / (1.0f + v.x), v.y / (1.0f + v.y), v.z / (1.0f + v.z), 0.0f);
+}
+__device__ __forceinline__ float unsqueeze(float c) { return c / fmaxf(1.0f - c, 1e-4f); }
+
+// across: from the layer and its local average; down: from the across result, and writes what the spread
+// adds over this pixel's own highlight (the light to add).
+__global__ void kSpread(const float4* src, const float4* mean, const float4* layer, float4* dst, const float4* ids,
+                        float sigma, bool edge, bool across, int w, int h)
+{
+    BV_PIXEL
+    const int reach = min(int(ceilf(2.5f * sigma)), 160);
+    const float idc = ids ? ids[i].x : 0.0f;
+    auto value = [&](int q) { return across ? squeeze(standsOut(src[q], mean[q])) : src[q]; };
+    float4 best = value(i);
+    float bestL = lumOf(best);
+    const float k = -0.5f / (sigma * sigma);
+    for (int d = -reach; d <= reach; ++d)
+    {
+        if (d == 0)
+            continue;
+        const int qx = across ? x + d : x, qy = across ? y : y + d;
+        if (qx < 0 || qy < 0 || qx >= w || qy >= h)
+            continue;
+        const int q = qy * w + qx;
+        if (edge && ids && fabsf(ids[q].x - idc) > 0.25f)
+            continue;
+        const float g = __expf(k * float(d * d));
+        const float4 v = value(q);
+        const float l = lumOf(v) * g;
+        if (l > bestL)
+        {
+            bestL = l;
+            best = make_float4(v.x * g, v.y * g, v.z * g, 0.0f);
+        }
+    }
+    if (!across)
+    {
+        const float4 own = standsOut(layer[i], mean[i]);
+        best = make_float4(fmaxf(unsqueeze(best.x) - own.x, 0.0f), fmaxf(unsqueeze(best.y) - own.y, 0.0f),
+                           fmaxf(unsqueeze(best.z) - own.z, 0.0f), 0.0f);
+    }
+    dst[i] = best;
+}
+
 // One pass as a comp layer: blurred (by depth, by ray distance, along the refraction's bend;
 // edge-aware or not), red / blue split (lens chroma, and dispersion by how deep the light went),
 // shaped by the surface's relief, blended in.
 __global__ void kComposite(float4* img, const float4* original, Mip layer, Stack edge, const float4* guide,
                            const float4* ids, const float4* allIds, const float4* dist, const float4* vec, const float4* relief,
-                           PassFx f, int w, int h)
+                           const float4* spread, PassFx f, int w, int h)
 {
     BV_PIXEL
     // The pixel's two objects and how much of it each covers; for a group's pass, only the part
@@ -454,27 +594,6 @@ __global__ void kComposite(float4* img, const float4* original, Mip layer, Stack
         if (sameB)
             l.z = passLight(layer, edge, f, allIds, id, x + off.x, y + off.y, sigma, bend, w, h).z;
     }
-    if (relief && f.bumpFollow > 0.0f && relief[i].w > 0.0f)
-    {
-        // The bulge here against the average around it (two rings of taps on the same object), so the
-        // plain curve of a tube or ball changes nothing: only bumps and features of the mesh do.
-        float sum = relief[i].x, count = 1.0f;
-        for (int k = 0; k < 16; ++k)
-        {
-            const float a = 0.3927f * k + 0.37f, rad = k & 1 ? 26.0f : 11.0f;
-            const int qx = x + int(cosf(a) * rad), qy = y + int(sinf(a) * rad);
-            if (qx < 0 || qy < 0 || qx >= w || qy >= h)
-                continue;
-            const float4 q = relief[qy * w + qx];
-            if (q.w <= 0.0f || (allIds && fabsf(allIds[qy * w + qx].x - id) > 0.25f))
-                continue;
-            sum += q.x;
-            count += 1.0f;
-        }
-        const float b = relief[i].x - sum / count;
-        const float k = fminf(fmaxf(1.0f + f.bumpFollow * 6.0f * b, 0.0f), 3.0f);
-        l = make_float4(l.x * k, l.y * k, l.z * k, l.w);
-    }
     // An edge pixel is part a second object: that part gets the second object's blurred light, read
     // from the nearest pixel that is mostly that object. (Without this the edge pixel took the main
     // object's blur whole: stair steps along every outline.)
@@ -522,6 +641,47 @@ __global__ void kComposite(float4* img, const float4* original, Mip layer, Stack
         l = l * (1.0f - mix) + composite * mix;
         strength = fminf(both / fmaxf(objects.y + objects.w, 1e-6f), 1.0f);
     }
+    // Follow Bumps: brighter on the tops of the bumps, darker in the hollows.
+    bool haveBump = false;
+    float b = 0.0f;
+    if (relief && f.bumpFollow > 0.0f && relief[i].w > 0.0f)
+    {
+        haveBump = true;
+        b = relief[i].x;
+        if (!f.pureBump)
+        {
+            // (No smooth normals: the bulge here against the average around it, two rings of taps on the
+            // same object, so the plain curve of a tube or ball changes nothing.)
+            float sum = relief[i].x, count = 1.0f;
+            for (int k = 0; k < 16; ++k)
+            {
+                const float a = 0.3927f * k + 0.37f, rad = k & 1 ? 26.0f : 11.0f;
+                const int qx = x + int(cosf(a) * rad), qy = y + int(sinf(a) * rad);
+                if (qx < 0 || qy < 0 || qx >= w || qy >= h)
+                    continue;
+                const float4 q = relief[qy * w + qx];
+                if (q.w <= 0.0f || (allIds && fabsf(allIds[qy * w + qx].x - id) > 0.25f))
+                    continue;
+                sum += q.x;
+                count += 1.0f;
+            }
+            b = relief[i].x - sum / count;
+        }
+    }
+    // Spread: what the grown highlights add here, kept off the hollows of the bumps when Follow Bumps is on.
+    float4 extra = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (spread)
+    {
+        const float4 s = spread[i];
+        const float keep = haveBump ? fminf(fmaxf(1.0f + f.bumpFollow * 6.0f * b, 0.0f), 1.0f) : 1.0f;
+        extra = make_float4(s.x * keep, s.y * keep, s.z * keep, 0.0f);
+    }
+    if (haveBump)
+    {
+        const float k = fminf(fmaxf(1.0f + f.bumpFollow * 6.0f * b, 0.0f), 3.0f);
+        l = make_float4(l.x * k, l.y * k, l.z * k, l.w);
+    }
+    l = make_float4(l.x + extra.x, l.y + extra.y, l.z + extra.z, l.w);
     const int mode = f.mode;
     const float amount = f.amount;
     const bool light = f.light;
@@ -536,6 +696,46 @@ __global__ void kComposite(float4* img, const float4* original, Mip layer, Stack
     r.y = o.y + (res[1] - o.y) * strength;
     r.z = o.z + (res[2] - o.z) * strength;
     img[i] = r;
+}
+
+__global__ void kAddInto(float4* dst, const float4* add, int w, int h)
+{
+    BV_PIXEL
+    const float4 a = add[i], d = dst[i];
+    dst[i] = make_float4(d.x + a.x, d.y + a.y, d.z + a.z, d.w);
+}
+
+// "Bump Only" view: what Follow Bumps multiplies a pass by at strength 1, halved: grey 0.5 = flat,
+// brighter = bump tops, black = hollows the light is cut out of. Background black.
+__global__ void kReliefView(const float4* relief, const float4* ids, float4* out, bool ring, int w, int h)
+{
+    BV_PIXEL
+    if (relief[i].w <= 0.0f)
+    {
+        out[i] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+    float b = relief[i].x;
+    if (ring)
+    {
+        const float id = ids ? ids[i].x : 0.0f;
+        float sum = b, count = 1.0f;
+        for (int k = 0; k < 16; ++k)
+        {
+            const float a = 0.3927f * k + 0.37f, rad = k & 1 ? 26.0f : 11.0f;
+            const int qx = x + int(cosf(a) * rad), qy = y + int(sinf(a) * rad);
+            if (qx < 0 || qy < 0 || qx >= w || qy >= h)
+                continue;
+            const float4 q = relief[qy * w + qx];
+            if (q.w <= 0.0f || (ids && fabsf(ids[qy * w + qx].x - id) > 0.25f))
+                continue;
+            sum += q.x;
+            count += 1.0f;
+        }
+        b -= sum / count;
+    }
+    const float v = 0.5f * fminf(fmaxf(1.0f + 6.0f * b, 0.0f), 2.0f);
+    out[i] = make_float4(v, v, v, 1.0f);
 }
 
 __global__ void kScale(float4* img, float3 k, int w, int h)
@@ -744,6 +944,25 @@ __global__ void kGrade(const float4* src, float4* dst, GradeParams g, int w, int
     dst[i] = make_float4(v[0], v[1], v[2], c.w);
 }
 
+// The Depth pass as a layer: 0 at `nearCm`, 1 at `farCm` and beyond (the background too), x tint.
+__global__ void kDepthLayer(const float4* guide, const float4* counts, const float4* cover, float4* out, float nearCm,
+                            float farCm, bool invert, bool envBlack, float3 tint, int w, int h)
+{
+    BV_PIXEL
+    const float d = guide[i].w;
+    float t = d > 0.0f ? fminf(fmaxf((d - nearCm) / fmaxf(farCm - nearCm, 1e-6f), 0.0f), 1.0f) : 1.0f;
+    if (invert)
+        t = 1.0f - t;
+    // The background: far (white, or black when inverted), or black when asked. A pixel partly on an object
+    // is that share of the object's value and the rest background.
+    const float bg = (invert || envBlack) ? 0.0f : 1.0f;
+    float share = d > 0.0f ? 1.0f : 0.0f;
+    if (cover && counts && counts[i].w > 0.0f && d > 0.0f)
+        share = fminf(fmaxf(cover[i].w / counts[i].w, 0.0f), 1.0f);
+    t = share * t + (1.0f - share) * bg;
+    out[i] = make_float4(t * tint.x, t * tint.y, t * tint.z, 1.0f);
+}
+
 int blendIndex(PostBlend b)
 {
     switch (b)
@@ -835,7 +1054,7 @@ std::vector<float> curveLut(const std::vector<float>& pts)
 
 struct PostFxGpu::Impl
 {
-    Buf img, tmp, tmp2, original, layer, source, guide, ids, dist, motion, vec, relief;
+    Buf img, tmp, tmp2, original, layer, source, guide, ids, dist, motion, vec, relief, smooth, spread, spreadTmp, spreadMean;
     Buf levels[kMaxLevels], blurTmp, edgeBufs[9];
     float* curve = nullptr;
     std::vector<float> curveKey;
@@ -934,12 +1153,34 @@ void PostFxGpu::run(const PostFxSettings& s, const PostGpuInputs& in, float4* ou
     // Guides that come with every render: normals (xyz) and depth (w); depth's median.
     float4* guide = m.guide.need(n);
     if (in.normals)
-        kGuides<<<grid, block, 0, st>>>(in.normals, in.counts, guide, w, h);
+        kGuides<<<grid, block, 0, st>>>(in.normals, in.counts, in.cover, guide, w, h);
     else
         check(cudaMemsetAsync(guide, 0, n * sizeof(float4), st), "guide");
-    bool usesDepth = s.dof.on;
+    // One pass alone with its own settings (the eye buttons): on black, added plainly, nothing else.
+    const bool solo = !s.solo.empty();
+    std::vector<PostPass> soloPasses;
+    if (solo)
+    {
+        bool whole = false;
+        for (const PostPass& p : s.passes)
+            if (p.key == s.solo && p.on)
+            {
+                soloPasses.push_back(p);
+                whole = whole || p.group == 0;
+            }
+        if (!whole)
+        {
+            PostPass plain; // (switched off, or no line of its own: the pass as rendered)
+            plain.key = s.solo;
+            soloPasses.insert(soloPasses.begin(), plain);
+        }
+        kScale<<<grid, block, 0, st>>>(img, make_float3(0, 0, 0), w, h); // (keeps the alpha)
+    }
+    const std::vector<PostPass>& passes = solo ? soloPasses : s.passes;
+    auto active = [&](const PostPass& q) { return solo ? true : passAdjusted(q); };
+    bool usesDepth = s.dof.on || solo;
     for (const PostPass& p : s.passes)
-        usesDepth = usesDepth || (passAdjusted(p) && p.depthBlur > 0.0f);
+        usesDepth = usesDepth || (passAdjusted(p) && (p.depthBlur > 0.0f || p.key == "depth"));
     const float medianDepth = usesDepth && in.normals ? m.median(guide, w, h, 3, 100.0f, st) : 100.0f;
     // The object ID pass, when rendered (edge-aware blurs stop at other objects).
     float4* ids = nullptr;
@@ -955,12 +1196,32 @@ void PostFxGpu::run(const PostFxSettings& s, const PostGpuInputs& in, float4* ou
         kIdsWhole<<<grid, block, 0, st>>>(ids, w, h);
     }
 
-    // 1. Passes as comp layers.
-    for (size_t pi = 0; pi < s.passes.size(); ++pi)
+    // The "Bump Only" view (temporary look-at): the relief Follow Bumps reads, as grey.
+    if (s.solo == "bump_relief")
     {
-        const PostPass& p = s.passes[pi];
+        float4* relief = m.relief.need(n);
+        bool ring = true;
+        if (const PostGpuInputs::Pass* sp = pass("normals_smooth"))
+        {
+            float4* smooth = m.smooth.need(n);
+            check(cudaMemcpyAsync(smooth, sp->sums, n * sizeof(float4), cudaMemcpyDeviceToDevice, st), "smooth normals");
+            kBumpRelief<<<grid, block, 0, st>>>(guide, smooth, ids, relief, in.camRight, in.camUp, w, h);
+            ring = false;
+        }
+        else
+            kRelief<<<grid, block, 0, st>>>(guide, relief, in.camRight, in.camUp, w, h);
+        kReliefView<<<grid, block, 0, st>>>(relief, ids, out, ring, w, h);
+        check(cudaGetLastError(), "kernel launch");
+        return;
+    }
+
+    // 1. Passes as comp layers.
+    for (size_t pi = 0; pi < passes.size(); ++pi)
+    {
+        const PostPass& p = passes[pi];
         const PostGpuInputs::Pass* src = pass(p.key);
-        if (!passAdjusted(p) || !src)
+        const bool depthLayer = p.key == "depth" && in.normals;
+        if (!active(p) || (!src && !depthLayer))
             continue;
         // Groups: a group's pass changes only its objects; the whole-image pass (and later groups)
         // leave those objects alone, so nothing is changed twice.
@@ -977,8 +1238,8 @@ void PostFxGpu::run(const PostFxSettings& s, const PostGpuInputs& in, float4* ou
                 list = *own;
             for (size_t qi = 0; qi < pi; ++qi)
             {
-                const PostPass& q = s.passes[qi];
-                if (q.group != 0 && q.key == p.key && passAdjusted(q))
+                const PostPass& q = passes[qi];
+                if (q.group != 0 && q.key == p.key && active(q))
                     if (const std::vector<float>* taken = idsOf(q))
                         for (float t : *taken)
                             list.erase(std::remove(list.begin(), list.end(), t), list.end());
@@ -989,8 +1250,8 @@ void PostFxGpu::run(const PostFxSettings& s, const PostGpuInputs& in, float4* ou
         else if (ids)
         {
             exclude = true;
-            for (const PostPass& q : s.passes)
-                if (q.group != 0 && q.key == p.key && passAdjusted(q))
+            for (const PostPass& q : passes)
+                if (q.group != 0 && q.key == p.key && active(q))
                     if (const std::vector<float>* taken = idsOf(q))
                         for (float t : *taken)
                             if (std::find(list.begin(), list.end(), t) == list.end())
@@ -1000,9 +1261,19 @@ void PostFxGpu::run(const PostFxSettings& s, const PostGpuInputs& in, float4* ou
             list.resize(size_t(kMaxPassIds));
         float4* original = m.original.need(n);
         float4* layer = m.layer.need(n);
-        kLoad<<<grid, block, 0, st>>>(src->sums, in.counts, src->single, make_float3(1, 1, 1), original, w, h);
-        kLoad<<<grid, block, 0, st>>>(src->sums, in.counts, src->single, make_float3(p.tint[0], p.tint[1], p.tint[2]), layer, w,
-                                      h);
+        if (depthLayer)
+        {
+            const float farCm = p.depthFar > p.depthNear ? p.depthFar : std::max(2.0f * medianDepth, p.depthNear + 1.0f);
+            kDepthLayer<<<grid, block, 0, st>>>(guide, in.counts, in.cover, layer, p.depthNear, farCm, p.invert, p.envBlack,
+                                                make_float3(p.tint[0], p.tint[1], p.tint[2]), w, h);
+            check(cudaMemsetAsync(original, 0, n * sizeof(float4), st), "depth layer");
+        }
+        else
+        {
+            kLoad<<<grid, block, 0, st>>>(src->sums, in.counts, src->single, make_float3(1, 1, 1), original, w, h);
+            kLoad<<<grid, block, 0, st>>>(src->sums, in.counts, src->single, make_float3(p.tint[0], p.tint[1], p.tint[2]), layer,
+                                          w, h);
+        }
         if (p.key == "sss_scatter") // signed sums; the pass is what's above zero
         {
             kClampPositive<<<grid, block, 0, st>>>(original, w, h);
@@ -1041,12 +1312,27 @@ void PostFxGpu::run(const PostFxSettings& s, const PostGpuInputs& in, float4* ou
         f.bumpFollow = in.normals ? p.bumpFollow : 0.0f;
         f.medianDepth = medianDepth;
         f.medianDist = medianDist;
-        f.mode = blendIndex(p.blend);
+        f.mode = solo ? int(BAdd) : blendIndex(p.blend);
         f.amount = p.amount;
-        f.light = isLightPass(p.key);
+        f.light = !solo && isLightPass(p.key);
         f.edge = p.edgeAware && maxSigma > 0.3f;
         f.camRight = in.camRight;
         f.camUp = in.camUp;
+        float4* spreadOut = nullptr;
+        if (p.spread > 0.0f)
+        {
+            spreadOut = m.spread.need(n);
+            float4* across = m.spreadTmp.need(n);
+            float4* mean = m.spreadMean.need(n);
+            const float sg = 0.5f * fminf(p.spread, 128.0f);
+            kBellLine<<<grid, block, 0, st>>>(layer, across, ids, sg, p.edgeAware, true, w, h);
+            kBellLine<<<grid, block, 0, st>>>(across, mean, ids, sg, p.edgeAware, false, w, h);
+            kSpread<<<grid, block, 0, st>>>(layer, mean, layer, across, ids, sg, p.edgeAware, true, w, h);
+            kSpread<<<grid, block, 0, st>>>(across, mean, layer, spreadOut, ids, sg, p.edgeAware, false, w, h);
+            // Order: spread first, then the blur, then Follow Bumps (on everything, the spread included).
+            kAddInto<<<grid, block, 0, st>>>(layer, spreadOut, w, h);
+            spreadOut = nullptr;
+        }
         f.power = p.highlights > 0.0f && maxSigma > 0.3f ? 1.0f + fminf(p.highlights, 8.0f) : 1.0f;
         if (f.power != 1.0f)
             kPower<<<grid, block, 0, st>>>(layer, f.power, w, h);
@@ -1074,10 +1360,25 @@ void PostFxGpu::run(const PostFxSettings& s, const PostGpuInputs& in, float4* ou
         if (f.bumpFollow > 0.0f)
         {
             relief = m.relief.need(n);
-            kRelief<<<grid, block, 0, st>>>(guide, relief, in.camRight, in.camUp, w, h);
+            if (const PostGpuInputs::Pass* sp = pass("normals_smooth"))
+            {
+                float4* smooth = m.smooth.need(n);
+                check(cudaMemcpyAsync(smooth, sp->sums, n * sizeof(float4), cudaMemcpyDeviceToDevice, st), "smooth normals");
+                kBumpRelief<<<grid, block, 0, st>>>(guide, smooth, ids, relief, in.camRight, in.camUp, w, h);
+                f.pureBump = true;
+            }
+            else
+                kRelief<<<grid, block, 0, st>>>(guide, relief, in.camRight, in.camUp, w, h);
         }
         kComposite<<<grid, block, 0, st>>>(img, original, mip, edge, guide, p.edgeAware ? ids : nullptr, ids, dist, vec, relief,
-                                           f, w, h);
+                                           spreadOut, f, w, h);
+    }
+
+    if (solo)
+    {
+        check(cudaMemcpyAsync(out, img, n * sizeof(float4), cudaMemcpyDeviceToDevice, st), "solo");
+        check(cudaGetLastError(), "kernel launch");
+        return;
     }
 
     // 2. Exposure and white balance (before the effects, so thresholds see the graded light).

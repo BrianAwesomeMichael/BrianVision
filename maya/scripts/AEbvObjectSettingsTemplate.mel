@@ -19,8 +19,13 @@ global proc AEbvObjectSettingsTemplate(string $nodeName)
     editorTemplate -beginLayout "Motion" -collapse true;
         bvAEAdd("motionOverride motionVectorsEnable motionVectorScale motionBlurDeformationEnable");
     editorTemplate -endLayout;
+    editorTemplate -beginLayout "Curves" -collapse true;
+        editorTemplate -callCustom "bvAENote \"NURBS curves in this set (or under a group in it) render as a round tube (Thick) or a flat strip turned to the camera (Ribbon), Width = the radius in cm, as Redshift's. Material: Curve Material (plug a material's message in, as Redshift's Curve Set), else the curve's shading group. A hair material makes hair strands instead of a mesh.\"" "bvAENoteReplace";
+        bvAEAdd("curveOverride curveRender mode width sampleRate curveSides curveCaps shader");
+    editorTemplate -endLayout;
     editorTemplate -beginLayout "Particle Instancing" -collapse true;
-        bvAEAdd("instanceOverride particleInstanceMode particleRadiusScale");
+        editorTemplate -callCustom "bvAENote \"Point clouds in this set (Alembic points, abcPointsShape) render as spheres, points, or copies of the Instance Objects (each point's objectIndex picks one; position, rotation and scale from the points). Material: the Material slot in Curves. Connect objects with: connectAttr obj.message set.instanceObjects -nextAvailable\"" "bvAENoteReplace";
+        bvAEAdd("instanceOverride particleInstanceMode particleRadius particleRadiusScale instanceObjects");
     editorTemplate -endLayout;
     editorTemplate -suppress "dagSetMembers";
     editorTemplate -suppress "dnSetMembers";

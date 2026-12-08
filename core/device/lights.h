@@ -50,6 +50,153 @@ __device__ __forceinline__ float spotFactor(const GpuLight& l, float3 dirFromLig
     return t * t * (3.0f - 2.0f * t);
 }
 
+// --- choosing which light to sample ----------------------------------------------------------
+// One light is sampled per shading point. Chosen evenly, a dim fill light gets as many samples as the key
+// light, and the picture is much noisier than it need be. With LaunchParams::lightPick the choice follows
+// what each light is expected to give at the point if nothing is in the way (GpuLight::pick x distance /
+// facing), mixed with an even choice (kPickEven) so that a light the guess gets wrong is still sampled.
+// Bounce rays that find a light weigh it with the same chance (lightPickPdf), so nothing is counted twice.
+#define kPickEven 0.15f
+
+__device__ __forceinline__ float lightPickWeight(const GpuLight& l, float3 x)
+{
+    if (l.type == LightPoint)
+    {
+        const float3 d = x - l.position;
+        const float d2 = fmaxf(dot(d, d), l.radius * l.radius + 1e-8f);
+        float w = l.pick;
+        if (l.decay == 0u)
+            w /= d2;
+        else if (l.decay == 2u)
+        {
+            const float dist = sqrtf(d2);
+            w *= l.falloffStop > l.falloffStart
+                     ? fminf(fmaxf((l.falloffStop - dist) / (l.falloffStop - l.falloffStart), 0.0f), 1.0f)
+                     : (dist <= l.falloffStart ? 1.0f : 0.0f);
+        }
+        if (l.cosOuter >= -1.0f && dot(d, l.direction) <= l.cosOuter * sqrtf(d2) && l.radius <= 0.0f)
+            w = 0.0f; // outside a spot's cone
+        return w;
+    }
+    if (l.type == LightRect || l.type == LightDisk)
+    {
+        const float3 d = x - l.position;
+        const float d2 = dot(d, d);
+        float facing = dot(d, l.direction) / sqrtf(fmaxf(d2, 1e-12f));
+        if (l.twoSided)
+            facing = fabsf(facing);
+        // (Close to a big light its centre says little about how it faces the point: never below a quarter.)
+        if (facing <= 0.0f && d2 > l.area)
+            return 0.0f; // well behind a one-sided light
+        return l.pick * fmaxf(facing, 0.25f) / fmaxf(d2, 0.25f * l.area);
+    }
+    return l.pick; // directional, dome: the same everywhere
+}
+
+// Learned choice (`learned` = a screen tile's running sums of what sampling each light returned there, or null):
+// the guess above cannot know what is in the way. Inside a cavity most lights are blocked, and the samples sent
+// to them are wasted. So the first surface of a path chooses mostly by what each light has actually given at
+// that part of the picture so far, mixed (kPickLearnMix) with the guess so that nothing is ever left out.
+#define kPickLearnMix 0.25f
+
+// The chance that light `li` is the one chosen at x.
+__device__ inline float lightPickPdf(float3 x, uint32_t li, const float* learned = nullptr)
+{
+    const float even = 1.0f / float(params.lightCount);
+    if (!params.lightPick)
+        return even;
+    float total = 0.0f, mine = 0.0f;
+    for (uint32_t i = 0; i < params.lightCount; ++i)
+    {
+        const float w = lightPickWeight(params.lights[i], x);
+        total += w;
+        if (i == li)
+            mine = w;
+    }
+    const float guess = total > 0.0f ? (1.0f - kPickEven) * mine / total + kPickEven * even : even;
+    if (!learned)
+        return guess;
+    float seen = 0.0f;
+    for (uint32_t i = 0; i < params.lightCount; ++i)
+        seen += learned[i];
+    return seen > 0.0f ? (1.0f - kPickLearnMix) * learned[li] / seen + kPickLearnMix * guess : guess;
+}
+
+__device__ inline uint32_t pickLight(float3 x, float u, float& pdf);
+
+// The same with a tile's learned sums (null: the guess alone).
+__device__ inline uint32_t pickLight(float3 x, float u, float& pdf, const float* learned)
+{
+    const uint32_t n = params.lightCount;
+    if (learned && params.lightPick)
+    {
+        float seen = 0.0f;
+        for (uint32_t i = 0; i < n; ++i)
+            seen += learned[i];
+        if (seen > 0.0f)
+        {
+            uint32_t index = n - 1;
+            if (u >= kPickLearnMix)
+            {
+                const float target = (u - kPickLearnMix) / (1.0f - kPickLearnMix) * seen;
+                float run = 0.0f;
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    run += learned[i];
+                    if (target < run)
+                    {
+                        index = i;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                float guessPdf;
+                index = pickLight(x, u / kPickLearnMix, guessPdf); // the guess takes this share
+            }
+            pdf = lightPickPdf(x, index, learned);
+            return index;
+        }
+    }
+    return pickLight(x, u, pdf);
+}
+
+// Chooses the light to sample at x with the random number u; pdf = the chance of that choice.
+__device__ inline uint32_t pickLight(float3 x, float u, float& pdf)
+{
+    const uint32_t n = params.lightCount;
+    const float even = 1.0f / float(n);
+    pdf = even;
+    if (!params.lightPick)
+        return min(uint32_t(u * n), n - 1);
+    float total = 0.0f;
+    for (uint32_t i = 0; i < n; ++i)
+        total += lightPickWeight(params.lights[i], x);
+    if (!(total > 0.0f))
+        return min(uint32_t(u * n), n - 1);
+    uint32_t index;
+    if (u < kPickEven)
+        index = min(uint32_t(u / kPickEven * n), n - 1);
+    else
+    {
+        const float target = (u - kPickEven) / (1.0f - kPickEven) * total;
+        float run = 0.0f;
+        index = n - 1;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            run += lightPickWeight(params.lights[i], x);
+            if (target < run)
+            {
+                index = i;
+                break;
+            }
+        }
+    }
+    pdf = (1.0f - kPickEven) * lightPickWeight(params.lights[index], x) / total + kPickEven * even;
+    return index;
+}
+
 // --- dome --------------------------------------------------------------------------------
 
 __device__ __forceinline__ float2 domeUv(const GpuLight& l, float3 dir)
@@ -209,7 +356,15 @@ __device__ inline bool sampleLight(const GpuLight& l, float3 x, float u1, float 
             const float d = sqrtf(d2);
             s.wi = toC * (1.0f / d);
             s.distance = d;
-            s.radiance = l.radiance * (spotFactor(l, -s.wi) / d2);
+            // Fade with distance: real light (1 / d^2), none (as at 1 cm), or linear between two distances.
+            float fade = 1.0f / d2;
+            if (l.decay == 1u)
+                fade = 1.0f;
+            else if (l.decay == 2u)
+                fade = l.falloffStop > l.falloffStart
+                           ? fminf(fmaxf((l.falloffStop - d) / (l.falloffStop - l.falloffStart), 0.0f), 1.0f)
+                           : (d <= l.falloffStart ? 1.0f : 0.0f);
+            s.radiance = l.radiance * (spotFactor(l, -s.wi) * fade);
             s.pdf = 1.0f;
             s.delta = true;
             return d2 > 0.0f;

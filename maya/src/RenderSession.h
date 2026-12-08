@@ -34,9 +34,20 @@ public:
         None     // nothing: same scene, new settings (samples, region...)
     };
 
-    // Stops any render in progress, uploads what's asked (main thread) and starts rendering.
-    // Throws on GPU errors (and if a quick upload isn't possible: then do a Full one).
-    void start(const TranslatedScene& scene, Upload upload = Upload::Full);
+    // Stops any render in progress, uploads what's asked and starts rendering.
+    // A Full upload takes the scene (scene.scene is left empty) and sends it to the GPU on the render
+    // thread, so Maya stays usable meanwhile (preparing() is true until it is done; its warnings come
+    // from takeWarnings()). The quick uploads run here, on the main thread, and throw on GPU errors
+    // (and if a quick upload isn't possible: then do a Full one).
+    void start(TranslatedScene& scene, Upload upload = Upload::Full);
+    // True while a Full upload is being sent to the GPU: the renderer must be left alone.
+    bool preparing() const { return preparing_; }
+    // True while a finished render is being denoised (on the render thread, so Maya stays usable).
+    bool denoising() const { return denoising_; }
+    // Either: the renderer is busy on the render thread and must be left alone by the main thread.
+    bool busy() const { return preparing_ || denoising_; }
+    // The renderer's warnings from the last Full upload, once (main thread shows them).
+    std::vector<std::string> takeWarnings();
 
     // Renders again with the last settings (e.g. after the region changed). False if there's
     // nothing to render yet.
@@ -57,6 +68,8 @@ public:
     static constexpr uint32_t kBeauty = 0xffffffffu;
     static constexpr uint32_t kCryptoBase = 1000u; // + bv::CryptoType: a Cryptomatte preview
     void setAov(uint32_t aov);
+    // "Bump Only" view (temporary): with the Normals (No Bump) pass shown, draw what Follow Bumps reads instead.
+    void setReliefView(bool on);
     // Objects (by name) drawn tinted in the view (picking), or shown alone with the rest black.
     void setMarked(const std::vector<std::string>& names, bool alone);
     uint32_t aov() const { return aov_; }
@@ -131,6 +144,8 @@ private:
                           bool srgb, int view, std::vector<uint8_t>& bgra, const ViewLut* lut = nullptr);
     // Stores a new image; with a region, only the region replaces what was there (unless whole).
     void publish(std::vector<float>& rgba, uint32_t w, uint32_t h, bool denoised, bool whole = false);
+    // Denoises the finished render on the render thread (an AI denoiser takes seconds; Maya stays usable).
+    void denoiseInBackground(bool whole);
     // The current image of the chosen AOV (or the beauty) from the renderer.
     void fetchShown(bv::Renderer& renderer, std::vector<float>& rgba, uint32_t& w, uint32_t& h) const;
     const std::vector<float>& shown() const; // needs mutex_ held
@@ -138,15 +153,19 @@ private:
     std::thread worker_;
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> preparing_{false};
+    std::atomic<bool> denoising_{false};
+    std::shared_ptr<bv::Scene> pending_; // a Full upload waiting for the render thread
     std::atomic<bool> denoise_{false};
     std::atomic<uint32_t> aov_{kBeauty};
     std::atomic<uint32_t> samplesDone_{0};
     uint32_t samplesTotal_ = 0;
-    bool haveScene_ = false;
+    std::atomic<bool> haveScene_{false};
     bv::RenderSettings settings_;
     uint32_t region_[4] = {0, 0, 0, 0};
 
     mutable std::mutex mutex_; // guards everything below
+    std::vector<std::string> warnings_;
     std::vector<float> image_;    // linear RGBA, top row first
     std::vector<float> denoised_; // same, denoised (empty if not made)
     uint32_t width_ = 0, height_ = 0;
@@ -162,7 +181,10 @@ private:
     bv::PostFxSettings post_;
     uint64_t postVersion_ = 0;
     mutable std::vector<float> postImage_;
-    mutable uint64_t postFor_[2] = {~0ull, ~0ull};
+    mutable uint64_t postFor_[3] = {~0ull, ~0ull, ~0ull};
+    bool reliefView_ = false;
+    mutable bool reliefFx_ = false; // the shown image is the Bump Only view
+    mutable bool soloFx_ = false; // the shown pass is drawn by Post FX (alone, with its own settings)
     const std::vector<float>& displayed() const; // shown() with Post FX applied (needs mutex_)
 
     int view_ = 0; // 0 sRGB curve, 1 ACES 1.0 SDR (sRGB), 2 un-tone-mapped ACEScg -> sRGB, 3 raw

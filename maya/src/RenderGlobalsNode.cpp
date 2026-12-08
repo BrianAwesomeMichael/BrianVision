@@ -85,12 +85,21 @@ const AttrDef kAttrs[] = {
 
     // AOV
     {"aovGlobalEnableMode", "Mode", K::Enum, 1, 0, 0, 0, 1, "Disable:Enable:Batch Only"},
+    {"aovAutoSkip", "Skip AOVs the Scene Can't Have", K::Bool, 1},
+    {"writeDenoiseGuides", "Write Denoiser Guides", K::Bool, 0},
     {"exrForceMultilayer", "AOVs in One File", K::Bool, 0},
     {"exrBits", "EXR Bits", K::Enum, 16, 0, 0, 0, 1, "Half Float (16 bits)=16:Float (32 bits)=32"},
     {"exrCompression", "EXR Compression", K::Enum, 0, 0, 0, 0, 1, "Zip=0:None=1"},
     {"aovEnableDeepOutput", "Deep Output", K::Bool, 0},
     {"aovMaxOverbrightEnable", "Clamp Colour AOVs", K::Bool, 0},
     {"aovMaxOverbright", "Max Value", K::Float, 4.0f, 0, 0, 0, 20},
+    // Depth AOV (Redshift's Depth AOV settings)
+    {"depthFilterMode", "Filter", K::Enum, 0, 0, 0, 0, 1, "Full:Min Depth:Max Depth:Center Sample"},
+    {"depthMode", "Depth Mode", K::Enum, 0, 0, 0, 0, 1, "Z:Z Normalized:Z Normalized Inverted"},
+    {"depthUseCameraNearFar", "Use Camera Near/Far", K::Bool, 1},
+    {"depthMinDepth", "Min Depth", K::Float, 0.0f, 0, 0, 0, 1000},
+    {"depthMaxDepth", "Max Depth", K::Float, 10000.0f, 0, 0, 0, 10000},
+    {"depthSetEnvironmentRaysToBlack", "Set Environment Rays to Black", K::Bool, 0},
     // Ambient Occlusion AOV (Redshift's AO AOV settings)
     {"aoBright", "AO Bright", K::Color, 1, 1, 1},
     {"aoDark", "AO Dark", K::Color, 0, 0, 0},
@@ -103,6 +112,12 @@ const AttrDef kAttrs[] = {
 
     // Optimizations
     {"sssMaxSteps", "Subsurface Max Steps", K::Int, 1024, 0, 0, 64, 4096},
+    // Off (default): subsurface on surfaces reached only by bounced light is drawn as matte of the same colour.
+    // Measured on the BSC284 heart shot: 17% less render time, regions differ by 0.4-3.6%.
+    {"sssInBouncedLight", "Subsurface in Bounced Light", K::Bool, 0},
+    {"sssFast", "Fast Subsurface (blur the SSS pass in Post FX)", K::Bool, 0},
+    {"sssThinScatter", "Thin Scatter Amount", K::Float, 1.0f, 0, 0, 0, 20},
+    {"sssThinScatterDepth", "Thin Scatter Depth", K::Float, 1.0f, 0, 0, 0.05f, 20},
     // Classic RedshiftMaterial subsurface: on = real (ray-traced) subsurface with its own SSS pass;
     // off = drawn as plain diffuse (what Redshift's own render of thin parts measured closest to).
     {"rsClassicSubsurface", "Classic Redshift SSS", K::Enum, 1, 0, 0, 0, 2, "Off (as diffuse):Point (as Redshift):Ray (random walk)"},
@@ -155,6 +170,8 @@ MStatus RenderGlobalsNode::initialize()
     labels.clear();
     for (const bv::AovInfo& a : bv::aovList())
     {
+        if (a.id >= bv::customAovId(0) && a.id < bv::customAovId(bv::kMaxCustomAovs))
+            continue; // (custom passes: on when the scene has Store ... To AOV nodes)
         names.push_back(std::string("aov_") + a.key);
         labels.push_back(a.label);
     }

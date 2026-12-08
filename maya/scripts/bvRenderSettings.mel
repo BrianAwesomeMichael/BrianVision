@@ -219,7 +219,10 @@ global proc bvCreateGlobalsTab()
             bvRSNote("Follows Maya's Color Management preferences (as Redshift): rendering space ACEScg or linear sRGB. "
                    + "File textures are converted using each file node's Color Space; EXRs are written linear in the "
                    + "rendering space. The BrianVision Render View applies the view transform (ACES SDR, sRGB, Raw...).");
-            button -label "Open Color Management..." -command "preferencesWnd \"colorManagement\"";
+            rowLayout -numberOfColumns 2 -columnWidth2 140 220 -columnAttach2 "right" "left";
+                text -label "";
+                button -label "Open Color Management..." -width 200 -command "preferencesWnd \"colorManagement\"";
+            setParent ..;
         bvRSEnd();
         bvRSSection("Motion Blur", 0);
             bvRSAdd($n, "motionBlurEnable", "");
@@ -292,22 +295,31 @@ global proc bvCreateGlobalsTab()
     // AOV
     string $aov = bvRSTab($tabs);
         bvRSAdd($n, "aovGlobalEnableMode", "");
+        bvRSAdd($n, "aovAutoSkip", "aovGlobalEnableMode");
+        bvRSNote("Skip: a ticked pass that would be all black in this scene is neither rendered nor written: SSS and SSS Scatter without a subsurface material, Refractions without glass, Emission without a glowing material or visible light, Background without a dome, Volume Lighting without volumes, GI with GI off. Decided per frame from what is in the scene (the Script Editor lists what was skipped). Turn off if every frame must have the same layers.");
+        bvRSAdd($n, "writeDenoiseGuides", "");
+        bvRSNote("Denoiser guides: albedo and normal images (32-bit float, about 33 MB each at 1080p) for denoising in compositing, written to a _guides folder beside the frames. Off by default; the Render View and BrianVision's own denoisers don't need them (they keep their guides in memory).");
         bvRSSection("AOVs", 0);
-            rowLayout -numberOfColumns 2 -columnWidth2 200 200 -adjustableColumn 2;
-                columnLayout -adjustableColumn true;
+            string $aovForm = `formLayout -numberOfDivisions 100`;
+                string $aovLeft = `columnLayout -adjustableColumn true`;
                     text -label "Available AOVs" -align "left";
                     textScrollList -numberOfRows 12 -allowMultiSelection true
                         -doubleClickCommand "bvRSAovSet bvRSAovAvailable 1" bvRSAovAvailable;
                     button -label "Add >" -command "bvRSAovSet bvRSAovAvailable 1";
                     button -label "Add All" -command "bvRSAovAll 1";
                 setParent ..;
-                columnLayout -adjustableColumn true;
+                string $aovRight = `columnLayout -adjustableColumn true`;
                     text -label "Active AOVs" -align "left";
                     textScrollList -numberOfRows 12 -allowMultiSelection true
                         -doubleClickCommand "bvRSAovSet bvRSAovActive 0" bvRSAovActive;
                     button -label "< Remove" -command "bvRSAovSet bvRSAovActive 0";
                     button -label "Remove All" -command "bvRSAovAll 0";
                 setParent ..;
+                // Two equal columns, both from the top (a row layout centred the shorter one).
+                formLayout -edit
+                    -attachForm $aovLeft "top" 0 -attachForm $aovLeft "left" 0 -attachPosition $aovLeft "right" 4 50
+                    -attachForm $aovRight "top" 0 -attachPosition $aovRight "left" 4 50 -attachForm $aovRight "right" 0
+                    $aovForm;
             setParent ..;
             bvRSNote("Light AOVs (Diffuse Lighting, GI, Specular Lighting, Reflections, Refractions, Sub Surface "
                    + "Scatter, Emission, Background) add up to the beauty. Cryptomatte (Object = Maya object, "
@@ -315,6 +327,16 @@ global proc bvCreateGlobalsTab()
                    + "tools. Motion Vectors: screen motion over one frame (half a frame either side), for "
                    + "ReelSmart / Nuke VectorBlur. Not yet: shadows, light groups. Mode 'Batch Only' "
                    + "leaves AOVs out of the Render View (faster previews).");
+        bvRSEnd();
+        bvRSSection("Depth AOV", 1);
+            bvRSAdd($n, "depthFilterMode", "-");
+            bvRSAdd($n, "depthMode", "");
+            bvRSAdd($n, "depthUseCameraNearFar", "");
+            bvRSAddAll($n, "depthMinDepth depthMaxDepth", "");
+            bvRSAdd($n, "depthSetEnvironmentRaysToBlack", "");
+            bvRSNote("As Redshift's Depth AOV. Z: real distance in cm. Z Normalized: 0 at Min Depth, 1 at Max Depth "
+                   + "(the camera's clip planes with Use Camera Near/Far); Inverted: white near, black far. The Post FX "
+                   + "panel's Depth layer uses the same settings. Filter is not built: depth is the average over the pixel.");
         bvRSEnd();
         bvRSSection("Ambient Occlusion AOV", 1);
             bvRSAddAll($n, "aoBright aoDark aoSpread aoFallOff aoMaxDistance", "aov_ao");
@@ -342,8 +364,14 @@ global proc bvCreateGlobalsTab()
     string $optim = bvRSTab($tabs);
         bvRSSection("Sub-Surface Scattering", 0);
             bvRSAdd($n, "sssMaxSteps", "");
+            bvRSAdd($n, "sssInBouncedLight", "");
+            bvRSAdd($n, "sssFast", "");
+            bvRSAdd($n, "sssThinScatter", "");
+            bvRSAdd($n, "sssThinScatterDepth", "");
+            bvRSNote("Thin Scatter: light coming through thin walls, rims and folds of subsurface objects, in the scatter colour. 1 / 1 = as measured in Redshift. Amount = how strong, Depth = how thick a wall it still gets through. It shows in the SSS Scatter pass.");
             bvRSAdd($n, "rsClassicSubsurface", "");
             bvRSNote("Brute-force random walk. Max Steps: how far light may wander inside before giving up.");
+            bvRSNote("Fast Subsurface: no scatter rays. The light comes out where it went in, but stays in the SSS pass: blur that pass in the Render View's Post FX panel to spread it.");
         bvRSEnd();
         bvRSSection("Cut-off Thresholds", 0);
             bvRSAddAll($n, "diffuseRayCutOffThreshold reflectionRayCutOffThreshold refractionRayCutOffThreshold "

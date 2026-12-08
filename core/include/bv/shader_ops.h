@@ -137,6 +137,30 @@ enum ShaderOp : uint32_t
     // Output: rgb = the world-space normal as 0.5 + 0.5 n, facing the side the ray came from.
     OpRoundCorners,
 
+    // Faux Volume (traces rays): a fake glowing volume inside the object, after Disney's "Splat" shader
+    // (Litaker et al., SIGGRAPH 2023 Talks): glow builds up along the camera ray's way through the object,
+    // from where it enters to where it leaves, with the density looked up at one random point on the way.
+    // in0 = colour, in1 = density multiplier at the surface (a mask). f0 = density per cm, f1 = noise size (cm,
+    // object space), f2 = noise amount (0 = even), f3 = longest way through looked for (cm), f4 = intensity.
+    // i0 = 1: other objects inside are passed through, i1 = noise octaves, i2 = mode (0: thick parts glow,
+    // 1 - e^(-density x length); 1: thin parts glow, e^(-density x length)), i3 = noise seed.
+    // Output: rgb = colour x glow x intensity, alpha = the glow (0..1). Back faces and shadow rays: 0.
+    OpFauxVolume,
+
+    // Paint flakes (Redshift Car Paint): the object's space cut into cubes of f0 cm; each holds a flake
+    // with chance f1. i0 = seed. Output: rgb = 1 on a flake, 0 between them; alpha = the flake's own
+    // random number (0..1). i1 = 1: a tangent-space normal map instead (Redshift's Flakes node): flakes tilted by
+    // up to f2 (0..1), (0.5, 0.5, 1) between them; f3 = flake size (share of a cell, 0..1); i2 = space (0 world,
+    // 1 object, 2 uv: cells of f0 in uv).
+    OpFlakes,
+
+    // UV Projection (Redshift's): in0 = the colour read with projected coordinates (the nodes feeding it see them),
+    // in1.x = alpha. i0 = projection (1 planar, 2 spherical, 3 cylindrical, 4 ball, 5 cubic), i1 = space (0 world,
+    // 1 object). f0..f2 = 1 / scale, f3..f5 offset (cm), f6..f8 rotation (turns), f9 / f10 = u / v angle (radians,
+    // spherical and cylindrical: the span of the image), f11, f12 = uv repeat, f13, f14 = uv offset, f15 = uv
+    // rotation (turns). The renderer adds the OpSetUv step (mode 5).
+    OpUvProjection,
+
     OpCount
 };
 
@@ -208,6 +232,7 @@ enum NoiseType : uint32_t
     NoiseTurbulence,   // sum of |noise| (billowy)
     NoiseRidged,       // ridged multifractal
     NoiseVoronoiEdges, // distance to the cell edge (F2 - F1)
+    NoiseBox,          // flat-valued blocks with narrow blends at their walls (Maxon's Box Noise)
 };
 
 enum NoiseSpace : uint32_t

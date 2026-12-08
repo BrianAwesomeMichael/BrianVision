@@ -24,6 +24,11 @@
 //     group 1 pSphere1 tube3                   (group 1 = these objects; then:)
 //     pass reflections group 1 blur 8 ...      (this pass's settings on those objects only, instead of the
 //                                               whole-image line for the same pass)
+//     pass depth blend multiply depthNear 0 depthFar 400 invert 1 tint 0.6 0.7 1
+//                                              (the Depth pass as a layer: black at Near, white at Far and
+//                                               beyond, x tint; e.g. Screen = fog, Multiply + invert = darker
+//                                               with distance. Blend "none" (its default) leaves the image alone)
+//     Pass lines are applied top to bottom: their order is the layer order.
 //     render all 1                             (all light passes, else only the adjusted ones)
 //     guides 1                                 (guide passes rendered too, to look at)
 // Radii in percent of the image width (so they look the same at any resolution), blur in pixels.
@@ -42,7 +47,8 @@ enum class PostBlend
     Multiply,
     SoftLight,
     Overlay,
-    Normal // replace (lerp by amount)
+    Normal, // replace (lerp by amount)
+    None    // no effect on the image (the pass is only looked at or saved)
 };
 
 struct PostPass
@@ -76,11 +82,22 @@ struct PostPass
     // weights. A strong reflection then spreads over its weaker surroundings at full strength
     // instead of being averaged down by them. 0 = plain blur.
     float holdStrength = 0.0f;
+    // Spread (px): bright light pushed outward at full strength (a soft "grow", the source stays crisp;
+    // Blur feathers instead). With Follow Bumps the spread is kept off the hollows of the bumps.
+    float spread = 0.0f;
+    // The Depth pass as a layer: 0 at depthNear cm, 1 at depthFar cm and beyond (background too);
+    // depthFar <= depthNear = automatic (twice the picture's typical depth). invert swaps black and white.
+    float depthNear = 0.0f, depthFar = 0.0f;
+    bool invert = false;
+    bool envBlack = false; // the background black whichever way round (Redshift's Set Environment Rays to Black)
 };
 
 struct PostFxSettings
 {
     bool enabled = false;
+    // Not part of the text: show one pass alone WITH its own settings (blur, tint, amount, its object groups),
+    // on black, without the whole-image effects (the Render View's eye buttons). Empty = the whole picture.
+    std::string solo;
     float exposure = 0.0f; // stops
     std::vector<PostPass> passes;
     std::map<int, std::vector<std::string>> groups; // group number -> object names

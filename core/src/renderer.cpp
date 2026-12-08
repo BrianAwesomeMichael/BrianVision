@@ -12,6 +12,7 @@
 #include "volumes.h"
 
 #include <mikktspace.h>
+#include <functional>
 
 #include <cuda_runtime.h>
 #include <optix.h>
@@ -306,6 +307,13 @@ GpuMaterial toGpu(const Material& m, TextureManager& textures, ShaderCompiler& g
     GpuMaterial g = {};
     g.baseColor = clampColor(m.baseColor);
     g.baseWeight = clampf(m.baseWeight, 0, 1);
+    g.diffuseRoughness = clampf(m.diffuseRoughness, -1, 1);
+    // (facing, edge, exponent); exponent 0 = off.
+    auto curve = [](float facing, float edge, float exponent) {
+        return exponent > 0.0f ? make_float3(clampf(facing, 0, 1), clampf(edge, 0, 1), exponent) : make_float3(0.0f, 0.0f, 0.0f);
+    };
+    g.specCurve = curve(m.specularCurveFacing, m.specularCurveEdge, m.specularCurve);
+    g.coatCurve = curve(m.coatCurveFacing, m.coatCurveEdge, m.coatCurve);
     g.metalness = clampf(m.metalness, 0, 1);
     g.specularColor = clampColor(m.specularColor);
     g.specularWeight = clampf(m.specularWeight, 0, 1);
@@ -342,7 +350,34 @@ GpuMaterial toGpu(const Material& m, TextureManager& textures, ShaderCompiler& g
     g.lobeFlags = (m.beckmann ? LobeBeckmann : 0u) | (m.coatBeckmann ? LobeCoatBeckmann : 0u) |
                   (m.skipInsideReflections ? LobeSkipInsideRefl : 0u) | (m.rsTransmission ? LobeRsTransmission : 0u) |
                   (m.rsMetalness ? LobeRsMetalness : 0u) | (m.subsurfaceSpread ? LobeSssSpread : 0u) |
-                  (m.normalMapWorld ? LobeNormalWorld : 0u);
+                  (m.normalMapWorld ? LobeNormalWorld : 0u) | (m.rsSheen ? LobeRsSheen : 0u) |
+                  (m.subsurfaceAllObjects ? LobeSssAll : 0u);
+    // Ashikhmin-Shirley highlights are sampled as Beckmann (refraction stays Beckmann).
+    if (m.metalFullColour)
+        g.lobeFlags |= LobeMetalFullColour;
+    g.aovStoreCount = 0;
+    for (const AovStore& st : m.aovStores)
+    {
+        if (g.aovStoreCount >= kCustomAovs || st.slot >= kCustomAovs)
+            break;
+        const uint32_t k = g.aovStoreCount++;
+        g.aovStoreSlot[k] = AovCustom0 + st.slot;
+        g.aovStoreValue[k] = make_float4(st.value.x, st.value.y, st.value.z, 1.0f);
+        g.aovStoreTex[k] = tex.reference(st.texture, false, folder);
+    }
+    if (m.shadowCatcher)
+    {
+        g.lobeFlags |= LobeShadowCatcher;
+        const Vec3 bg = m.catcherBackground, sh = m.catcherShadow;
+        g.catcherBackground = m.catcherBackgroundIsEnvironment ? make_float4(-1.0f, -1.0f, -1.0f, 0.0f)
+                                                              : make_float4(std::max(bg.x, 0.0f), std::max(bg.y, 0.0f), std::max(bg.z, 0.0f),
+                                                                            clampf(m.catcherBackgroundAlpha, 0, 1));
+        g.catcherShadow = make_float4(std::max(sh.x, 0.0f), std::max(sh.y, 0.0f), std::max(sh.z, 0.0f), clampf(m.catcherShadowAlpha, 0, 1));
+    }
+    if (m.ashikhmin)
+        g.lobeFlags |= LobeAshikhmin | LobeBeckmann;
+    if (m.coatAshikhmin)
+        g.lobeFlags |= LobeCoatAshikhmin | LobeCoatBeckmann;
 
     g.baseColorTex = tex.reference(m.baseColorTexture, true, folder);
     g.metalnessTex = tex.reference(m.metalnessTexture, false, folder);
@@ -350,6 +385,12 @@ GpuMaterial toGpu(const Material& m, TextureManager& textures, ShaderCompiler& g
     g.specularRoughnessTex = tex.reference(m.specularRoughnessTexture, false, folder);
     g.specularAnisotropyTex = tex.reference(m.specularAnisotropyTexture, false, folder);
     g.thinFilmThicknessTex = tex.reference(m.thinFilmThicknessTexture, false, folder);
+    if (m.subsurfaceRadiusTexture.connected() && !(m.thinFilmWeight > 0.0f))
+    {
+        // The subsurface radius map rides in thin film's slot (see LobeSssRadiusTex).
+        g.thinFilmThicknessTex = tex.reference(m.subsurfaceRadiusTexture, false, folder);
+        g.lobeFlags |= LobeSssRadiusTex;
+    }
     g.transmissionColorTex = tex.reference(m.transmissionColorTexture, true, folder);
     g.subsurfaceWeightTex = tex.reference(m.subsurfaceWeightTexture, false, folder);
     g.subsurfaceColorTex = tex.reference(m.subsurfaceColorTexture, true, folder);
@@ -421,7 +462,120 @@ struct MikkContext
 
 const Mesh& mikkMesh(const SMikkTSpaceContext* c) { return *static_cast<MikkContext*>(c->m_pUserData)->mesh; }
 
+std::vector<float4> computeTangentsMikk(const Mesh& mesh);
+
+// The same tangents MikkTSpace gives, worked out directly for our meshes, which are already welded (corners that
+// share position, normal and uv share a vertex index): per triangle the direction of rising u (flipped where the
+// uvs are mirrored), then per vertex the angle-weighted sum over its triangles of that direction laid into the
+// plane of the vertex normal; mirrored and unmirrored triangles at a vertex are summed apart (MikkTSpace's
+// groups). MikkTSpace itself spends its time finding which corners belong together (seconds per million
+// triangles, on one thread); here the vertex index says so. Differs from it only where two fans of triangles
+// touch at a single vertex without sharing an edge (MikkTSpace keeps those apart).
+// BV_MIKK=1: the library instead. BV_TANGENT_CHECK=1: both, and prints how far apart they are.
 std::vector<float4> computeTangents(const Mesh& mesh)
+{
+    if (std::getenv("BV_MIKK"))
+        return computeTangentsMikk(mesh);
+    const size_t triCount = mesh.indices.size() / 3;
+    const size_t vertCount = mesh.positions.size();
+    std::vector<float4> tangents(mesh.indices.size(), make_float4(1, 0, 0, 1));
+    struct TriTangent
+    {
+        float3 os;      // direction of rising u, unit length (zero: degenerate uvs)
+        bool mirrored;
+    };
+    std::vector<TriTangent> tris(triCount);
+    const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    auto inParallel = [&](size_t count, const std::function<void(size_t, size_t)>& work) {
+        if (count < 50000 || threads == 1)
+        {
+            work(0, count);
+            return;
+        }
+        std::vector<std::thread> pool;
+        const size_t step = (count + threads - 1) / threads;
+        for (size_t begin = 0; begin < count; begin += step)
+            pool.emplace_back(work, begin, std::min(count, begin + step));
+        for (std::thread& t : pool)
+            t.join();
+    };
+    auto pos = [&](uint32_t v) { return make_float3(mesh.positions[v].x, mesh.positions[v].y, mesh.positions[v].z); };
+    auto nrm = [&](uint32_t v) { return make_float3(mesh.normals[v].x, mesh.normals[v].y, mesh.normals[v].z); };
+    inParallel(triCount, [&](size_t begin, size_t end) {
+        for (size_t t = begin; t < end; ++t)
+        {
+            const uint32_t i0 = mesh.indices[t * 3], i1 = mesh.indices[t * 3 + 1], i2 = mesh.indices[t * 3 + 2];
+            const float3 d1 = pos(i1) - pos(i0), d2 = pos(i2) - pos(i0);
+            const float t21x = mesh.uvs[i1].x - mesh.uvs[i0].x, t21y = mesh.uvs[i1].y - mesh.uvs[i0].y;
+            const float t31x = mesh.uvs[i2].x - mesh.uvs[i0].x, t31y = mesh.uvs[i2].y - mesh.uvs[i0].y;
+            const float area = t21x * t31y - t21y * t31x;
+            float3 os = d1 * t31y - d2 * t21y;
+            const float len = std::sqrt(dot(os, os));
+            tris[t].mirrored = !(area > 0.0f);
+            tris[t].os = (area != 0.0f && len > 0.0f) ? os * ((tris[t].mirrored ? -1.0f : 1.0f) / len) : make_float3(0, 0, 0);
+        }
+    });
+    // Per vertex: one sum for unmirrored triangles, one for mirrored ones.
+    std::vector<float3> sums(vertCount * 2, make_float3(0, 0, 0));
+    for (size_t t = 0; t < triCount; ++t)
+    {
+        const float3 os = tris[t].os;
+        if (os.x == 0.0f && os.y == 0.0f && os.z == 0.0f)
+            continue;
+        for (int c = 0; c < 3; ++c)
+        {
+            const uint32_t v = mesh.indices[t * 3 + c];
+            const uint32_t va = mesh.indices[t * 3 + (c + 1) % 3], vb = mesh.indices[t * 3 + (c + 2) % 3];
+            const float3 n = nrm(v);
+            float3 e1 = pos(va) - pos(v), e2 = pos(vb) - pos(v);
+            e1 = e1 - n * dot(n, e1);
+            e2 = e2 - n * dot(n, e2);
+            const float l1 = std::sqrt(dot(e1, e1)), l2 = std::sqrt(dot(e2, e2));
+            float3 dir = os - n * dot(n, os);
+            const float ld = std::sqrt(dot(dir, dir));
+            if (!(l1 > 0.0f) || !(l2 > 0.0f) || !(ld > 0.0f))
+                continue;
+            const float cosA = std::min(1.0f, std::max(-1.0f, dot(e1, e2) / (l1 * l2)));
+            const float angle = std::acos(cosA);
+            float3& sum = sums[size_t(v) * 2 + (tris[t].mirrored ? 1 : 0)];
+            sum = sum + dir * (angle / ld);
+        }
+    }
+    inParallel(triCount, [&](size_t begin, size_t end) {
+        for (size_t t = begin; t < end; ++t)
+            for (int c = 0; c < 3; ++c)
+            {
+                const uint32_t v = mesh.indices[t * 3 + c];
+                const float3 sum = sums[size_t(v) * 2 + (tris[t].mirrored ? 1 : 0)];
+                const float len = std::sqrt(dot(sum, sum));
+                const float sign = tris[t].mirrored ? -1.0f : 1.0f;
+                tangents[t * 3 + c] = len > 0.0f ? make_float4(sum.x / len, sum.y / len, sum.z / len, sign)
+                                                 : make_float4(1, 0, 0, sign);
+            }
+    });
+    if (std::getenv("BV_TANGENT_CHECK"))
+    {
+        const std::vector<float4> ref = computeTangentsMikk(mesh);
+        size_t off1 = 0, off5 = 0, off30 = 0, signs = 0;
+        double worst = 1.0;
+        for (size_t i = 0; i < ref.size(); ++i)
+        {
+            const double d = double(ref[i].x) * tangents[i].x + double(ref[i].y) * tangents[i].y + double(ref[i].z) * tangents[i].z;
+            off1 += d < 0.99985 ? 1 : 0;  // more than 1 degree apart
+            off5 += d < 0.9962 ? 1 : 0;   // 5 degrees
+            off30 += d < 0.866 ? 1 : 0;   // 30 degrees
+            signs += ref[i].w != tangents[i].w ? 1 : 0;
+            worst = std::min(worst, d);
+        }
+        std::printf("BV_TANGENT_CHECK %zu corners: over 1 deg %.3f%%, over 5 deg %.3f%%, over 30 deg %.4f%%, sign differs %.4f%%, worst dot %.3f\n",
+                    ref.size(), 100.0 * off1 / std::max<size_t>(ref.size(), 1), 100.0 * off5 / std::max<size_t>(ref.size(), 1),
+                    100.0 * off30 / std::max<size_t>(ref.size(), 1), 100.0 * signs / std::max<size_t>(ref.size(), 1), worst);
+        std::fflush(stdout);
+    }
+    return tangents;
+}
+
+std::vector<float4> computeTangentsMikk(const Mesh& mesh)
 {
     std::vector<float4> tangents(mesh.indices.size(), make_float4(1, 0, 0, 1));
     MikkContext ctx{&mesh, &tangents};
@@ -480,6 +634,8 @@ GpuLight toGpuLight(const Light& l)
     if (l.castShadows && l.causticPhotons > 0 && l.causticShadowOverride)
         g.shadows |= 2u; // (photon caustics' shadow override; cleared in lightBufferNoPhotons)
     g.photonCount = l.causticPhotons;
+    g.decay = 0;
+    g.falloffStart = g.falloffStop = 0.0f;
     const float3 scale = clampColor(l.color) * (std::max(l.intensity, 0.0f) * std::exp2(l.exposure));
     g.position = column(l.transform, 3);
     g.axisU = column(l.transform, 0);
@@ -498,6 +654,11 @@ GpuLight toGpuLight(const Light& l)
     case LightType::Point:
         g.type = LightPoint;
         g.radius = std::max(l.radius, 0.0f);
+        g.decay = uint32_t(std::clamp(l.decay, 0, 2));
+        g.falloffStart = l.falloffStart;
+        g.falloffStop = l.falloffStop;
+        if (g.decay != 0)
+            g.radius = 0.0f; // (the other decays are worked out for a point: no ball)
         // Normalized ball: radiance such that from afar it gives the same light as a point.
         g.radiance = (g.radius > 0 && l.normalize) ? scale * (1.0f / (kPi * g.radius * g.radius)) : scale;
         break;
@@ -625,6 +786,7 @@ const std::vector<AovInfo>& aovList()
         {AovDiffuseFilter, "diffuse_filter", "Diffuse Filter", "DiffuseFilter", 3, false},
         {AovDepth, "depth", "Depth", "Z", 1, false},
         {AovNormals, "normals", "Normals", "N", 3, false},
+        {AovNormalsSmooth, "normals_smooth", "Normals (No Bump)", "NNoBump", 3, false},
         {AovPosition, "position", "World Position", "P", 3, false},
         {AovAO, "ao", "Ambient Occlusion", "AO", 3, false},
         {AovMotion, "motion_vectors", "Motion Vectors", "MotionVectors", 3, false},
@@ -634,8 +796,23 @@ const std::vector<AovInfo>& aovList()
         {AovRefrDepth, "refr_depth", "Refraction Depth", "RefrDepth", 1, false},
         {AovRefrVector, "refr_vector", "Refraction Vector", "RefrVector", 3, false},
         {AovSssScatter, "sss_scatter", "SSS Scatter", "SSSScatter", 3, false},
+        // Custom passes (Store ... To AOV): files use the scene's names for them (AovImage::name).
+        {AovCustom0 + 0, "custom0", "Custom 1", "Custom1", 3, false},
+        {AovCustom0 + 1, "custom1", "Custom 2", "Custom2", 3, false},
+        {AovCustom0 + 2, "custom2", "Custom 3", "Custom3", 3, false},
+        {AovCustom0 + 3, "custom3", "Custom 4", "Custom4", 3, false},
+        {AovCustom0 + 4, "custom4", "Custom 5", "Custom5", 3, false},
+        {AovCustom0 + 5, "custom5", "Custom 6", "Custom6", 3, false},
+        {AovCustom0 + 6, "custom6", "Custom 7", "Custom7", 3, false},
+        {AovCustom0 + 7, "custom7", "Custom 8", "Custom8", 3, false},
     };
     return list;
+}
+
+static_assert(kMaxCustomAovs == kCustomAovs, "custom AOV counts must match");
+uint32_t customAovId(uint32_t i)
+{
+    return AovCustom0 + i;
 }
 
 const AovInfo* findAov(const std::string& key)
@@ -798,6 +975,14 @@ const AovInfo* findAovById(uint32_t id)
 
 struct Renderer::Impl
 {
+    // Tangents kept between scene uploads (they took 10 s of every render of a 11M-triangle scene): by a hash
+    // of the mesh's points, normals, uvs and triangles; an entry no upload used is dropped. BV_NO_TANGENT_CACHE=1 off.
+    struct KeptTangents
+    {
+        std::shared_ptr<const std::vector<float4>> data;
+        bool used = false;
+    };
+    std::unordered_map<uint64_t, KeptTangents> tangentCache;
     int device = 0;
     cudaStream_t stream = nullptr;
     OptixDeviceContext context = nullptr;
@@ -811,6 +996,22 @@ struct Renderer::Impl
     OptixProgramGroup graphGroup = nullptr;     // shader-node graphs (direct callable)
     OptixProgramGroup hitTrianglesGraphsGroup = nullptr; // closest hits that also run node graphs
     OptixProgramGroup hitSpheresGraphsGroup = nullptr;
+    // Closest hits that run node graphs and write custom passes (Store ... To AOV): only materials with stores use
+    // them (the store code in the plain graph programs cost every node-graph render 4-6%, measured).
+    OptixProgramGroup hitTrianglesStoresGroup = nullptr, hitSpheresStoresGroup = nullptr, hitCurvesStoresGroup = nullptr;
+    std::vector<bool> materialStores; // per material: writes custom passes
+
+    // The closest-hit program for a geometry of this kind with this material.
+    OptixProgramGroup hitGroupFor(GeomType type, uint32_t materialId) const
+    {
+        const bool g = materialId < materialGraphs.size() && materialGraphs[materialId];
+        const bool st = materialId < materialStores.size() && materialStores[materialId];
+        if (type == GeomType::Spheres)
+            return st ? hitSpheresStoresGroup : g ? hitSpheresGraphsGroup : hitSpheresGroup;
+        if (type == GeomType::Curves)
+            return st ? hitCurvesStoresGroup : g ? hitCurvesGraphsGroup : hitCurvesGroup;
+        return st ? hitTrianglesStoresGroup : g ? hitTrianglesGraphsGroup : hitTrianglesGroup;
+    }
     OptixProgramGroup displaceGroup = nullptr; // displacement (run when the scene is built)
     OptixProgramGroup beckGroup = nullptr, aovBeckGroup = nullptr; // path tracers with Beckmann highlights
     DeviceBuffer beckRecord, aovBeckRecord;
@@ -827,7 +1028,10 @@ struct Renderer::Impl
     bool anyHair = false;
     // Volumes (OpenVDB grids) on the GPU; any -> the full (hair) path tracers run, which hold the volume code.
     VolumeUploader volumes;
-    bool fullPrograms() const { return anyHair || photonMap || volumes.count() > 0; }
+    // Some material needs shading only the full programs have (rough diffuse, Ashikhmin-Shirley...).
+    bool anyFullShading = false;
+    std::vector<std::string> customAovNames; // the scene's custom passes (AovCustom0 + i)
+    bool fullPrograms() const { return anyHair || anyFullShading || photonMap || volumes.count() > 0; }
     OptixProgramGroup hairGroup = nullptr, aovHairGroup = nullptr;
     DeviceBuffer hairRecord, aovHairRecord;
     // Photon caustics: per uploaded light, its photons per frame and their intensity; the world sphere around
@@ -886,6 +1090,30 @@ struct Renderer::Impl
     std::vector<DeviceBuffer> gasBuffers;
     DeviceBuffer iasBuffer, instanceBuffer, materialBuffer;
     std::vector<OptixInstance> instancesHost; // as uploaded (updateTransforms changes their matrices)
+    // Per material: nothing gets through it (no cut-out, no glass). Instances of such materials are flagged so
+    // OptiX never runs the shadow any-hit program on them: a shadow ray ends at the first one it meets.
+    std::vector<bool> materialSolid;
+    // The scene has cut-out (opacity) materials that camera / bounce rays can pass inside the traversal
+    // (LaunchParams::cutoutAnyHit). Only with BV_CUTOUT_ANYHIT=1 (else the path loop passes them one by one).
+    bool cutoutAnyHit = false;
+    // Sets each instance's any-hit flag from its material; true if any changed (the top level needs a rebuild).
+    bool applySolidFlags(std::vector<OptixInstance>& instances) const
+    {
+        bool changed = false;
+        if (std::getenv("BV_NO_SOLID_FLAGS"))
+            return false;
+        for (OptixInstance& inst : instances)
+        {
+            if (inst.sbtOffset >= hostHitRecords.size())
+                continue;
+            const uint32_t mat = hostHitRecords[inst.sbtOffset].data.materialId;
+            const unsigned int flags = mat < materialSolid.size() && materialSolid[mat] ? OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT
+                                                                                       : OPTIX_INSTANCE_FLAG_NONE;
+            changed = changed || inst.flags != flags;
+            inst.flags = flags;
+        }
+        return changed;
+    }
     bool movingInstances = false;             // some instance has a motion transform (real motion blur)
     DeviceBuffer ggxAlbedoTable, sheenAlbedoTable, anisoAlbedoTable, glassAlbedoTable;
     DeviceBuffer lightBuffer, domeRowCdf, domeColCdf;
@@ -898,6 +1126,8 @@ struct Renderer::Impl
     uint32_t lightCount = 0;
     int32_t domeLight = -1;
     uint32_t domeWidth = 0, domeHeight = 0;
+    float domeMeanLum = 1.0f; // the dome image's average brightness
+    bool lightPick = false;   // lights are chosen by expected brightness (see lightPickWeight in lights.h)
     float domeIntegral = 0;
     TextureManager textures;
     std::vector<std::string> warnings;
@@ -921,6 +1151,9 @@ struct Renderer::Impl
     double sceneBuildSeconds = 0;
     // GPU memory the last scene upload took (free memory when it began, at its lowest, at its end).
     size_t memFreeStart = 0, memFreeLowest = 0, memFreeEnd = 0;
+    // Free memory just after the CUDA context was made: what BrianVision holds on the GPU is measured from it
+    // (other programs starting or ending meanwhile count too).
+    size_t memFreeAtCreate = 0;
     void noteMemory()
     {
         size_t freeBytes = 0, total = 0;
@@ -1156,9 +1389,34 @@ static bool nestedGlassNeeded(const Scene& scene, std::vector<uint8_t>& marks)
 
 Renderer::Renderer(const std::string& programDir, int cudaDevice) : impl_(std::make_unique<Impl>())
 {
+    {
+        // The number asked for counts GPUs the way nvidia-smi and the render farm do: in the order of their
+        // slots on the motherboard (PCI bus). CUDA's own numbering puts the fastest first, so on a PC with two
+        // different cards "GPU 1" could be the other one.
+        int count = 0;
+        BV_CUDA(cudaGetDeviceCount(&count));
+        if (cudaDevice < 0 || cudaDevice >= count)
+            throw std::runtime_error("CUDA error: GPU " + std::to_string(cudaDevice) + " was asked for, but this PC has " +
+                                     std::to_string(count) + " NVIDIA GPU(s) (numbered from 0).");
+        std::vector<std::pair<uint64_t, int>> byBus;
+        for (int i = 0; i < count; ++i)
+        {
+            cudaDeviceProp prop;
+            BV_CUDA(cudaGetDeviceProperties(&prop, i));
+            byBus.push_back({(uint64_t(uint32_t(prop.pciDomainID)) << 32) | (uint64_t(uint32_t(prop.pciBusID)) << 8) |
+                                 uint64_t(uint32_t(prop.pciDeviceID)),
+                             i});
+        }
+        std::sort(byBus.begin(), byBus.end());
+        cudaDevice = byBus[size_t(cudaDevice)].second;
+    }
     impl_->device = cudaDevice;
     BV_CUDA(cudaSetDevice(cudaDevice));
     BV_CUDA(cudaFree(nullptr)); // creates the CUDA context
+    {
+        size_t total = 0;
+        cudaMemGetInfo(&impl_->memFreeAtCreate, &total);
+    }
     BV_CUDA(cudaStreamCreate(&impl_->stream));
 
     BV_OPTIX(optixInit());
@@ -1173,6 +1431,7 @@ Renderer::Renderer(const std::string& programDir, int cudaDevice) : impl_(std::m
     const std::vector<float> ggx = buildGgxAlbedoTable();
     const std::vector<float> sheen = buildSheenAlbedoTable();
     impl_->ggxAlbedoTable.upload(ggx.data(), ggx.size());
+
     const std::vector<float> aniso = buildAnisoAlbedoTable();
     impl_->anisoAlbedoTable.upload(aniso.data(), aniso.size());
     const std::vector<float> glass = buildGlassAlbedoTable();
@@ -1212,7 +1471,8 @@ Renderer::~Renderer()
         optixPipelineDestroy(m.pipeline);
     for (OptixProgramGroup g : {m.raygenGroup, m.resolveGroup, m.aovRaygenGroup, m.missRadianceGroup, m.missShadowGroup, m.hitTrianglesGroup,
                                 m.hitSpheresGroup, m.graphGroup, m.hitTrianglesGraphsGroup, m.hitSpheresGraphsGroup,
-                                m.displaceGroup, m.hitCurvesGroup, m.hitCurvesGraphsGroup})
+                                m.displaceGroup, m.hitCurvesGroup, m.hitCurvesGraphsGroup, m.hitTrianglesStoresGroup,
+                                m.hitSpheresStoresGroup, m.hitCurvesStoresGroup})
         if (g)
             optixProgramGroupDestroy(g);
     if (m.module)
@@ -1239,6 +1499,13 @@ Renderer::~Renderer()
         cudaStreamDestroy(m.stream);
 }
 
+double Renderer::gpuMemoryPeakMb() const
+{
+    Impl& m = *impl_;
+    m.noteMemory();
+    return double(m.memFreeAtCreate > m.memFreeLowest ? m.memFreeAtCreate - m.memFreeLowest : 0) / (1024.0 * 1024.0);
+}
+
 GpuInfo Renderer::gpuInfo() const
 {
     cudaDeviceProp p = {};
@@ -1254,7 +1521,8 @@ void Renderer::Impl::destroyPipeline()
                                  &hitSpheresGraphsGroup, &displaceGroup, &missRadianceGroup, &missShadowGroup,
                                  &hitTrianglesGroup, &hitSpheresGroup, &beckGroup, &aovBeckGroup, &guidesGroup,
                                  &guidesBeckGroup, &nestedGroup, &aovNestedGroup, &hitCurvesGroup, &hitCurvesGraphsGroup,
-                                 &hairGroup, &aovHairGroup, &photonGroup, &photonIrradianceGroup})
+                                 &hairGroup, &aovHairGroup, &photonGroup, &photonIrradianceGroup, &hitTrianglesStoresGroup,
+                                 &hitSpheresStoresGroup, &hitCurvesStoresGroup})
         if (*g)
         {
             optixProgramGroupDestroy(*g);
@@ -1308,7 +1576,7 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     curveOptions.curveEndcapFlags = OPTIX_CURVE_ENDCAP_DEFAULT;
     BV_OPTIX(optixBuiltinISModuleGet(context, &moduleOptions, &pipelineOptions, &curveOptions, &curveModule));
 
-    OptixProgramGroupDesc desc[23] = {};
+    OptixProgramGroupDesc desc[26] = {};
     desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
     desc[0].raygen.module = module;
     desc[0].raygen.entryFunctionName = "__raygen__render";
@@ -1388,7 +1656,14 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     desc[22].raygen.module = module;
     desc[22].raygen.entryFunctionName = "__raygen__photonIrradiance";
 
-    constexpr unsigned kGroups = 23;
+    desc[23] = desc[8];
+    desc[23].hitgroup.entryFunctionNameCH = "__closesthit__trianglesStores";
+    desc[24] = desc[9];
+    desc[24].hitgroup.entryFunctionNameCH = "__closesthit__spheresStores";
+    desc[25] = desc[18];
+    desc[25].hitgroup.entryFunctionNameCH = "__closesthit__curvesStores";
+
+    constexpr unsigned kGroups = 26;
     OptixProgramGroup groups[kGroups] = {};
     OptixProgramGroupOptions groupOptions = {};
     logSize = sizeof(log);
@@ -1416,6 +1691,9 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     aovHairGroup = groups[20];
     photonGroup = groups[21];
     photonIrradianceGroup = groups[22];
+    hitTrianglesStoresGroup = groups[23];
+    hitSpheresStoresGroup = groups[24];
+    hitCurvesStoresGroup = groups[25];
 
     OptixPipelineLinkOptions linkOptions = {};
     // The ray generation traces the paths itself; closest hits trace one level more for the
@@ -1430,7 +1708,8 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     {
         const bool graphs = groups[i] == graphGroup || groups[i] == hitTrianglesGraphsGroup ||
                             groups[i] == hitSpheresGraphsGroup || groups[i] == displaceGroup ||
-                            groups[i] == hitCurvesGraphsGroup;
+                            groups[i] == hitCurvesGraphsGroup || groups[i] == hitTrianglesStoresGroup ||
+                            groups[i] == hitSpheresStoresGroup || groups[i] == hitCurvesStoresGroup;
         const bool nested = groups[i] == nestedGroup || groups[i] == aovNestedGroup || groups[i] == hairGroup ||
                             groups[i] == aovHairGroup;
         if (!graphs)
@@ -1590,10 +1869,24 @@ void Renderer::setScene(const Scene& scene)
     auto tStage = std::chrono::steady_clock::now();
     m.uploadMaterials(scene);
     const uint32_t materialCount = m.materialCount;
+    {
+        // Room the textures must leave for the rest of the scene: ~200 bytes a triangle for geometry and its
+        // acceleration structure (measured on BV_Test.mb: 1.8 GB besides textures at 10.9M triangles, with
+        // tangents and the dome = 165 bytes a triangle), plus 768 MB for the dome, frame buffers and working memory.
+        size_t triangles = 0;
+        for (const Mesh& mesh : scene.meshes)
+            triangles += mesh.indices.size() / 3;
+        m.textures.reserveBytes = (size_t(768) << 20) + triangles * 200;
+    }
+    for (const Light& l : scene.lights)
+    {
+        m.textures.keepForLater(l.texture, scene.textureFolder);
+        m.textures.keepForLater(l.backPlate, scene.textureFolder);
+    }
     m.textures.upload(); // displacement maps are read while the geometry is built
     if (timing)
-        std::printf("BV_TIMING materials + textures %.2f s (%u files loaded, %u reused)\n", since(tStage),
-                    m.textures.filesLoaded, m.textures.filesReused);
+        std::printf("BV_TIMING materials + textures %.2f s (%u files loaded, %u reused, %.0f MB on the GPU)\n", since(tStage),
+                    m.textures.filesLoaded, m.textures.filesReused, double(m.textures.gpuBytes) / (1024.0 * 1024.0));
 
     std::vector<OptixTraversableHandle> gasHandles;
     std::vector<SbtRecord<HitGroupData>> hitRecords;
@@ -1638,8 +1931,37 @@ void Renderer::setScene(const Scene& scene)
             r = r || needs(layer.first);
         return r;
     };
-    std::vector<std::vector<float4>> tangentData(meshCount);
+    std::vector<std::shared_ptr<const std::vector<float4>>> tangentData(meshCount);
+    uint32_t tangentsReused = 0;
     {
+        static const bool keep = std::getenv("BV_NO_TANGENT_CACHE") == nullptr;
+        // (8 bytes at a time: ~1 GB/s a thread)
+        auto hashBytes = [](uint64_t h, const void* data, size_t bytes) {
+            const unsigned char* p = static_cast<const unsigned char*>(data);
+            size_t i = 0;
+            for (; i + 8 <= bytes; i += 8)
+            {
+                uint64_t v;
+                std::memcpy(&v, p + i, 8);
+                h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+                h ^= h >> 29;
+            }
+            for (; i < bytes; ++i)
+                h = (h ^ p[i]) * 0x100000001B3ull;
+            return h ^ bytes;
+        };
+        auto meshHash = [&](const Mesh& mesh) {
+            uint64_t h = 0xCBF29CE484222325ull;
+            h = hashBytes(h, mesh.positions.data(), mesh.positions.size() * sizeof(Vec3));
+            h = hashBytes(h, mesh.normals.data(), mesh.normals.size() * sizeof(Vec3));
+            h = hashBytes(h, mesh.uvs.data(), mesh.uvs.size() * sizeof(Vec2));
+            h = hashBytes(h, mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+            return h;
+        };
+        std::vector<uint64_t> hashes(meshCount, 0);
+        std::mutex cacheMutex;
+        for (auto& e : m.tangentCache)
+            e.second.used = false;
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<size_t> todo;
         for (size_t i = 0; i < meshCount; ++i)
@@ -1654,7 +1976,29 @@ void Renderer::setScene(const Scene& scene)
         std::atomic<size_t> next{0};
         auto work = [&]() {
             for (size_t k = next++; k < todo.size(); k = next++)
-                tangentData[todo[k]] = computeTangents(*meshPtrs[todo[k]]);
+            {
+                const size_t i = todo[k];
+                if (keep)
+                {
+                    hashes[i] = meshHash(*meshPtrs[i]);
+                    std::lock_guard<std::mutex> lock(cacheMutex);
+                    auto it = m.tangentCache.find(hashes[i]);
+                    if (it != m.tangentCache.end() && it->second.data->size() == meshPtrs[i]->indices.size())
+                    {
+                        it->second.used = true;
+                        tangentData[i] = it->second.data;
+                        ++tangentsReused;
+                        continue;
+                    }
+                }
+                auto made = std::make_shared<const std::vector<float4>>(computeTangents(*meshPtrs[i]));
+                tangentData[i] = made;
+                if (keep)
+                {
+                    std::lock_guard<std::mutex> lock(cacheMutex);
+                    m.tangentCache[hashes[i]] = {made, true};
+                }
+            }
         };
         const size_t threads = std::min<size_t>(todo.size(), std::max(1u, std::min(8u, std::thread::hardware_concurrency())));
         std::vector<std::thread> workers;
@@ -1663,6 +2007,8 @@ void Renderer::setScene(const Scene& scene)
         work();
         for (std::thread& t : workers)
             t.join();
+        for (auto it = m.tangentCache.begin(); it != m.tangentCache.end();)
+            it = it->second.used ? std::next(it) : m.tangentCache.erase(it);
         tTangents = since(t0);
     }
 
@@ -1679,10 +2025,10 @@ void Renderer::setScene(const Scene& scene)
             normals.upload(reinterpret_cast<const float3*>(mesh.normals.data()), mesh.normals.size());
         if (hasUvs)
             uvs.upload(reinterpret_cast<const float2*>(mesh.uvs.data()), mesh.uvs.size());
-        if (!tangentData[meshIndex].empty())
+        if (tangentData[meshIndex] && !tangentData[meshIndex]->empty())
         {
-            tangents.upload(tangentData[meshIndex].data(), tangentData[meshIndex].size());
-            tangentData[meshIndex] = {};
+            tangents.upload(tangentData[meshIndex]->data(), tangentData[meshIndex]->size());
+            tangentData[meshIndex].reset();
         }
         indices.upload(mesh.indices.data(), mesh.indices.size());
 
@@ -1724,7 +2070,7 @@ void Renderer::setScene(const Scene& scene)
         SbtRecord<HitGroupData> rec = {};
         rec.data.type = GeomType::Triangles;
         rec.data.materialId = mesh.materialId < materialCount ? mesh.materialId : 0;
-        BV_OPTIX(optixSbtRecordPackHeader(m.materialGraphs[rec.data.materialId] ? m.hitTrianglesGraphsGroup : m.hitTrianglesGroup, &rec));
+        BV_OPTIX(optixSbtRecordPackHeader(m.hitGroupFor(GeomType::Triangles, rec.data.materialId), &rec));
         rec.data.positions = positions.as<float3>();
         rec.data.normals = normals.size() ? normals.as<float3>() : nullptr;
         rec.data.uvs = uvs.size() ? uvs.as<float2>() : nullptr;
@@ -1740,8 +2086,8 @@ void Renderer::setScene(const Scene& scene)
         m.geometryData.push_back(std::move(indices));
     }
     if (timing)
-        std::printf("BV_TIMING meshes %.2f s (displacement %.2f, tangents %.2f, acceleration %.2f)\n", since(tStage),
-                    tDisplace, tTangents, tAccel);
+        std::printf("BV_TIMING meshes %.2f s (displacement %.2f, tangents %.2f with %u kept from before, acceleration %.2f)\n",
+                    since(tStage), tDisplace, tTangents, tangentsReused, tAccel);
     tStage = std::chrono::steady_clock::now();
 
     for (const SphereSet& set : scene.sphereSets)
@@ -1787,7 +2133,7 @@ void Renderer::setScene(const Scene& scene)
         SbtRecord<HitGroupData> rec = {};
         rec.data.type = GeomType::Spheres;
         rec.data.materialId = set.materialId < materialCount ? set.materialId : 0;
-        BV_OPTIX(optixSbtRecordPackHeader(m.materialGraphs[rec.data.materialId] ? m.hitSpheresGraphsGroup : m.hitSpheresGroup, &rec));
+        BV_OPTIX(optixSbtRecordPackHeader(m.hitGroupFor(GeomType::Spheres, rec.data.materialId), &rec));
         rec.data.spheres = spheres.as<float4>();
         m.uploadPerElement(set.attributes, set.motion, set.spheres.size(), rec.data);
         hitRecords.push_back(rec);
@@ -1890,7 +2236,7 @@ void Renderer::setScene(const Scene& scene)
         SbtRecord<HitGroupData> rec = {};
         rec.data.type = GeomType::Curves;
         rec.data.materialId = set.materialId < materialCount ? set.materialId : 0;
-        BV_OPTIX(optixSbtRecordPackHeader(m.materialGraphs[rec.data.materialId] ? m.hitCurvesGraphsGroup : m.hitCurvesGroup, &rec));
+        BV_OPTIX(optixSbtRecordPackHeader(m.hitGroupFor(GeomType::Curves, rec.data.materialId), &rec));
         rec.data.curveSegs = infoBuf.as<float4>();
         // Per-strand values (attribute nodes) are read per segment: spread each strand's over its segments.
         std::vector<AttributeSet> perSegment;
@@ -1994,6 +2340,7 @@ void Renderer::setScene(const Scene& scene)
         inst.traversableHandle = motionHandles[i] ? motionHandles[i] : gasHandles[src.geometry];
         instances.push_back(inst);
     }
+    m.applySolidFlags(instances);
     m.instanceBuffer.upload(instances.data(), instances.size());
     m.instancesHost = instances;
     m.movingInstances = !motionXforms.empty();
@@ -2127,8 +2474,14 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
                 materials[id] = g;
     }
     anyBeckmann = false;
+    anyFullShading = false;
+    customAovNames = scene.customAovs;
     for (const Material& mat : scene.materials)
-        anyBeckmann = anyBeckmann || mat.beckmann || mat.coatBeckmann;
+    {
+        anyBeckmann = anyBeckmann || mat.beckmann || mat.coatBeckmann || mat.ashikhmin || mat.coatAshikhmin;
+        anyFullShading = anyFullShading || mat.diffuseRoughness != 0.0f || mat.ashikhmin || mat.coatAshikhmin ||
+                         mat.specularCurve > 0.0f || mat.coatCurve > 0.0f || mat.metalFullColour || mat.shadowCatcher;
+    }
     anyHair = false;
     for (const Material& mat : scene.materials)
         anyHair = anyHair || mat.hair;
@@ -2147,12 +2500,36 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
         GpuMaterial g = materials[mat.blendBase];
         g.blendCount = 1;
         g.blendMaterial[0] = mat.blendBase;
+        // How much light a material is expected to return (a rough guess from its plain values; a textured
+        // colour counts as mid grey): the blender's pick leans towards the brighter ones by its square root.
+        // BV_BLEND_PICK=0: plain pick by weight.
+        auto pickOf = [&](const Material& x) {
+            if (const char* e = std::getenv("BV_BLEND_PICK"); e && e[0] == '0')
+                return 1.0f;
+            auto lum = [](const Vec3& c, const TextureRef& t) {
+                return t.connected() ? 0.5f : 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+            };
+            const float base = lum(x.baseColor, x.baseColorTexture);
+            const float sss = lum(x.subsurfaceColor, x.subsurfaceColorTexture);
+            float est = x.baseWeight * base * (1.0f - x.subsurfaceWeight) + x.subsurfaceWeight * sss;
+            est = est * (1.0f - x.metalness) + x.metalness * base;
+            est = est * (1.0f - x.transmissionWeight) + x.transmissionWeight * 0.8f;
+            est += 0.08f * x.specularWeight + 0.05f * x.coatWeight + (x.emissionWeight > 0.0f ? 1.0f : 0.0f);
+            if (x.subsurfaceWeightTexture.connected() || x.metalnessTexture.connected())
+                est = std::max(est, 0.5f);
+            return std::sqrt(std::clamp(est, 0.04f, 1.0f));
+        };
+        g.blendPick[0] = pickOf(scene.materials[mat.blendBase]);
         g.blendMaskGraphs = 0;
+        g.blendAdditive = 0;
         GpuTexRef* masks = &g.baseColorTex;
-        for (const auto& [layer, mask] : mat.blendLayers)
+        for (size_t entry = 0; entry < mat.blendLayers.size(); ++entry)
         {
+            const auto& [layer, mask] = mat.blendLayers[entry];
             if (g.blendCount >= 7 || layer >= scene.materials.size() || scene.materials[layer].blendBase >= 0)
                 continue;
+            if ((mat.blendAdditive >> entry) & 1u)
+                g.blendAdditive |= 1u << (g.blendCount - 1);
             GpuTexRef r;
             if (mask.node >= 0)
             {
@@ -2167,6 +2544,7 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
             else
                 r = textures.reference(mask, false, scene.textureFolder);
             masks[g.blendCount - 1] = r;
+            g.blendPick[g.blendCount] = pickOf(scene.materials[layer]);
             g.blendMaterial[g.blendCount++] = int32_t(layer);
         }
         materials[i] = g;
@@ -2177,6 +2555,29 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
         compiled.ops.push_back(GpuShaderOp{});
     if (compiled.table.empty())
         compiled.table.push_back(0.0f);
+    materialSolid.assign(materials.size(), false);
+    for (size_t i = 0; i < materials.size(); ++i)
+        materialSolid[i] = materials[i].opacity >= 1.0f && materials[i].opacityTex.texture < 0 &&
+                           materials[i].opacityTex.program < 0 && !(materials[i].transmissionWeight > 0.0f);
+    {
+        auto cutout = [](const GpuMaterial& g) {
+            return g.opacity < 1.0f || g.opacityTex.texture >= 0 || g.opacityTex.program >= 0;
+        };
+        bool any = false, inBlender = false;
+        for (const GpuMaterial& g : materials)
+        {
+            any = any || cutout(g);
+            if (g.blendCount > 0)
+            {
+                // (The any-hit sees a blender's base only; a cut-out layer must be decided per picked layer.)
+                inBlender = inBlender || cutout(g);
+                for (uint32_t k = 0; k < g.blendCount; ++k)
+                    if (g.blendMaterial[k] >= 0 && size_t(g.blendMaterial[k]) < materials.size())
+                        inBlender = inBlender || cutout(materials[size_t(g.blendMaterial[k])]);
+            }
+        }
+        cutoutAnyHit = any && !inBlender && std::getenv("BV_CUTOUT_ANYHIT"); // off by default: measured no gain (ICE_Reflect, 2026-12-01)
+    }
     // Which materials run node graphs in their closest hit (decides the hit program per geometry).
     materialGraphs.assign(materials.size(), false);
     materialVectorDisplacement.assign(materials.size(), 0);
@@ -2184,10 +2585,14 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
         materialVectorDisplacement[i] = scene.materials[i].displacementVector;
     for (size_t i = 0; i < materials.size(); ++i)
         materialGraphs[i] = materials[i].graphInputs || materials[i].normalMapTex.program >= 0 ||
-                            materials[i].bumpMapTex.program >= 0 || materials[i].blendCount > 0;
+                            materials[i].bumpMapTex.program >= 0 || materials[i].blendCount > 0 ||
+                            materials[i].aovStoreCount > 0; // (custom passes are written by the graph hit program)
+    materialStores.assign(materials.size(), false);
+    for (size_t i = 0; i < materials.size(); ++i)
+        materialStores[i] = materials[i].aovStoreCount > 0;
     graphsTrace = false;
     for (const GpuShaderOp& op : compiled.ops)
-        graphsTrace = graphsTrace || op.op == OpOcclusion || op.op == OpCurvature || op.op == OpRoundCorners;
+        graphsTrace = graphsTrace || op.op == OpOcclusion || op.op == OpCurvature || op.op == OpRoundCorners || op.op == OpFauxVolume;
     shaderOps.upload(compiled.ops.data(), compiled.ops.size());
     shaderTable.upload(compiled.table.data(), compiled.table.size());
     attributeNames = compiled.attributes;
@@ -2505,6 +2910,25 @@ void Renderer::Impl::uploadLights(const Scene& scene)
         domeColCdf.release();
         domeCdfKey.clear();
     }
+    // Choosing which light to sample by how much each should give (lights.h lightPickWeight): GpuLight::pick is
+    // the light's brightness in the units that function expects. Only for the light kinds it knows, and few
+    // enough lights that weighing them all at every shading point stays cheap. BV_LIGHT_PICK=0: even choice.
+    lightPick = gpuLights.size() >= 2 && gpuLights.size() <= 16;
+    for (GpuLight& g : gpuLights)
+    {
+        const float lum = 0.2126f * g.radiance.x + 0.7152f * g.radiance.y + 0.0722f * g.radiance.z;
+        switch (g.type)
+        {
+        case LightPoint: g.pick = g.radius > 0.0f ? lum * kPi * g.radius * g.radius : lum; break; // as an intensity
+        case LightRect:
+        case LightDisk: g.pick = lum * g.area; break;
+        case LightDirectional: g.pick = lum; break;
+        case LightDome: g.pick = lum * kPi * (g.texture >= 0 ? domeMeanLum : 1.0f); break;
+        default: lightPick = false; break; // cylinder, mesh, glowing volume: even choice for the whole scene
+        }
+    }
+    if (const char* e = std::getenv("BV_LIGHT_PICK"))
+        lightPick = lightPick && e[0] != '0';
     lightBuffer.upload(gpuLights.data(), gpuLights.size());
     anyPhotonShadows = false;
     for (GpuLight& g : gpuLights)
@@ -2553,10 +2977,7 @@ void Renderer::updateShading(const Scene& scene)
             const bool g = m.materialGraphs[rec.data.materialId];
             anyGraphs = anyGraphs || g;
             const GeomType type = rec.data.type;
-            BV_OPTIX(optixSbtRecordPackHeader(type == GeomType::Spheres  ? (g ? m.hitSpheresGraphsGroup : m.hitSpheresGroup)
-                                              : type == GeomType::Curves ? (g ? m.hitCurvesGraphsGroup : m.hitCurvesGroup)
-                                                                         : (g ? m.hitTrianglesGraphsGroup : m.hitTrianglesGroup),
-                                              &rec));
+            BV_OPTIX(optixSbtRecordPackHeader(m.hitGroupFor(type, rec.data.materialId), &rec));
         }
         m.hitRecords.upload(m.hostHitRecords.data(), m.hostHitRecords.size());
         if (anyGraphs != m.graphStack)
@@ -2564,6 +2985,16 @@ void Renderer::updateShading(const Scene& scene)
     }
     if (m.graphsTrace != m.traceStack || (m.anyNested || m.fullPrograms()) != m.nestedStack)
         m.setStackSize(m.graphStack, m.graphsTrace); // an occlusion/curvature node or hair came or went
+    if (m.applySolidFlags(m.instancesHost))
+    {
+        // A material became see-through or solid: its objects' shadow handling changes (top level rebuilt).
+        m.instanceBuffer.upload(m.instancesHost.data(), m.instancesHost.size());
+        OptixBuildInput iasInput = {};
+        iasInput.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+        iasInput.instanceArray.instances = m.instanceBuffer.d();
+        iasInput.instanceArray.numInstances = uint32_t(m.instancesHost.size());
+        m.sceneHandle = m.buildAccel(iasInput, m.iasBuffer, false);
+    }
     m.uploadLights(scene);
     m.textures.upload();
     m.warnings.insert(m.warnings.end(), m.textures.warnings.begin(), m.textures.warnings.end());
@@ -2634,6 +3065,18 @@ void Renderer::Impl::buildDomeDistribution(const ImageRGBA& img)
     domeWidth = w;
     domeHeight = h;
     domeIntegral = total;
+    {
+        // Average brightness over the sphere (for choosing which light to sample).
+        double sum = 0, weight = 0;
+        for (uint32_t y = 0; y < h; ++y)
+        {
+            const double sinTheta = std::sin(kPi * (y + 0.5f) / h);
+            for (uint32_t x = 0; x < w; ++x)
+                sum += lum[size_t(y) * w + x] * sinTheta;
+            weight += sinTheta * w;
+        }
+        domeMeanLum = weight > 0 ? float(sum / weight) : 1.0f;
+    }
 }
 
 const std::vector<std::string>& Renderer::warnings() const { return impl_->warnings; }
@@ -2921,6 +3364,14 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
     lp.maxTotal = std::max(settings.maxTotal, 1u);
     lp.maxCombined = settings.maxCombined;
     lp.maxTransparency = settings.maxTransparency;
+    lp.cutoutAnyHit = m.cutoutAnyHit ? 1u : 0u;
+    {
+        // BV_SAMPLER=random: plain random numbers throughout (as before 2026-12-01); otherwise the pixel and lens
+        // positions come from the low-discrepancy pattern (any patternDims > 0; see patternPair in pathtracer.cu).
+        const char* sampler = std::getenv("BV_SAMPLER");
+        const char* dims = std::getenv("BV_PATTERN_DIMS");
+        lp.patternDims = sampler && std::string(sampler) == "random" ? 0u : dims ? uint32_t(std::max(0, std::atoi(dims))) : 16u;
+    }
     lp.maxSubsurfaceSteps = settings.maxSubsurfaceSteps;
     lp.clampIndirect = settings.clampIndirect;
     lp.caustics = settings.caustics ? 1u : 0u;
@@ -2960,7 +3411,19 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
     // hard light, 0.196 against 0.200, but under the soft light of the first big artist scene it
     // took 19% of the red where Redshift's own SSS changes 1%. Bit 1 = probes along the surface too.)
     lp.sssLongShare = 0.0f;
-    lp.sssSideProbes = 0;
+    // 2026-11-30: probes along the surface are ON (bit 1), with the spread width 2.3 times what the slab fit gave
+    // (kSssWider in the Maya translator). Fitted to an artist's back-lit scene (balls and a cube on a floor, dark red
+    // shader, one light from behind; Redshift's own render): rims, cube edges and faces round the corner from
+    // the light within ~10%, thick bodies dark. The flat-slab shadow edge still fits (within 0.012), because on a
+    // flat surface the sideways probes find nothing and hand their light back where it went in.
+    lp.sssSideProbes = (settings.subsurfaceInGi ? 0u : 4u) | 1u; // bit 4: subsurface in bounced light drawn as matte
+    lp.sssThroughAmount = std::max(settings.subsurfaceThinAmount, 0.0f);
+    lp.sssSpreadRatio = 1.0f / 2.3f;
+    if (const char* e = std::getenv("BV_SSS_WIDER")) // (test knob: see kSssWider in the Maya translator)
+        lp.sssSpreadRatio = 1.0f / std::max(float(std::atof(e)), 1e-3f);
+    lp.sssThroughDepth = std::max(settings.subsurfaceThinDepth, 0.0f);
+    if (settings.subsurfaceFast)
+        lp.sssSideProbes |= 16u; // bit 16: everywhere (no scatter rays; the SSS pass is kept)
     if (const char* e = std::getenv("BV_SSS_TAIL")) // (tuning against Redshift; see CLAUDE.md)
         lp.sssLongShare = std::clamp(float(std::atof(e)), 0.0f, 1.0f);
     if (const char* e = std::getenv("BV_SSS_SIDE"))
@@ -2984,6 +3447,7 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
     lp.motionKeySpan = m.motionKeySpan;
     lp.lights = m.lightBuffer.as<GpuLight>();
     lp.lightCount = m.lightCount;
+    lp.lightPick = m.lightPick ? 1u : 0u;
     lp.domeLight = m.domeLight;
     lp.lightTris = m.meshLights ? m.lightTris.as<float3>() : nullptr;
     lp.lightTriCdf = m.meshLights ? m.lightTriCdf.as<float>() : nullptr;
@@ -3073,8 +3537,12 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
     const std::vector<BucketSlot> order =
         settings.bucket ? bucketOrder(lp.regionX, lp.regionY, launchW, launchH, bs, settings.bucketOrder)
                         : std::vector<BucketSlot>{};
+    // (How many pixels are worked on at once: BV_BUCKET_POOL=<side>, as side x side pixels. Test aid.)
+    uint32_t poolSide = 1024u; // (measured on an RTX 5080, 1080p: 384 -> 1024 = 5% faster, 2048 no better)
+    if (const char* e = std::getenv("BV_BUCKET_POOL"))
+        poolSide = uint32_t(std::clamp(std::atoi(e), 64, 8192));
     const uint32_t slotCount =
-        settings.bucket ? std::clamp((384u * 384u) / (bs * bs), 1u, uint32_t(order.size())) : 1u;
+        settings.bucket ? std::clamp((poolSide * poolSide) / (bs * bs), 1u, uint32_t(order.size())) : 1u;
 
     // Adaptive sampling buffers (one "still working" counter per bucket slot).
     DeviceBuffer sumL2, active, slotsBuffer;
@@ -3090,6 +3558,32 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
         lp.adaptiveThreshold = std::max(settings.adaptiveThreshold, 1e-5f);
     }
 
+    // Learned light choice: per 8 x 8 pixel tile, what sampling each light has returned so far (see lights.h).
+    // The GPU adds to one copy during a launch and reads the other; they are made equal between launches.
+    // BV_LIGHT_LEARN=0: off.
+    DeviceBuffer lightStats, lightStatsNew;
+    {
+        const char* e = std::getenv("BV_LIGHT_LEARN");
+        if (m.lightPick && m.lightCount <= kLightStatsStride && !(e && e[0] == '0'))
+        {
+            const uint32_t tilesX = (w + (1u << kLightTileShift) - 1) >> kLightTileShift;
+            const uint32_t tilesY = (h + (1u << kLightTileShift) - 1) >> kLightTileShift;
+            const size_t bytes = size_t(tilesX) * tilesY * kLightStatsStride * sizeof(float);
+            lightStats.alloc(bytes);
+            lightStatsNew.alloc(bytes);
+            BV_CUDA(cudaMemset(lightStats.as<void>(), 0, bytes));
+            BV_CUDA(cudaMemset(lightStatsNew.as<void>(), 0, bytes));
+            lp.lightStats = lightStats.as<float>();
+            lp.lightStatsNew = lightStatsNew.as<float>();
+            lp.lightTilesX = tilesX;
+        }
+    }
+    auto shareLightStats = [&]() {
+        if (lp.lightStats)
+            BV_CUDA(cudaMemcpyAsync(lightStats.as<void>(), lightStatsNew.as<void>(), lightStats.size(),
+                                    cudaMemcpyDeviceToDevice, m.stream));
+    };
+
     bool stopped = false;
     if (!settings.bucket)
     {
@@ -3102,6 +3596,7 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
                 BV_CUDA(cudaMemsetAsync(active.as<void>(), 0, sizeof(uint32_t), m.stream));
             BV_CUDA(cudaMemcpyAsync(paramsBuffer.as<void>(), &lp, sizeof(lp), cudaMemcpyHostToDevice, m.stream));
             BV_OPTIX(optixLaunch(m.pipeline, m.stream, paramsBuffer.d(), sizeof(lp), &sbt, launchW, launchH, 1));
+            shareLightStats();
             BV_CUDA(cudaStreamSynchronize(m.stream));
             done += lp.samplesPerLaunch;
             bool finished = false;
@@ -3149,6 +3644,7 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
                                     cudaMemcpyHostToDevice, m.stream));
             BV_CUDA(cudaMemcpyAsync(paramsBuffer.as<void>(), &lp, sizeof(lp), cudaMemcpyHostToDevice, m.stream));
             BV_OPTIX(optixLaunch(m.pipeline, m.stream, paramsBuffer.d(), sizeof(lp), &sbt, largest, bs, slotCount));
+            shareLightStats();
             if (adaptive)
                 BV_CUDA(cudaMemcpyAsync(stillGoing.data(), active.as<void>(), slotCount * sizeof(uint32_t),
                                         cudaMemcpyDeviceToHost, m.stream));
@@ -3188,6 +3684,8 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
     m.lastParams.adaptiveSumL2 = nullptr; // (freed with this call)
     m.lastParams.adaptiveActive = nullptr;
     m.lastParams.buckets = nullptr;
+    m.lastParams.lightStats = nullptr;
+    m.lastParams.lightStatsNew = nullptr;
     return finishRender(start, w, h);
 }
 
@@ -3232,9 +3730,10 @@ bool Renderer::postFx(const PostFxSettings& settings, const float* beauty, uint3
         if ((m.aovMask & (1u << a.id)) && m.aovSlot[a.id] >= 0 &&
             m.aovBuffer.size() >= (size_t(m.aovSlot[a.id]) + 1) * pixels * sizeof(float4))
             in.passes[a.key] = {m.aovBuffer.as<float4>() + size_t(m.aovSlot[a.id]) * pixels, a.channels == 1,
-                                a.id == AovReflStrength || a.id == AovRefrDepth};
+                                aovRatioChannel(a.id) == 1};
     // Always there (no pass needed): normals and depth from the denoiser's normal buffer.
     in.normals = m.normal.as<float4>();
+    in.cover = m.albedo.as<float4>();
     in.objectIds = m.objectIds.size() >= pixels * sizeof(float) ? m.objectIds.as<float>() : nullptr;
     in.objectCover = m.objectCover.size() >= pixels * sizeof(float4) ? m.objectCover.as<float4>() : nullptr;
     // Post FX groups name their objects: the IDs those have in this scene.
@@ -3399,6 +3898,8 @@ RenderResult Renderer::finishRender(std::chrono::steady_clock::time_point start,
     result.sceneBuildSeconds = m.sceneBuildSeconds;
     result.sceneMemoryMb = double(m.memFreeStart > m.memFreeEnd ? m.memFreeStart - m.memFreeEnd : 0) / (1024.0 * 1024.0);
     result.sceneMemoryPeakMb = double(m.memFreeStart > m.memFreeLowest ? m.memFreeStart - m.memFreeLowest : 0) / (1024.0 * 1024.0);
+    m.noteMemory(); // (the frame's buffers are still held)
+    result.gpuPeakMb = gpuMemoryPeakMb();
     result.width = w;
     result.height = h;
 
@@ -3443,6 +3944,12 @@ RenderResult Renderer::finishRender(std::chrono::steady_clock::time_point start,
         result.albedo[i * 3 + 2] = host[i].z * inv;
         result.alpha[i] = host[i].w * inv;
     }
+    {
+        double total = 0;
+        for (size_t i = 0; i < pixels; ++i)
+            total += counts[i].w;
+        result.averageSamples = pixels ? total / double(pixels) : 0.0;
+    }
 
     // AOVs: averaged over the sample count like the beauty.
     for (const AovInfo& info : aovList())
@@ -3454,6 +3961,8 @@ RenderResult Renderer::finishRender(std::chrono::steady_clock::time_point start,
                            cudaMemcpyDeviceToHost));
         AovImage img;
         img.info = &info;
+        if (info.id >= AovCustom0 && info.id < AovCustom0 + kCustomAovs && info.id - AovCustom0 < m.customAovNames.size())
+            img.name = m.customAovNames[info.id - AovCustom0];
         img.pixels.resize(pixels * info.channels);
         // Ray distance guides: summed distance / samples that had one.
         const int ratio = aovRatioChannel(info.id);
@@ -3611,9 +4120,48 @@ bool Renderer::currentAov(uint32_t id, std::vector<float>& rgba, uint32_t& width
     const Impl& m = *impl_;
     width = m.width;
     height = m.height;
-    if (id >= AovCount || !(m.aovMask & (1u << id)) || m.aovSlot[id] < 0)
-        return false;
     const size_t pixels = size_t(m.width) * m.height;
+    if (id >= AovCount || !(m.aovMask & (1u << id)) || m.aovSlot[id] < 0)
+    {
+        // Normals, depth and the object ID come with every render (the denoiser's normal buffer and the
+        // object-ID image): shown from those when the pass itself wasn't asked for.
+        if ((id != AovNormals && id != AovDepth && id != AovObjectId) || !pixels || !m.haveParams ||
+            m.normal.size() < pixels * sizeof(float4) || m.albedo.size() < pixels * sizeof(float4))
+            return false;
+        if (id == AovObjectId && m.objectIds.size() < pixels * sizeof(float))
+            return false;
+        BV_CUDA(cudaSetDevice(m.device));
+        std::vector<float4> b(pixels), a(pixels), nrm(pixels);
+        std::vector<float> ids;
+        BV_CUDA(cudaMemcpy(b.data(), m.beauty.as<void>(), pixels * sizeof(float4), cudaMemcpyDeviceToHost));
+        BV_CUDA(cudaMemcpy(a.data(), m.albedo.as<void>(), pixels * sizeof(float4), cudaMemcpyDeviceToHost));
+        BV_CUDA(cudaMemcpy(nrm.data(), m.normal.as<void>(), pixels * sizeof(float4), cudaMemcpyDeviceToHost));
+        if (id == AovObjectId)
+        {
+            ids.resize(pixels);
+            BV_CUDA(cudaMemcpy(ids.data(), m.objectIds.as<float>(), pixels * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        rgba.resize(pixels * 4);
+        for (size_t i = 0; i < pixels; ++i)
+        {
+            const float inv = b[i].w > 0 ? 1.0f / b[i].w : 0.0f;
+            float* o = &rgba[i * 4];
+            if (id == AovObjectId)
+                o[0] = o[1] = o[2] = ids[i];
+            else if (id == AovDepth)
+                o[0] = o[1] = o[2] = nrm[i].w * inv;
+            else
+            {
+                const float l = std::sqrt(nrm[i].x * nrm[i].x + nrm[i].y * nrm[i].y + nrm[i].z * nrm[i].z);
+                const float s = l > 0 ? 1.0f / l : 0.0f;
+                o[0] = nrm[i].x * s;
+                o[1] = nrm[i].y * s;
+                o[2] = nrm[i].z * s;
+            }
+            o[3] = a[i].w * inv;
+        }
+        return true;
+    }
     if (!pixels || m.aovBuffer.size() < (size_t(m.aovSlot[id]) + 1) * pixels * sizeof(float4))
         return false;
     BV_CUDA(cudaSetDevice(m.device));

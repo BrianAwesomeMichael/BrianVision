@@ -237,10 +237,59 @@ __device__ void worley(float3 p, uint32_t seed, float& f1, float& f2)
             }
 }
 
+// The blend across a block's wall: flat in the block's middle, a smooth step towards its neighbours that
+// takes up the outer part of the block (so blocks are slightly domed, not flat with hairline walls). 0.36:
+// the blend takes 28% of the block's width. Chosen against Redshift's render of Maxon's Box Noise as a
+// colour and as a bump (scratchpad calib/): 0.42 gave scratch-like lines as a bump, 0.25 was too blurred.
+#ifndef BV_BOX_EDGE_START
+#define BV_BOX_EDGE_START 0.36f
+#endif
+__device__ __forceinline__ float boxEdge(float t)
+{
+    t = fminf(fmaxf((t - BV_BOX_EDGE_START) / (1.0f - 2.0f * BV_BOX_EDGE_START), 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+__device__ __forceinline__ float boxCorner(int x, int y, int z, uint32_t seed)
+{
+    uint32_t h = hash3i(x, y, z, seed);
+    return sgRand(h);
+}
+
+// Block noise, 0..1: one random value per unit block, blended only near the walls (crisp), or smoothly all
+// the way across (soft: plain value noise).
+__device__ float boxNoise(float3 p, uint32_t seed, bool crisp)
+{
+    const float fx = floorf(p.x), fy = floorf(p.y), fz = floorf(p.z);
+    const int ix = int(fx), iy = int(fy), iz = int(fz);
+    const float u = crisp ? boxEdge(p.x - fx) : fade(p.x - fx), v = crisp ? boxEdge(p.y - fy) : fade(p.y - fy),
+                w = crisp ? boxEdge(p.z - fz) : fade(p.z - fz);
+    return lerpf(lerpf(lerpf(boxCorner(ix, iy, iz, seed), boxCorner(ix + 1, iy, iz, seed), u),
+                       lerpf(boxCorner(ix, iy + 1, iz, seed), boxCorner(ix + 1, iy + 1, iz, seed), u), v),
+                 lerpf(lerpf(boxCorner(ix, iy, iz + 1, seed), boxCorner(ix + 1, iy, iz + 1, seed), u),
+                       lerpf(boxCorner(ix, iy + 1, iz + 1, seed), boxCorner(ix + 1, iy + 1, iz + 1, seed), u), v),
+                 w);
+}
+
 // A noise value in 0..1 at p.
 __device__ float noiseValue(uint32_t type, float3 p, int octaves, float gain, float lacunarity, uint32_t seed)
 {
     octaves = max(1, min(octaves, 12));
+    if (type == NoiseBox)
+    {
+        float sum = 0.0f, amp = 1.0f, norm = 0.0f;
+        for (int o = 0; o < octaves; ++o)
+        {
+            // The two biggest sizes of block have crisp walls; the detail inside them is soft (as Redshift's
+            // render of Maxon's Box Noise looks: with every octave crisp the finest grid dominated a bump made
+            // from it). Each octave is shifted, so walls don't line up.
+            sum += amp * boxNoise(p + f3(0.31f, 0.67f, 0.43f) * float(o), seed + uint32_t(o) * 131u, o < 2);
+            norm += amp;
+            amp *= gain;
+            p = p * lacunarity;
+        }
+        return sum / norm;
+    }
     if (type == NoiseCell || type == NoiseVoronoiEdges)
     {
         float sum = 0.0f, amp = 1.0f, norm = 0.0f;
@@ -1011,6 +1060,95 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
             r = make_float4(0.5f + 0.5f * nr.x, 0.5f + 0.5f * nr.y, 0.5f + 0.5f * nr.z, 1.0f);
             break;
         }
+        case OpFlakes:
+        {
+            const float3 src = op.i[2] == 2 ? f3(ctx.uv.x, ctx.uv.y, 0.0f) : op.i[2] == 0 ? ctx.P : ctx.Po;
+            const float3 q = src * (1.0f / fmaxf(op.f[0], 1e-6f));
+            const float3 cell = f3(floorf(q.x), floorf(q.y), floorf(q.z));
+            const uint32_t h = hash3i(int(cell.x), int(cell.y), int(cell.z), uint32_t(op.i[0]) * 2654435761u);
+            float on = (h >> 8) * (1.0f / 16777216.0f) < op.f[1] ? 1.0f : 0.0f;
+            const uint32_t h2 = sgHash(h);
+            if (op.i[1] == 1)
+            {
+                // Normal map: a flake covers a ball of flake size around the cell's middle; tilted at random.
+                const float3 d = q - cell - f3(0.5f);
+                if (dot(d, d) > 0.25f * op.f[3] * op.f[3])
+                    on = 0.0f;
+                const uint32_t h3 = sgHash(h2);
+                const float tx = ((h2 >> 8) * (1.0f / 16777216.0f) * 2.0f - 1.0f) * op.f[2];
+                const float ty = ((h3 >> 8) * (1.0f / 16777216.0f) * 2.0f - 1.0f) * op.f[2];
+                const float3 n = on > 0.0f ? normalize(f3(tx, ty, 1.0f)) : f3(0.0f, 0.0f, 1.0f);
+                r = f4(n * 0.5f + f3(0.5f), on);
+                break;
+            }
+            r = f4(f3(on), (h2 >> 8) * (1.0f / 16777216.0f));
+            break;
+        }
+        case OpFauxVolume:
+        {
+            const float3 dir = ctx.V * -1.0f;
+            float value = 0.0f;
+            if (st.canTrace && ctx.front)
+            {
+                const float maxD = fmaxf(op.f[3], 1e-3f);
+                bool again = st.ray == 0, found = false;
+                float length = 0.0f;
+                if (st.ray > 0 && st.answer >= 0.0f)
+                {
+                    // Another object inside (when asked), or a surface facing us (a fold of the same object): go on.
+                    const bool other = op.i[0] != 0 && __float_as_uint(st.tMax) != ctx.instance;
+                    if ((other || dot(st.dir, dir) < 0.0f) && st.ray < 6)
+                    {
+                        st.accum += st.answer + 1e-3f;
+                        again = st.accum < maxD;
+                    }
+                    else
+                    {
+                        found = true;
+                        length = st.accum + st.answer;
+                    }
+                }
+                if (again)
+                {
+                    st.origin = ctx.P + dir * (1e-3f + st.accum);
+                    st.dir = dir;
+                    st.tMax = maxD - st.accum;
+                    ++st.ray;
+                    st.needTrace = kTraceSurface;
+                    st.pc = k;
+                    return;
+                }
+                if (found)
+                {
+                    float density = op.f[0] * in(1).x;
+                    if (op.f[2] > 0.0f && op.f[1] > 0.0f)
+                    {
+                        // One random point on the way through, in object space (the pattern moves with the object):
+                        // the ray's direction rebuilt from the surface's own directions there.
+                        uint32_t s = sgHash(ctx.seed ^ (k * 7919u) ^ 0x7f4a7c15u);
+                        const float u = sgRand(s);
+                        const float3 a = ctx.dpdu, b = ctx.dpdv, c = ctx.N;
+                        const float det = dot(a, cross(b, c));
+                        float3 po = ctx.Po;
+                        if (fabsf(det) > 1e-20f)
+                        {
+                            const float ca = dot(dir, cross(b, c)) / det, cb = dot(dir, cross(c, a)) / det, cc = dot(dir, cross(a, b)) / det;
+                            const float scale = sqrtf(dot(ctx.dpduObj, ctx.dpduObj) / fmaxf(dot(a, a), 1e-20f));
+                            po = po + (ctx.dpduObj * ca + ctx.dpdvObj * cb + ctx.No * (cc * scale)) * (u * length);
+                        }
+                        const float n = noiseValue(NoiseFractal, po * (1.0f / op.f[1]), max(1, op.i[1]), 0.5f, 2.0f, uint32_t(op.i[3]));
+                        density *= lerpf(1.0f, 2.0f * n, fminf(op.f[2], 1.0f));
+                    }
+                    const float tau = fmaxf(density, 0.0f) * length;
+                    value = op.i[2] == 1 ? __expf(-tau) : 1.0f - __expf(-tau);
+                }
+            }
+            st.ray = 0;
+            st.accum = 0.0f;
+            const float3 colour = rgb(in(0));
+            r = make_float4(colour.x * value * op.f[4], colour.y * value * op.f[4], colour.z * value * op.f[4], value);
+            break;
+        }
         case OpSetUv:
         {
             if (op.i[0] == 0)
@@ -1041,6 +1179,54 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
                 r = f4(0.0f);
                 break;
             }
+            if (op.i[0] == 5)
+            {
+                // UV Projection: the point moved into the projection's frame (offset, turn, scale), then by kind.
+                float3 p = (op.i[1] == 1 ? ctx.Po : ctx.P) - f3(op.f[3], op.f[4], op.f[5]);
+                p = rotateXYZ(p, -op.f[6], -op.f[7], -op.f[8]);
+                p = mul3(p, f3(op.f[0], op.f[1], op.f[2]));
+                float2 uv;
+                const int kind = op.i[2];
+                if (kind == 2 || kind == 3 || kind == 4)
+                {
+                    const float u = 0.5f + atan2f(p.x, p.z) / (2.0f * fmaxf(op.f[9], 1e-3f));
+                    if (kind == 2)
+                    {
+                        const float lat = asinf(fminf(fmaxf(p.y / fmaxf(length(p), 1e-12f), -1.0f), 1.0f));
+                        uv = make_float2(u, 0.5f + lat / (2.0f * fmaxf(op.f[10], 1e-3f)));
+                    }
+                    else if (kind == 3)
+                        uv = make_float2(u, p.y + 0.5f);
+                    else
+                    {
+                        // Ball: the whole image wrapped round from the front (+z) to a point at the back.
+                        const float3 d = normalize(p);
+                        const float a = acosf(fminf(fmaxf(d.z, -1.0f), 1.0f)) / kPi; // 0 front .. 1 back
+                        const float l = sqrtf(d.x * d.x + d.y * d.y);
+                        uv = l > 1e-9f ? make_float2(0.5f + 0.5f * a * d.x / l, 0.5f + 0.5f * a * d.y / l) : make_float2(0.5f, 0.5f);
+                    }
+                }
+                else if (kind == 5)
+                {
+                    // Cubic: planar along the axis the surface faces most.
+                    const float3 n = op.i[1] == 1 ? ctx.No : ctx.N;
+                    const float ax = fabsf(n.x), ay = fabsf(n.y), az = fabsf(n.z);
+                    uv = ax >= ay && ax >= az ? make_float2(p.z, p.y) : ay >= az ? make_float2(p.x, p.z) : make_float2(p.x, p.y);
+                    uv = make_float2(uv.x + 0.5f, uv.y + 0.5f);
+                }
+                else
+                    uv = make_float2(p.x + 0.5f, p.y + 0.5f); // planar, along z
+                uv = make_float2(uv.x * op.f[11] + op.f[13], uv.y * op.f[12] + op.f[14]);
+                if (op.f[15] != 0.0f)
+                {
+                    const float c = cospif(2.0f * op.f[15]), s = sinpif(2.0f * op.f[15]);
+                    const float du = uv.x - 0.5f, dv = uv.y - 0.5f;
+                    uv = make_float2(0.5f + c * du - s * dv, 0.5f + s * du + c * dv);
+                }
+                ctx.uv = uv;
+                r = f4(0.0f);
+                break;
+            }
             float3 p = op.i[1] == 1 ? ctx.Po : ctx.P;
             p = rotateXYZ(p, op.f[6], op.f[7], op.f[8]);
             p = mul3(p, f3(op.f[0], op.f[1], op.f[2])) + f3(op.f[3], op.f[4], op.f[5]);
@@ -1059,6 +1245,9 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
         }
         case OpMatCap:
             r = in(0);
+            break;
+        case OpUvProjection:
+            r = f4(rgb(in(0)), in(1).x);
             break;
         case OpCameraMap:
         {

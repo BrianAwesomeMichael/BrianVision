@@ -1,0 +1,32 @@
+// Attribute Editor layout for bvStoreIntegerToAOV: a material passed through, plus up to 8 values written to custom AOVs by name.
+
+global proc AEbvStoreIntegerToAOVTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Plug the material into Beauty Input and this node into the shading group. Each named AOV gets its value where the camera sees this material (a custom AOV is saved as its own layer / file with that name; AOVs must be on in Render Settings).\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Beauty" -collapse false;
+        editorTemplate -label "Beauty Input" -addControl "beauty_input";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "AOVs" -collapse false;
+        editorTemplate -label "AOV 1 Name" -addControl "aov_name0";
+        editorTemplate -label "AOV 1 Value" -addControl "aov_input0";
+        editorTemplate -label "AOV 2 Name" -addControl "aov_name1";
+        editorTemplate -label "AOV 2 Value" -addControl "aov_input1";
+        editorTemplate -label "AOV 3 Name" -addControl "aov_name2";
+        editorTemplate -label "AOV 3 Value" -addControl "aov_input2";
+        editorTemplate -label "AOV 4 Name" -addControl "aov_name3";
+        editorTemplate -label "AOV 4 Value" -addControl "aov_input3";
+        editorTemplate -label "AOV 5 Name" -addControl "aov_name4";
+        editorTemplate -label "AOV 5 Value" -addControl "aov_input4";
+        editorTemplate -label "AOV 6 Name" -addControl "aov_name5";
+        editorTemplate -label "AOV 6 Value" -addControl "aov_input5";
+        editorTemplate -label "AOV 7 Name" -addControl "aov_name6";
+        editorTemplate -label "AOV 7 Value" -addControl "aov_input6";
+        editorTemplate -label "AOV 8 Name" -addControl "aov_name7";
+        editorTemplate -label "AOV 8 Value" -addControl "aov_input7";
+    editorTemplate -endLayout;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}
