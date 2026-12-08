@@ -12,21 +12,25 @@
 #include "bv/scene.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace bv
 {
 
-// An image as float RGBA, sampled bilinearly, clamped at the edges (0..1 UV space; no UDIM tiles). Row 0 is the top of the image,
+// Float RGBA, sampled bilinearly and clamped at each image's edges. Row 0 is the top of the image,
 // so v = 0 is the bottom row (as the renderer's textures).
 struct FurImage
 {
     int width = 0, height = 0;
     std::vector<float> rgba; // width * height * 4
     std::string path;
-    bool valid() const { return width > 0 && height > 0 && rgba.size() == size_t(width) * size_t(height) * 4; }
+    std::map<int, FurImage> tiles;
+    bool valid() const { return !tiles.empty() || (width > 0 && height > 0 && rgba.size() == size_t(width) * size_t(height) * 4); }
     void sample(float u, float v, float out[4]) const;
+    // tileUv selects the tile at a triangle edge. Returns false without writing out when the image is missing.
+    bool trySample(Vec2 uv, Vec2 tileUv, float out[4]) const;
 };
 
 // Reads PNG (8 or 16 bit), JPG, TGA, BMP, HDR, EXR. colour = false: data, values as stored (0..1 for
