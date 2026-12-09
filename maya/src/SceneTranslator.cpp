@@ -26,6 +26,9 @@
 #include <cstdio>
 #include <maya/MFloatVectorArray.h>
 #include <maya/MFnAttribute.h>
+#include <maya/MFnDoubleArrayData.h>
+#include <maya/MFnTypedAttribute.h>
+#include <maya/MFnVectorArrayData.h>
 #include <maya/MGlobal.h>
 
 #include "bv/postfx.h"
@@ -4021,69 +4024,56 @@ public:
         return defaultMaterial();
     }
 
-    // Maya particles (particle and nParticle shapes) as one set of spheres. Radius: the shape's radius
-    // (nParticles) times radiusPP where there is one; colour per particle (rgbPP) for user-data nodes;
-    // velocity for motion vectors and motion blur.
-    void particles(const MDagPath& path)
+    struct PendingSpheres
     {
-        MStatus status;
-        MFnParticleSystem fn(path.node(), &status);
-        if (!status || fn.count() == 0)
-            return;
-        MVectorArray positions;
-        fn.position(positions);
-        const unsigned count = positions.length();
-        if (!count)
-            return;
-        MFnDependencyNode node(path.node());
-        const MPlug radiusPlug = plugNamed(node, "radius");
-        const double radius = radiusPlug.isNull() ? 0.5 : radiusPlug.asDouble();
-        MDoubleArray radiusPP;
-        if (fn.isPerParticleDoubleAttribute("radiusPP"))
-            fn.getPerParticleAttribute("radiusPP", radiusPP);
-        PendingSpheres pending;
-        pending.set.spheres.reserve(count);
-        for (unsigned i = 0; i < count; ++i)
-        {
-            const double r = radiusPP.length() == count ? radiusPP[i] : radius; // (a per-particle radius replaces the shape's)
-            pending.set.spheres.push_back({float(positions[i].x), float(positions[i].y), float(positions[i].z),
-                                           float(std::max(r, 1e-5))});
-        }
-        if (fn.isPerParticleVectorAttribute("rgbPP"))
-        {
-            MVectorArray rgb;
-            fn.getPerParticleAttribute("rgbPP", rgb);
-            if (rgb.length() == count)
-            {
-                bv::AttributeSet colours;
-                colours.name = "rgbPP";
-                colours.values.reserve(count);
-                for (unsigned i = 0; i < count; ++i)
-                    colours.values.push_back({float(rgb[i].x), float(rgb[i].y), float(rgb[i].z), 1.0f});
-                pending.set.attributes.push_back(std::move(colours));
-            }
-        }
-        MVectorArray velocity;
-        fn.velocity(velocity);
-        if (velocity.length() == count)
-        {
-            // cm per second -> how far each moves between the two motion keys
-            const double perFrame = (motionClose - motionOpen) / MTime(1.0, MTime::kSeconds).as(MTime::uiUnit());
-            bool moving = false;
-            for (unsigned i = 0; i < count && !moving; ++i)
-                moving = velocity[i].length() > 1e-6;
-            if (moving)
-                for (unsigned i = 0; i < count; ++i)
-                    pending.set.motion.push_back({float(velocity[i].x * perFrame), float(velocity[i].y * perFrame),
-                                                  float(velocity[i].z * perFrame)});
-        }
-        pending.set.materialId = materialOfShape(path);
-        const ObjectSettings settings = objectSettings(path);
-        MDagPath xfPath = path;
-        xfPath.pop();
-        Instance& inst = pending.instance;
+        bv::SphereSet set;
+        Instance instance;
+        MDagPath path;
+    };
+    std::vector<PendingSpheres> pendingSpheres_;
+    std::vector<uint32_t> sphereInstances_;
+
+    enum ParticleMode { Spheres, InstancedObjects, Points, Dot, Circle, CircleFilled, Square, Streak };
+
+    static bv::Vec3 particleVector(const MVector& v)
+    {
+        return {float(v.x), float(v.y), float(v.z)};
+    }
+
+    static MObject particleArray(const MFnParticleSystem& fn, const char* name, MFnData::Type type)
+    {
+        // A name can also belong to an ordinary nParticle plug (such as color).
+        const MPlug plug = plugNamed(MFnDependencyNode(fn.object()), name);
+        if (plug.isNull() || !plug.attribute().hasFn(MFn::kTypedAttribute) ||
+            MFnTypedAttribute(plug.attribute()).attrType() != type)
+            return MObject{};
+        return plug.asMObject();
+    }
+
+    static MVectorArray particleVectors(const MFnParticleSystem& fn, const char* name)
+    {
+        const MObject data = particleArray(fn, name, MFnData::kVectorArray);
+        return data.isNull() ? MVectorArray{} : MFnVectorArrayData(data).array();
+    }
+
+    static MDoubleArray particleScalars(const MFnParticleSystem& fn, const char* name)
+    {
+        const MObject data = particleArray(fn, name, MFnData::kDoubleArray);
+        return data.isNull() ? MDoubleArray{} : MFnDoubleArrayData(data).array();
+    }
+
+    static double particleScale(const MVector& v)
+    {
+        return (std::abs(v.x) + std::abs(v.y) + std::abs(v.z)) / 3.0;
+    }
+
+    static Instance particleInstance(const MDagPath& path, const ObjectSettings& settings)
+    {
+        MDagPath xf = path;
+        xf.pop();
+        Instance inst;
         inst.transform = toTransform(path.inclusiveMatrix());
-        inst.name = xfPath.partialPathName().asChar();
+        inst.name = xf.partialPathName().asChar();
         inst.visibleToCamera = settings.camera;
         inst.castsShadows = settings.shadowCaster;
         inst.receivesShadows = settings.shadowReceiver;
@@ -4096,10 +4086,355 @@ public:
         inst.matteShowBackground = settings.matteBackground;
         inst.matteAlpha = settings.matteAlpha;
         inst.causticCaster = settings.causticCaster;
-        pending.path = path;
-        pendingSpheres_.push_back(std::move(pending));
-        out_.particleCount += count;
+        return inst;
     }
+
+    static void particleColours(bv::SphereSet& set, const char* name, const MVectorArray& values)
+    {
+        bv::AttributeSet colours;
+        colours.name = name;
+        colours.values.reserve(values.length());
+        for (unsigned i = 0; i < values.length(); ++i)
+            colours.values.push_back({float(values[i].x), float(values[i].y), float(values[i].z), 1.0f});
+        set.attributes.push_back(std::move(colours));
+    }
+
+    static MDoubleArray particleSpin(MFnParticleSystem& fn, unsigned count)
+    {
+        for (const char* name : {"rotationPP", "spriteTwistPP", "rotation"})
+        {
+            MDoubleArray angles = particleScalars(fn, name);
+            if (angles.length() == count)
+                return angles;
+            const MVectorArray euler = particleVectors(fn, name);
+            if (euler.length() == count)
+            {
+                angles.clear();
+                for (unsigned i = 0; i < count; ++i)
+                    angles.append(euler[i].z);
+                return angles;
+            }
+        }
+        return {};
+    }
+
+    int particleAttribute(const std::string& name)
+    {
+        ShaderNode node;
+        node.op = OpAttribute;
+        node.attribute = name;
+        node.in[0].set(1.0f);
+        node.in[1].set(1.0f);
+        node.f[0] = 1.0f;
+        return addGraphNode(std::move(node));
+    }
+
+    void multiplyParticleAttribute(TextureRef& texture, const std::string& name, NodeInput value)
+    {
+        value.node = texture.node;
+        value.component = texture.component;
+        if (!texture.path.empty())
+        {
+            ShaderNode file;
+            file.op = OpFile;
+            file.file = texture;
+            file.f = {texture.uvScale.x, texture.uvScale.y, texture.uvOffset.x, texture.uvOffset.y, 0, 0, 1};
+            file.in[0].set(1.0f);
+            file.in[2] = value;
+            value.node = addGraphNode(std::move(file));
+            value.component = uint32_t(texture.channel);
+        }
+        ShaderNode multiply;
+        multiply.op = OpMath;
+        multiply.i[0] = MathMultiply;
+        multiply.in[0].node = particleAttribute(name);
+        multiply.in[1] = value;
+        texture = TextureRef{};
+        texture.node = addGraphNode(std::move(multiply));
+    }
+
+    uint32_t particleMaterial(const MDagPath& path, const MObject& settings, const bv::SphereSet& data, bool sprite)
+    {
+        const bool hasSet = !settings.isNull();
+        MFnDependencyNode s(settings);
+        const int overrideMaterial = hasSet ? hairShaderOn(s, {"particleShader", "shader"}) : -1;
+        const uint32_t sourceId = overrideMaterial >= 0 ? uint32_t(overrideMaterial) : materialOfShape(path);
+        const bool glow = hasSet && plugNamed(s, "particleShading").asInt() == 1;
+        const bool builtInGlow = glow && overrideMaterial < 0;
+        const auto findAttribute = [&](const char* name) {
+            return std::find_if(data.attributes.begin(), data.attributes.end(),
+                                [&](const bv::AttributeSet& a) { return a.name == name; });
+        };
+        std::string colour;
+        for (const char* name : {"rgbPP", "Cd", "color", "colour"})
+            if (findAttribute(name) != data.attributes.end())
+            {
+                colour = name;
+                break;
+            }
+        const auto opacity = findAttribute("opacityPP");
+        const bool hasOpacity = opacity != data.attributes.end();
+        Material m = out_.scene.materials[sourceId];
+        const bool tint = (sprite || glow) && !colour.empty() && !m.baseColorTexture.connected();
+        if (!glow && !hasOpacity && !tint)
+            return sourceId;
+
+        if (glow)
+        {
+            const Material source = m;
+            m = Material{};
+            m.name = builtInGlow ? "(particle glow)" : source.name;
+            m.baseWeight = m.specularWeight = 0.0f;
+            m.emissionColor = builtInGlow ? bv::Vec3{1, 1, 1} : source.emissionColor;
+            m.emissionColorTexture = builtInGlow ? TextureRef{} : source.emissionColorTexture;
+            m.emissionWeight = plugFloat(plugNamed(s, "particleGlowIntensity"), 1.0f) *
+                               (builtInGlow ? 1.0f : source.emissionWeight);
+            m.opacity = source.opacity;
+            m.opacityTexture = source.opacityTexture;
+            if (!colour.empty())
+            {
+                NodeInput value;
+                value.set(m.emissionColor.x, m.emissionColor.y, m.emissionColor.z);
+                multiplyParticleAttribute(m.emissionColorTexture, colour, value);
+            }
+        }
+        else if (tint)
+            m.baseColorTexture.node = particleAttribute(colour);
+
+        if (hasOpacity)
+        {
+            NodeInput value;
+            value.set(m.opacity);
+            multiplyParticleAttribute(m.opacityTexture, "opacityPP", value);
+        }
+        out_.particleMaterialOverrides = true;
+        out_.scene.materials.push_back(std::move(m));
+        out_.materialNodes.emplace_back();
+        return uint32_t(out_.scene.materials.size() - 1);
+    }
+
+    void finishParticles(PendingSpheres& pending, const MObject& set, ParticleMode mode,
+                         const MVectorArray& velocities, const MDoubleArray& spin)
+    {
+        const size_t count = pending.set.spheres.size();
+        if (!count)
+            return;
+        const bool sprite = mode >= Dot && mode <= Streak;
+        const auto settings = objectSettings(pending.path);
+        pending.instance = particleInstance(pending.path, settings);
+        pending.set.materialId = particleMaterial(pending.path, set, pending.set, sprite);
+        const double seconds = (motionClose - motionOpen) / MTime(1.0, MTime::kSeconds).as(MTime::uiUnit());
+        if (motionVectors && sampleDeformation && settings.motionVectors && velocities.length() == count)
+        {
+            bool moving = false;
+            for (unsigned i = 0; i < count && !moving; ++i)
+                moving = velocities[i].length() > 1e-6;
+            if (moving)
+                for (unsigned i = 0; i < count; ++i)
+                    pending.set.motion.push_back(particleVector(velocities[i] * seconds));
+        }
+
+        out_.particleCount += uint32_t(count);
+        if (sprite)
+            particleSprites(pending, MFnDependencyNode(set), mode, velocities, spin, seconds);
+        else
+            pendingSpheres_.push_back(std::move(pending));
+    }
+
+    void particleSprites(PendingSpheres& pending, const MFnDependencyNode& settings, ParticleMode mode,
+                         const MVectorArray& velocities, const MDoubleArray& spin, double seconds)
+    {
+        constexpr double pi = 3.14159265358979323846;
+        const Camera& camera = out_.scene.camera;
+        const MPoint eye(camera.position.x, camera.position.y, camera.position.z);
+        const MVector forward = (MPoint(camera.target.x, camera.target.y, camera.target.z) - eye).normal();
+        const MVector right = (forward ^ MVector(camera.up.x, camera.up.y, camera.up.z)).normal();
+        const MVector up = right ^ forward;
+        const MMatrix world = pending.path.inclusiveMatrix();
+        const MMatrix inverse = world.inverse();
+        const MVector normal = (-forward).transformAsNormal(inverse);
+        const double worldScale = ((MVector::xAxis * world).length() + (MVector::yAxis * world).length() +
+                                   (MVector::zAxis * world).length()) / 3.0;
+        const double dotSize = std::max(0.01f, plugFloat(plugNamed(settings, "particleDotSize"), 4.0f));
+        const double ring = std::clamp(double(plugFloat(plugNamed(settings, "particleRingThickness"), 0.2f)), 0.001, 1.0);
+        const double streakLength = std::max(0.0f, plugFloat(plugNamed(settings, "particleStreakLength"), 1.0f));
+        const bool roundEnds = plugNamed(settings, "particleStreakRoundEnds").asBool();
+
+        Mesh mesh;
+        mesh.materialId = pending.set.materialId;
+        for (const auto& attribute : pending.set.attributes)
+            mesh.attributes.push_back({attribute.name, {}});
+        for (size_t i = 0; i < pending.set.spheres.size(); ++i)
+        {
+            const auto& p = pending.set.spheres[i];
+            const MPoint centre(p[0], p[1], p[2]);
+            const double depth = ((centre * world) - eye) * forward;
+            if (camera.orthographicWidth <= 0.0f && depth <= 0.0)
+                continue;
+            // The sprite is parallel to the image plane, so its entire face projects at this scale.
+            const double pixelsPerCm = camera.orthographicWidth > 0.0f
+                ? double(out_.settings.width) / camera.orthographicWidth
+                : pixelsPerCmAt1cm_ / std::max(depth, 1e-5);
+            double radius = mode == Dot ? dotSize * 0.5 / pixelsPerCm : p[3] * worldScale;
+            if (!std::isfinite(radius) || radius <= 0.0)
+                continue;
+            double stretch = 0.0;
+            MVector x = right, y = up;
+            if (mode == Square && i < spin.length() && std::isfinite(spin[unsigned(i)]))
+            {
+                const double angle = spin[unsigned(i)] * pi / 180.0;
+                x = right * std::cos(angle) + up * std::sin(angle);
+                y = x ^ forward;
+            }
+            if (mode == Streak)
+            {
+                radius *= 0.5; // full streak width equals the particle radius
+                if (i < velocities.length())
+                {
+                    const MVector velocity = velocities[unsigned(i)] * world;
+                    const MVector projected = velocity - forward * (velocity * forward);
+                    const double speed = projected.length();
+                    if (std::isfinite(speed) && speed > 1e-8)
+                    {
+                        stretch = 0.5 * speed * seconds * streakLength;
+                        x = projected / speed;
+                        y = x ^ forward;
+                    }
+                }
+            }
+            const MVector localX = x * inverse, localY = y * inverse;
+            const auto vertex = [&](double u, double v) {
+                const MPoint pos = centre + localX * u + localY * v;
+                mesh.positions.push_back({float(pos.x), float(pos.y), float(pos.z)});
+                mesh.normals.push_back(particleVector(normal));
+                mesh.uvs.push_back({float(0.5 + u / (2.0 * (radius + stretch))), float(0.5 + v / (2.0 * radius))});
+                if (!pending.set.motion.empty())
+                    mesh.motion.push_back(pending.set.motion[i]);
+                for (size_t a = 0; a < mesh.attributes.size(); ++a)
+                    mesh.attributes[a].values.push_back(pending.set.attributes[a].values[i]);
+            };
+
+            const uint32_t first = uint32_t(mesh.positions.size());
+            if (mode == Square || (mode == Streak && !roundEnds))
+            {
+                const double halfLength = radius + stretch;
+                vertex(-halfLength, -radius);
+                vertex(halfLength, -radius);
+                vertex(halfLength, radius);
+                vertex(-halfLength, radius);
+                mesh.indices.insert(mesh.indices.end(), {first, first + 1, first + 2, first, first + 2, first + 3});
+                continue;
+            }
+
+            // Limit the gap between each chord and the projected circle to a quarter pixel.
+            const double pixelRadius = radius * pixelsPerCm;
+            const double halfStep = std::acos(std::clamp(1.0 - 0.25 / pixelRadius, -1.0, 1.0));
+            const uint32_t sides = uint32_t(std::ceil(std::clamp(pi / halfStep, 12.0, 256.0)));
+            const bool ringMesh = mode == Circle && ring < 1.0;
+            const bool capsule = mode == Streak && stretch > 0.0;
+            if (!ringMesh)
+                vertex(0, 0);
+            const uint32_t rim = uint32_t(mesh.positions.size());
+            const uint32_t arc = (sides + 1) / 2;
+            const uint32_t segments = capsule ? 2 * (arc + 1) : sides;
+            for (uint32_t k = 0; k < segments; ++k)
+            {
+                const double angle = capsule ? -pi * 0.5 + pi * (k % (arc + 1)) / arc + (k > arc ? pi : 0.0)
+                                             : 2.0 * pi * k / sides;
+                const double u = radius * std::cos(angle), v = radius * std::sin(angle);
+                vertex(u + (capsule ? (k <= arc ? stretch : -stretch) : 0.0), v);
+                if (ringMesh)
+                    vertex(u * (1.0 - ring), v * (1.0 - ring));
+            }
+            for (uint32_t k = 0; k < segments; ++k)
+            {
+                const uint32_t next = (k + 1) % segments;
+                if (ringMesh)
+                {
+                    const uint32_t a = rim + 2 * k, b = rim + 2 * next;
+                    mesh.indices.insert(mesh.indices.end(), {a, b, a + 1, a + 1, b, b + 1});
+                }
+                else
+                    mesh.indices.insert(mesh.indices.end(), {first, rim + k, rim + next});
+            }
+        }
+
+        if (mesh.indices.empty())
+            return;
+        out_.cameraFacingParticles = true;
+        out_.triangleCount += uint32_t(mesh.indices.size() / 3);
+        pending.instance.geometry = uint32_t(out_.scene.meshes.size());
+        out_.scene.meshes.push_back(std::move(mesh));
+        out_.scene.instances.push_back(std::move(pending.instance));
+        out_.instancePaths.push_back(pending.path);
+    }
+
+    void particles(const MDagPath& path)
+    {
+        MStatus status;
+        MFnParticleSystem fn(path, &status);
+        if (!status || fn.count() == 0)
+            return;
+        const MObject set = particleSetFor(path);
+        MFnDependencyNode settings(set);
+        const auto mode = set.isNull() ? Spheres : ParticleMode(plugNamed(settings, "particleInstanceMode").asInt());
+        if (mode == InstancedObjects)
+            return; // copies were collected before the meshes
+
+        MVectorArray positions, velocity;
+        fn.position(positions);
+        fn.velocity(velocity);
+        const unsigned count = positions.length();
+        const MPlug shapeRadius = plugNamed(MFnDependencyNode(path.node()), "radius");
+        const double fallback = set.isNull() ? 0.5 : plugFloat(plugNamed(settings, "particleRadius"), 0.1f);
+        const double radius = mode == Points || shapeRadius.isNull() ? fallback : shapeRadius.asDouble();
+        const double size = set.isNull() ? 1.0 : plugFloat(plugNamed(settings, "particleRadiusScale"), 1.0f);
+        const MDoubleArray radiusPP = particleScalars(fn, "radiusPP");
+        const MDoubleArray radiusArray = particleScalars(fn, "radius");
+        const MVectorArray scale = particleVectors(fn, "scale");
+        const MDoubleArray uniformScale = particleScalars(fn, "scale");
+        PendingSpheres pending;
+        pending.path = path;
+        pending.set.spheres.reserve(count);
+        for (unsigned i = 0; i < count; ++i)
+        {
+            double r = radius;
+            if (mode != Points)
+            {
+                if (radiusPP.length() == count)
+                    r = radiusPP[i];
+                else if (radiusArray.length() == count)
+                    r = radiusArray[i];
+                else if (scale.length() == count)
+                    r = particleScale(scale[i]);
+                else if (uniformScale.length() == count)
+                    r = uniformScale[i];
+            }
+            pending.set.spheres.push_back({float(positions[i].x), float(positions[i].y), float(positions[i].z),
+                                           float(std::max(r * size, 1e-5))});
+        }
+        for (const char* name : {"rgbPP", "Cd", "color"})
+        {
+            const MVectorArray rgb = particleVectors(fn, name);
+            if (count && rgb.length() == count)
+                particleColours(pending.set, name, rgb);
+        }
+        const MDoubleArray opacity = particleScalars(fn, "opacityPP");
+        if (count && opacity.length() == count)
+        {
+            bv::AttributeSet alpha;
+            alpha.name = "opacityPP";
+            alpha.values.reserve(count);
+            for (unsigned i = 0; i < count; ++i)
+            {
+                const float value = float(std::clamp(opacity[i], 0.0, 1.0));
+                alpha.values.push_back({value, value, value, value});
+            }
+            pending.set.attributes.push_back(std::move(alpha));
+        }
+        finishParticles(pending, set, mode, velocity, mode == Square ? particleSpin(fn, count) : MDoubleArray{});
+    }
+
 
     // --- hair ----------------------------------------------------------------------------------------
 
@@ -5221,6 +5556,20 @@ public:
         return bool(out.setObject(keep));
     }
 
+    static MVectorArray pointVectors(MFnArrayAttrsData& data, const char* name)
+    {
+        MFnArrayAttrsData::Type type;
+        return data.checkArrayExist(name, type) && type == MFnArrayAttrsData::kVectorArray
+            ? data.vectorArray(name) : MVectorArray{};
+    }
+
+    static MDoubleArray pointScalars(MFnArrayAttrsData& data, const char* name)
+    {
+        MFnArrayAttrsData::Type type;
+        return data.checkArrayExist(name, type) && type == MFnArrayAttrsData::kDoubleArray
+            ? data.doubleArray(name) : MDoubleArray{};
+    }
+
     // Particle Instancing "Instanced Objects": copies of the set's Instance Objects at the points (before the meshes
     // are read, like Maya's instancer: see Copies). A group keeps its children where they are relative to it.
     void pointInstances(const MDagPath& path)
@@ -5229,34 +5578,62 @@ public:
         if (set.isNull())
             return;
         MFnDependencyNode s(set);
-        if (plugNamed(s, "particleInstanceMode").asInt() != 1)
+        if (plugNamed(s, "particleInstanceMode").asInt() != InstancedObjects)
             return;
-        MFnArrayAttrsData a;
-        MObject keep;
-        if (!pointArrays(path, a, keep))
-            return;
-        MFnArrayAttrsData::Type t;
-        if (!a.checkArrayExist("position", t) || t != MFnArrayAttrsData::kVectorArray)
-            return;
-        const MVectorArray pos = a.vectorArray("position");
-        MVectorArray rot, scl, colour;
+        MVectorArray pos, rot, scl, colour;
         MDoubleArray index, visible;
-        if (a.checkArrayExist("rotation", t) && t == MFnArrayAttrsData::kVectorArray)
-            rot = a.vectorArray("rotation");
-        if (a.checkArrayExist("scale", t) && t == MFnArrayAttrsData::kVectorArray)
-            scl = a.vectorArray("scale");
-        if (a.checkArrayExist("objectIndex", t) && t == MFnArrayAttrsData::kDoubleArray)
-            index = a.doubleArray("objectIndex");
-        if (a.checkArrayExist("visibility", t) && t == MFnArrayAttrsData::kDoubleArray)
-            visible = a.doubleArray("visibility");
         std::string colourName;
-        for (const char* c : {"Cd", "color", "rgbPP", "colour"})
-            if (a.checkArrayExist(c, t) && t == MFnArrayAttrsData::kVectorArray)
+        MStatus status;
+        MFnParticleSystem fn(path, &status);
+        if (status)
+        {
+            fn.position(pos);
+            rot = particleVectors(fn, "rotationPP");
+            if (rot.length() != pos.length())
+                rot = particleVectors(fn, "rotation");
+            if (rot.length() != pos.length())
             {
-                colour = a.vectorArray(c);
-                colourName = c;
-                break;
+                const MDoubleArray spin = particleSpin(fn, pos.length());
+                rot.clear();
+                for (unsigned i = 0; i < spin.length(); ++i)
+                    rot.append(MVector(0, 0, spin[i]));
             }
+            scl = particleVectors(fn, "scale");
+            index = particleScalars(fn, "objectIndex");
+            visible = particleScalars(fn, "visibility");
+            for (const char* name : {"rgbPP", "Cd", "color"})
+            {
+                colour = particleVectors(fn, name);
+                if (colour.length() == pos.length())
+                {
+                    colourName = name;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            MFnArrayAttrsData a;
+            MObject keep;
+            if (!pointArrays(path, a, keep))
+                return;
+            pos = pointVectors(a, "position");
+            rot = pointVectors(a, "rotation");
+            scl = pointVectors(a, "scale");
+            index = pointScalars(a, "objectIndex");
+            visible = pointScalars(a, "visibility");
+            for (const char* name : {"Cd", "color", "rgbPP", "colour"})
+            {
+                colour = pointVectors(a, name);
+                if (colour.length() == pos.length())
+                {
+                    colourName = name;
+                    break;
+                }
+            }
+        }
+        if (!pos.length())
+            return;
         // The objects: each with the meshes under it.
         struct Source
         {
@@ -5336,31 +5713,45 @@ public:
         if (set.isNull())
             return;
         MFnDependencyNode s(set);
-        const int mode = plugNamed(s, "particleInstanceMode").asInt();
-        if (mode == 1)
-            return; // (copies: pointInstances)
+        const auto mode = ParticleMode(plugNamed(s, "particleInstanceMode").asInt());
+        if (mode == InstancedObjects)
+            return;
         MFnArrayAttrsData a;
         MObject keep;
         if (!pointArrays(path, a, keep))
             return;
-        MFnArrayAttrsData::Type t;
-        if (!a.checkArrayExist("position", t) || t != MFnArrayAttrsData::kVectorArray)
-            return;
-        const MVectorArray pos = a.vectorArray("position");
+        const MVectorArray pos = pointVectors(a, "position");
         const unsigned count = pos.length();
         if (!count)
             return;
-        MVectorArray scl, vel;
-        MDoubleArray visible;
-        if (a.checkArrayExist("scale", t) && t == MFnArrayAttrsData::kVectorArray)
-            scl = a.vectorArray("scale");
-        if (a.checkArrayExist("velocity", t) && t == MFnArrayAttrsData::kVectorArray)
-            vel = a.vectorArray("velocity");
-        if (a.checkArrayExist("visibility", t) && t == MFnArrayAttrsData::kDoubleArray)
-            visible = a.doubleArray("visibility");
+        const MVectorArray scale = pointVectors(a, "scale");
+        const MDoubleArray uniformScale = pointScalars(a, "scale");
+        const MVectorArray vel = pointVectors(a, "velocity");
+        const MDoubleArray visible = pointScalars(a, "visibility");
+        const MDoubleArray radiusPP = pointScalars(a, "radiusPP");
+        const MDoubleArray radiusArray = pointScalars(a, "radius");
         const double radius = std::max(plugFloat(plugNamed(s, "particleRadius"), 0.1f), 1e-5f);
         const double radiusScale = plugFloat(plugNamed(s, "particleRadiusScale"), 1.0f);
         PendingSpheres pending;
+        pending.path = path;
+        MVectorArray velocities;
+        MDoubleArray spin;
+        if (mode == Square)
+            for (const char* name : {"rotationPP", "spriteTwistPP", "rotation"})
+            {
+                spin = pointScalars(a, name);
+                if (spin.length() == count)
+                    break;
+                const MVectorArray euler = pointVectors(a, name);
+                if (euler.length() == count)
+                {
+                    spin.clear();
+                    for (unsigned i = 0; i < count; ++i)
+                        spin.append(euler[i].z);
+                    break;
+                }
+            }
+        MDoubleArray keptSpin;
         std::vector<unsigned> kept;
         kept.reserve(count);
         for (unsigned i = 0; i < count; ++i)
@@ -5368,14 +5759,28 @@ public:
             if (i < visible.length() && visible[i] <= 0.0)
                 continue;
             double r = radius;
-            if (mode == 0 && i < scl.length())
-                r = (std::fabs(scl[i].x) + std::fabs(scl[i].y) + std::fabs(scl[i].z)) / 3.0;
-            r *= radiusScale;
-            pending.set.spheres.push_back({float(pos[i].x), float(pos[i].y), float(pos[i].z), float(std::max(r, 1e-5))});
+            if (mode != Points)
+            {
+                if (radiusPP.length() == count)
+                    r = radiusPP[i];
+                else if (radiusArray.length() == count)
+                    r = radiusArray[i];
+                else if (i < scale.length())
+                    r = particleScale(scale[i]);
+                else if (uniformScale.length() == count)
+                    r = uniformScale[i];
+            }
+            pending.set.spheres.push_back({float(pos[i].x), float(pos[i].y), float(pos[i].z),
+                                           float(std::max(r * radiusScale, 1e-5))});
             kept.push_back(i);
+            if (vel.length() == count)
+                velocities.append(vel[i]);
+            if (spin.length() == count)
+                keptSpin.append(spin[i]);
         }
         // Point attributes for attribute / user-data nodes (vectors as colours, numbers as greys).
         const MStringArray names = a.list();
+        MFnArrayAttrsData::Type t;
         for (unsigned n = 0; n < names.length() && pending.set.attributes.size() < 16; ++n)
         {
             const std::string an = names[n].asChar();
@@ -5383,15 +5788,15 @@ public:
                 continue;
             if (!a.checkArrayExist(names[n], t))
                 continue;
-            bv::AttributeSet set;
-            set.name = an;
+            bv::AttributeSet attribute;
+            attribute.name = an;
             if (t == MFnArrayAttrsData::kVectorArray)
             {
                 const MVectorArray v = a.vectorArray(names[n]);
                 if (v.length() != count)
                     continue;
                 for (unsigned i : kept)
-                    set.values.push_back({float(v[i].x), float(v[i].y), float(v[i].z), 1.0f});
+                    attribute.values.push_back({float(v[i].x), float(v[i].y), float(v[i].z), 1.0f});
             }
             else if (t == MFnArrayAttrsData::kDoubleArray)
             {
@@ -5399,45 +5804,13 @@ public:
                 if (v.length() != count)
                     continue;
                 for (unsigned i : kept)
-                    set.values.push_back({float(v[i]), float(v[i]), float(v[i]), 1.0f});
+                    attribute.values.push_back({float(v[i]), float(v[i]), float(v[i]), 1.0f});
             }
             else
                 continue;
-            pending.set.attributes.push_back(std::move(set));
+            pending.set.attributes.push_back(std::move(attribute));
         }
-        if (vel.length() == count)
-        {
-            const double perFrame = (motionClose - motionOpen) / MTime(1.0, MTime::kSeconds).as(MTime::uiUnit());
-            bool moving = false;
-            for (unsigned i : kept)
-                moving = moving || vel[i].length() > 1e-6;
-            if (moving)
-                for (unsigned i : kept)
-                    pending.set.motion.push_back({float(vel[i].x * perFrame), float(vel[i].y * perFrame), float(vel[i].z * perFrame)});
-        }
-        const int material = hairShaderOn(s, {"shader"});
-        pending.set.materialId = material >= 0 ? uint32_t(material) : materialOfShape(path);
-        const ObjectSettings settings = objectSettings(path);
-        MDagPath xfPath = path;
-        xfPath.pop();
-        Instance& inst = pending.instance;
-        inst.transform = toTransform(path.inclusiveMatrix());
-        inst.name = xfPath.partialPathName().asChar();
-        inst.visibleToCamera = settings.camera;
-        inst.castsShadows = settings.shadowCaster;
-        inst.receivesShadows = settings.shadowReceiver;
-        inst.visibleInReflections = settings.reflections && settings.secondary;
-        inst.visibleInRefractions = settings.refractions && settings.secondary;
-        inst.visibleToGI = settings.gi && settings.secondary;
-        inst.visibleToAO = settings.ao;
-        inst.matte = settings.matte;
-        inst.matteSecondary = settings.matteSecondary;
-        inst.matteShowBackground = settings.matteBackground;
-        inst.matteAlpha = settings.matteAlpha;
-        inst.causticCaster = settings.causticCaster;
-        pending.path = path;
-        out_.particleCount += uint32_t(kept.size());
-        pendingSpheres_.push_back(std::move(pending));
+        finishParticles(pending, set, mode, velocities, keptSpin);
     }
 
     // own: the mesh itself is in the picture (visible, in the layer); false = only its instancer copies.
@@ -6605,15 +6978,6 @@ public:
     // alone; the shutter's open and close with motion blur.
     double motionOpen = -0.5, motionClose = 0.5;
 
-    struct PendingSpheres
-    {
-        bv::SphereSet set;
-        Instance instance;
-        MDagPath path;
-    };
-    std::vector<PendingSpheres> pendingSpheres_;
-    std::vector<uint32_t> sphereInstances_;
-
 private:
     TranslatedScene& out_;
     bool askedRec709_ = false, hasRec709_ = false;
@@ -6832,10 +7196,14 @@ bool translateMayaScene(const MDagPath& cameraPath, uint32_t width, uint32_t hei
         }
     // Point clouds in a particle-instancing set (Alembic points) that copy objects: likewise first.
     if (includeMeshes)
-        for (MItDag pts(MItDag::kDepthFirst, MFn::kPluginShape); !pts.isDone(); pts.next())
+        for (MItDag pts(MItDag::kDepthFirst); !pts.isDone(); pts.next())
         {
             MDagPath path;
-            if (pts.getPath(path) && MFnDagNode(path).typeName() == "abcPointsShape" && inLayer(path))
+            if (!pts.getPath(path) || path.node().hasFn(MFn::kTransform) || !path.isVisible() || !inLayer(path))
+                continue;
+            MFnDagNode node(path);
+            if (!node.isIntermediateObject() && (path.node().hasFn(MFn::kParticle) ||
+                node.typeName() == "nParticle" || node.typeName() == "abcPointsShape"))
                 t.pointInstances(path);
         }
 
@@ -6894,7 +7262,7 @@ bool translateMayaScene(const MDagPath& cameraPath, uint32_t width, uint32_t hei
         }
         else if (path.hasFn(MFn::kLight) && inLayer(path))
             t.light(path, type);
-        else if (includeMeshes && path.node().hasFn(MFn::kParticle) && inLayer(path))
+        else if (includeMeshes && (path.node().hasFn(MFn::kParticle) || type == "nParticle") && inLayer(path))
             t.particles(path);
         else if (includeMeshes && path.node().hasFn(MFn::kNurbsCurve) && inLayer(path))
             t.curve(path);

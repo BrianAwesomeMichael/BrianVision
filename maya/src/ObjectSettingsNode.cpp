@@ -52,12 +52,19 @@ const AttrDef kAttrs[] = {
     {"motionVectorsEnable", "Motion Vectors", K::Bool, 1},
     {"motionVectorScale", "Motion Vector Scale", K::Float, 1.0f, 0, 0, 0, 2},
     {"motionBlurDeformationEnable", "Deformation Blur", K::Bool, 0},
-    // Particle instancing: point clouds in the set (Alembic points: abcPointsShape) as spheres, points or copies of
+    // Particle instancing: Maya particles and Alembic points as spheres, sprites or copies of
     // the Instance Objects (by each point's objectIndex). Material: the Material slot (shader) below.
     {"instanceOverride", "Override Particle Instancing", K::Bool, 0},
-    {"particleInstanceMode", "Particles As", K::Enum, 0, 0, 0, 0, 1, "Spheres:Instanced Objects:Points"},
+    {"particleInstanceMode", "Particles As", K::Enum, 0, 0, 0, 0, 1, "Spheres:Instanced Objects:Points:Dot:Circle:Circle Filled:Square:Streak"},
     {"particleRadius", "Radius (cm, when points have no size)", K::Float, 0.1f, 0, 0, 0, 1},
     {"particleRadiusScale", "Radius Scale", K::Float, 1.0f, 0, 0, 0, 10},
+    {"particleDotSize", "Dot Diameter (pixels)", K::Float, 4.0f, 0.01f, 0, 1, 64},
+    {"particleRingThickness", "Ring Thickness (fraction of radius)", K::Float, 0.2f, 0.001f, 1, 0.01f, 1},
+    {"particleStreakLength", "Streak Length Scale", K::Float, 1.0f, 0, 0, 0, 10},
+    {"particleStreakRoundEnds", "Round Streak Ends", K::Bool, 1},
+    {"particleShading", "Particle Shading", K::Enum, 0, 0, 0, 0, 1, "Lit:Glow"},
+    {"particleGlowIntensity", "Glow Intensity", K::Float, 1.0f, 0, 0, 0, 10},
+    {"particleShader", "Particle Material", K::Message, 0},
     // Curves (NURBS curves in the set rendered as geometry; Redshift Curve Set's names where it has them)
     {"curveOverride", "Override Curve Rendering", K::Bool, 0},
     {"curveRender", "Render Curves", K::Bool, 1},

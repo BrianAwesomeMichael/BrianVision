@@ -29,7 +29,7 @@ proc string bvObjectAttrName(string $name)
     return ("bv" + capitalizeString($name));
 }
 
-// Puts the selected objects (or groups) in a new BrianVision settings set and selects it.
+// Puts the selected objects (including particle shapes or their groups) in a new BrianVision settings set and selects it.
 global proc string bvCreateObjectSettings()
 {
     string $sel[] = `ls -selection -long`;

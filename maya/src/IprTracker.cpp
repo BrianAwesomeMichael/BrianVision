@@ -1,5 +1,7 @@
 #include "IprTracker.h"
 
+#include <string_view>
+
 #include <maya/MCallbackIdArray.h>
 #include <maya/MDGMessage.h>
 #include <maya/MDagMessage.h>
@@ -231,7 +233,8 @@ void watchAll()
         // description through Maya's graph; classic XGen edits made in XGen's own editor don't tell Maya.)
         if (node.hasFn(MFn::kMesh) || node.hasFn(MFn::kNurbsCurve) || type == "hairSystem" || type == "pfxHair" ||
             type == "xgmSplineDescription" || type == "xgmDescription" || type == "RedshiftVolumeShape" || type == "bvVolumeShape" || type == "fluidShape" ||
-            type == "bvFur" || type == "RedshiftGeoFur")
+            type == "bvFur" || type == "RedshiftGeoFur" || node.hasFn(MFn::kParticle) || type == "nParticle" ||
+            type == "abcPointsShape")
             classifyPath(path, Geometry);
         if (type == "bvVolumeShape")
         {
@@ -279,12 +282,17 @@ void watchAll()
         }
     }
 
-    // Hair materials plugged straight into hair systems / curves / curve sets (not through a shading group).
+    // Materials plugged directly into hair systems, curves or settings sets.
     for (MItDependencyNodes it; !it.isDone(); it.next())
     {
         MFnDependencyNode fn(it.thisNode());
-        for (const char* attr : {"bvHairShader", "rsHairShader"})
+        const bool objectSettings = fn.typeName() == "bvObjectSettings";
+        if (objectSettings)
+            classify(it.thisNode(), Geometry);
+        for (const char* attr : {"bvHairShader", "rsHairShader", "particleShader", "shader"})
         {
+            if (std::string_view(attr) == "shader" && !objectSettings)
+                continue;
             MStatus s;
             const MPlug p = fn.findPlug(attr, true, &s);
             if (!s)
