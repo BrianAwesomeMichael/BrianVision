@@ -4998,6 +4998,122 @@ public:
         pendingCurves_.push_back(std::move(pending));
     }
 
+    // A Redshift GeoFur shape: hair grown on the mesh linked to its mesh_object_con (Redshift's Link puts an instance
+    // of that mesh under the fur's transform; the fur sits in that transform's space). Settings mapped by
+    // bvmaya::geoFurSettings (measured against Redshift). Material: the shading group of the mesh's instance under the
+    // fur transform (Redshift's rule: tested by giving the two instances different materials), else of any instance.
+    void geoFur(const MDagPath& path)
+    {
+        MFnDependencyNode fn(path.node());
+        MDagPath xfPath = path;
+        xfPath.pop();
+        const std::string nodeName = xfPath.partialPathName().asChar();
+        const MPlug link = fn.findPlug("mesh_object_con", true);
+        const MPlug source = link.isNull() ? MPlug() : link.source();
+        if (source.isNull() || !source.node().hasFn(MFn::kMesh))
+        {
+            warn("GeoFur '" + nodeName + "': no mesh linked (Link a mesh in its Attribute Editor): no fur.");
+            return;
+        }
+        const MObject meshNode = source.node();
+        std::vector<std::string> notes;
+        bvmaya::FurNodeSettings s = bvmaya::geoFurSettings(fn, notes);
+        for (const std::string& n : notes)
+            warn("GeoFur '" + nodeName + "': " + n + ".");
+        bv::Mesh mesh;
+        std::string error;
+        if (!bvmaya::furSurface(MFnDependencyNode(meshNode).findPlug("outMesh", true), nullptr, "", 0, mesh, error))
+        {
+            warn("GeoFur '" + nodeName + "': " + error + ".");
+            return;
+        }
+        const MMatrix world = path.inclusiveMatrix(), inverse = world.inverse();
+        const MVector down = MVector(0, -1, 0) * inverse;
+        s.params.gravityDirection = {float(down.x), float(down.y), float(down.z)};
+
+        PendingCurves pending;
+        bv::FurMaps maps;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bv::FurStats st = bv::generateFur(mesh, s.params, maps, pending.set);
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        for (const std::string& w : st.warnings)
+            warn("GeoFur '" + nodeName + "': " + w);
+        MGlobal::displayInfo(MString("BrianVision: GeoFur '") + nodeName.c_str() + "': " + unsigned(st.hairs) + " hairs, " +
+                             unsigned(st.points) + " points, generated in " + took + " s, ~" +
+                             int(double(st.estimatedBytes) / (1024.0 * 1024.0) + 0.5) + " MB on the GPU");
+        if (pending.set.strandStarts.empty())
+            return;
+
+        // Material: the mesh instance under the fur transform first, then any instance of the mesh.
+        MDagPathArray all;
+        MDagPath::getAllPathsTo(meshNode, all);
+        MObject sg;
+        for (int pass = 0; pass < 2 && sg.isNull(); ++pass)
+            for (unsigned i = 0; i < all.length() && sg.isNull(); ++i)
+            {
+                MDagPath parent = all[i];
+                parent.pop();
+                if (pass == 0 && !(parent == xfPath))
+                    continue;
+                MObjectArray sgs;
+                MIntArray faceSg;
+                MFnMesh(all[i]).getConnectedShaders(all[i].instanceNumber(), sgs, faceSg);
+                if (sgs.length())
+                    sg = sgs[0];
+            }
+        pending.set.materialId = sg.isNull() ? defaultMaterial() : materialForShadingGroup(sg, false);
+
+        const ObjectSettings settings = objectSettings(path);
+        Instance& inst = pending.instance;
+        inst.transform = toTransform(world);
+        if (motionVectors)
+        {
+            const MTime now = MAnimControl::currentTime();
+            const MPlug wm = worldMatrixPlug(path);
+            const MMatrix a = matrixAt(wm, now + MTime(motionOpen, MTime::uiUnit())), b = matrixAt(wm, now + MTime(motionClose, MTime::uiUnit()));
+            if (!a.isEquivalent(b))
+            {
+                inst.motionStart = toTransform(a);
+                inst.motionEnd = toTransform(b);
+            }
+        }
+        inst.name = nodeName;
+        inst.visibleToCamera = settings.camera;
+        inst.castsShadows = settings.shadowCaster;
+        inst.receivesShadows = settings.shadowReceiver;
+        inst.visibleInReflections = settings.reflections && settings.secondary;
+        inst.visibleInRefractions = settings.refractions && settings.secondary;
+        inst.visibleToGI = settings.gi && settings.secondary;
+        inst.visibleToAO = settings.ao;
+        inst.matte = settings.matte;
+        inst.matteSecondary = settings.matteSecondary;
+        inst.matteShowBackground = settings.matteBackground;
+        inst.matteAlpha = settings.matteAlpha;
+        pending.path = path;
+        pending.objectSpace = true;
+        pendingCurves_.push_back(std::move(pending));
+    }
+
+    // True for a mesh instance that Redshift's GeoFur Link put under a fur transform (Redshift doesn't render that
+    // copy as a surface; the mesh renders where it was).
+    static bool isGeoFurMeshInstance(const MDagPath& meshPath)
+    {
+        MDagPath parent = meshPath;
+        if (parent.length() < 1 || !parent.pop())
+            return false;
+        MFnDagNode xf(parent);
+        for (unsigned c = 0; c < xf.childCount(); ++c)
+        {
+            const MObject child = xf.child(c);
+            if (MFnDependencyNode(child).typeName() != "RedshiftGeoFur")
+                continue;
+            const MPlug src = MFnDependencyNode(child).findPlug("mesh_object_con", true).source();
+            if (!src.isNull() && src.node() == meshPath.node())
+                return true;
+        }
+        return false;
+    }
+
     // Curve sets come after the sphere sets in the renderer's numbering.
     void finishCurves()
     {
@@ -6760,7 +6876,7 @@ bool translateMayaScene(const MDagPath& cameraPath, uint32_t width, uint32_t hei
                 continue;
             }
             for (unsigned i = 0; i < all.length(); ++i)
-                if (all[i].isVisible() && inLayer(all[i]))
+                if (all[i].isVisible() && inLayer(all[i]) && !(all.length() > 1 && Translator::isGeoFurMeshInstance(all[i])))
                 {
                     const auto m0 = std::chrono::steady_clock::now();
                     t.mesh(all[i]);
@@ -6792,6 +6908,8 @@ bool translateMayaScene(const MDagPath& cameraPath, uint32_t width, uint32_t hei
             t.volumeShape(path, true);
         else if (includeMeshes && type == "bvFur" && inLayer(path))
             t.fur(path);
+        else if (includeMeshes && type == "RedshiftGeoFur" && inLayer(path))
+            t.geoFur(path);
         else if (includeMeshes && type == "abcPointsShape" && inLayer(path))
             t.pointSpheres(path); // (only in a bvObjectSettings set with Particle Instancing on)
     }

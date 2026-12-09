@@ -231,7 +231,7 @@ void watchAll()
         // description through Maya's graph; classic XGen edits made in XGen's own editor don't tell Maya.)
         if (node.hasFn(MFn::kMesh) || node.hasFn(MFn::kNurbsCurve) || type == "hairSystem" || type == "pfxHair" ||
             type == "xgmSplineDescription" || type == "xgmDescription" || type == "RedshiftVolumeShape" || type == "bvVolumeShape" || type == "fluidShape" ||
-            type == "bvFur")
+            type == "bvFur" || type == "RedshiftGeoFur")
             classifyPath(path, Geometry);
         if (type == "bvVolumeShape")
         {

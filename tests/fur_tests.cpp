@@ -4,14 +4,20 @@
 #include "bv/fur.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <string>
 #include <vector>
 
 using namespace bv;
+
+// Defined by bv_third_party. Its stb headers are private to bv_core.
+extern "C" int stbi_write_png(const char* filename, int w, int h, int comp, const void* data, std::ptrdiff_t stride);
 
 namespace
 {
@@ -132,6 +138,112 @@ CurveSet grow(const Mesh& m, const FurParams& p, const FurMaps& maps, FurStats* 
     if (stats)
         *stats = s;
     return c;
+}
+
+void testUdim()
+{
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path folder = fs::temp_directory_path() / ("bv_fur_udim_" + std::to_string(stamp));
+    std::error_code ec;
+    if (!fs::create_directory(folder, ec))
+    {
+        check(false, "UDIM PNG fixtures");
+        return;
+    }
+    auto path = [&](const char* name) { return (folder / name).string(); };
+    const unsigned char alongU[] = {255, 128, 255, 255};
+    const unsigned char alongV[] = {128, 255, 127, 127, 128, 255, 127, 127};
+    const char* files[] = {"groom.1001.png", "groom.1002.png", "groom.1011.png", "sparse.1001.png", "sparse.1011.png"};
+    const bool written = stbi_write_png(path(files[0]).c_str(), 1, 1, 4, alongU, 4) &&
+                         stbi_write_png(path(files[1]).c_str(), 2, 1, 4, alongV, 8) &&
+                         stbi_write_png(path(files[2]).c_str(), 2, 1, 4, alongV, 8) &&
+                         stbi_write_png(path(files[3]).c_str(), 2, 1, 4, alongV, 8);
+    std::ofstream(path(files[4])) << "corrupt tile";
+    check(written, "UDIM PNG fixtures");
+
+    FurMaps maps;
+    FurMapPaths paths;
+    std::vector<std::string> warnings;
+    paths.groom = path("groom.<UDIM>.png");
+    loadFurMaps(paths, maps, warnings);
+    check(warnings.empty() && maps.groom.tiles.size() == 3, "UDIM discovers mixed-size tiles");
+
+    Mesh wide = plane();
+    for (Vec2& uv : wide.uvs)
+        uv.x *= 2.0f;
+    const FurParams p = plain();
+    const CurveSet c = grow(wide, p, maps);
+    size_t counts[2]{};
+    bool lengths = true, directions = true;
+    for (size_t h = 0; h < c.strandStarts.size(); ++h)
+    {
+        const Vec3 root = pt(c, c.strandStarts[h]);
+        const int side = root.x < 0.0f ? 0 : 1;
+        ++counts[side];
+        const Vec3 delta = sub(pt(c, strandEnd(c, h) - 1), root);
+        lengths &= near(len(delta), side == 0 ? p.length : p.length * 127.0 / 255.0, 1e-3);
+        directions &= (side == 0 ? delta.x : delta.z) > 0.999 * len(delta);
+    }
+    check(near(double(counts[0]), 1000, 30) && near(double(counts[1]), 1000 * 127.0 / 255.0, 15),
+          "UDIM density follows tiles 1001 and 1002");
+    check(lengths && counts[0] && counts[1], "UDIM length follows tiles 1001 and 1002");
+    check(directions && counts[0] && counts[1], "UDIM direction follows tile U and V");
+
+    Mesh upper = plane();
+    for (Vec2& uv : upper.uvs)
+        uv.y += 1.0f;
+    const Shape row = measure(grow(upper, p, maps));
+    check(near(double(row.hairs), 2000 * 127.0 / 255.0, 30) && near(row.meanLength, p.length * 127.0 / 255.0, 1e-3),
+          "UDIM second row uses tile 1011");
+
+    Mesh seam = plane(10.0f, 2);
+    for (Vec2& uv : seam.uvs)
+        uv.x *= 2.0f;
+    // These roots share a UV at u = 1, with triangles on opposite sides of the border.
+    const std::vector<FurRoot> edgeRoots{{0, 0, 1}, {2, 0, 0}};
+    CurveSet edge;
+    FurStats edgeStats;
+    growFur(seam, seam, edgeRoots, p, maps, edge, edgeStats);
+    check(edge.strandStarts.size() == 2 &&
+              near(len(sub(pt(edge, strandEnd(edge, 0) - 1), pt(edge, edge.strandStarts[0]))), p.length, 1e-3) &&
+              near(len(sub(pt(edge, strandEnd(edge, 1) - 1), pt(edge, edge.strandStarts[1]))), p.length * 127.0 / 255.0, 1e-3),
+          "UDIM border samples the tile on each triangle's side");
+
+    paths.groom = path("sparse.<udim>.png");
+    loadFurMaps(paths, maps, warnings);
+    check(warnings.size() == 1 && warnings.back().find(files[4]) != std::string::npos, "UDIM warns about unreadable tiles");
+    const CurveSet sparse = grow(wide, p, maps);
+    const CurveSet absent = grow(wide, p, {});
+    auto rightHalf = [](const CurveSet& curves) {
+        std::vector<Vec3> points;
+        for (size_t h = 0; h < curves.strandStarts.size(); ++h)
+            if (pt(curves, curves.strandStarts[h]).x >= 0.0f)
+                for (size_t i = curves.strandStarts[h]; i < strandEnd(curves, h); ++i)
+                    points.push_back(pt(curves, i));
+        return points;
+    };
+    const auto missing = rightHalf(sparse), defaults = rightHalf(absent);
+    check(!defaults.empty() && missing.size() == defaults.size() &&
+              std::equal(missing.begin(), missing.end(), defaults.begin(), [](Vec3 a, Vec3 b) { return len(sub(a, b)) == 0; }),
+          "UDIM missing tile uses absent groom defaults");
+
+    paths.groom = path("absent.<UDIM>.png");
+    warnings.clear();
+    loadFurMaps(paths, maps, warnings);
+    check(warnings.size() == 1 && !maps.groom.valid(), "UDIM warns when no filenames match");
+
+    paths.groom = path(files[0]);
+    warnings.clear();
+    loadFurMaps(paths, maps, warnings);
+    float rgba[4]{};
+    maps.groom.sample(1.75f, 0.5f, rgba);
+    check(warnings.empty() && maps.groom.valid() && maps.groom.tiles.empty() && rgba[0] == 1 && rgba[3] == 1,
+          "Untiled PNG path still loads and clamps");
+
+    for (const char* file : files)
+        fs::remove(folder / file, ec);
+    fs::remove(folder, ec);
 }
 
 } // namespace
@@ -512,6 +624,8 @@ int main()
         std::remove(path.c_str());
     }
 
+    std::printf("-- UDIM tiles --\n");
+    testUdim();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
