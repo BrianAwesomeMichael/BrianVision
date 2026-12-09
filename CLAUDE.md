@@ -1915,3 +1915,38 @@ curve_test.py (all OK).
   top folder (FarmerJoe unpacks that). Checked with FarmerJoe's own mod_text(): it makes the path absolute correctly. For the
   farm: Admin > Plugins > Maya > "Module or plug-in", kind ".mod file", the publish folder or the zip; leave MAYA-08 out of that
   item (else the farm copy, first on MAYA_MODULE_PATH, shadows the dev build).
+
+2026-12-08, session 19 (BobOfAction, RTX 4080; user: images don't match Redshift, fix my fur, start the hair node: a set that
+adds it to objects below, UDIM / texture maps, match Redshift's fur). Nothing committed. GUI not seen by the user. Scratch:
+scratchpad scene1/ (s1_look.py, s1_bv.py render a scene headless, s1_fix.py), geofur/ (calibration scenes + measuring scripts).
+- **This PC's build was from 11-29** (sessions 15-18 were built on MAYA-08 only); the user's open Maya ran it. Rebuilt here.
+  Maya loads C:/build/BrianVision/maya directly on this PC (no dev.env); restart Maya after a build (the .mll is renamed aside).
+- **Redshift renders here on the GPU**: Render.exe -r redshift with MAYA_MODULE_PATH=%LOCALAPPDATA%\FarmerJoe\maya\mods\2026 (else
+  "Cannot open renderer description file"). DWAA EXRs / IFFs: Arnold's oiiotool (C:\Program Files\Autodesk\Arnold\Maya2026\bin).
+  Gotchas: Maya scenes already have cameras front/side/top: a new camera named so becomes front1 (use the name cmds.camera
+  returns); Redshift draws curves as camera-facing strips (a hair pointing at the lens is invisible); a mayapy script named like a
+  stdlib module (inspect.py) crashes standalone.initialize.
+- **BrianTest_Scene1 fixed and saved** (user asked; backup BrianTest_Scene1.before-fur-fix-20261208.mb next to it): its
+  RedshiftGeoFur (rsGeoFur2) sat outside |Scene, and the rs_Beauty layer's collection holds only |Scene, so Redshift silently
+  dropped the fur. Moved into |Scene (world matrix kept). bvObjectSettings2 Matte turned off (made pSphere3 / pSphere6 holes in BV
+  only). Headless save lost only the saved panel layout (uiConfigurationScriptNode); every node / connection checked identical.
+  Batch renders of that scene start at frame 1.25 (the user looks at 1100).
+- **RedshiftGeoFur read** (SceneTranslator geoFur(), bvmaya::geoFurSettings in FurNode.cpp): Redshift's Link puts an instance of
+  the mesh under the fur transform and connects mesh.message -> mesh_object_con; the fur is in that transform's space; its material
+  is the shading group of the mesh instance under the fur transform (measured); that instance isn't rendered as a surface
+  (isGeoFurMeshInstance). Measured mapping (Redshift GPU, ortho cameras, emissive hair): grows along the normal with no comb map;
+  density per cm^2 of the mesh's OWN surface (scaled objects scale the fur); thickness = RADIUS; taper thins near the end (t^4);
+  droop from gravity x bend (our gravity 0.069 (g b)^0.7); length variation both ways; direction variation tilt ~ var x 90 deg x
+  sqrt(rnd); curl radius 0.0128 curl L^2 at ~0.3 turns / cm. Not measured / not read: density variation (+scale), thickness /
+  bend / curl variation meaning, the texture maps (warned), LOD, deformation blur of GeoFur. New FurParams (default off, bvFur
+  unchanged): tiltVariation, lengthVarianceBothWays, thicknessVariance, gravityVariance, taperPower, rootOffset, densityNoise(+Scale);
+  .fur.json keys of the same names. Scene1: 4886 hairs, BV 3.7 s vs Redshift 24 s (960x540); shape matches; colour differs: the
+  classic RedshiftHair shader is still an approximation (ours greyer, Redshift orange).
+- **UDIM fur maps** (by ChatGPT / Codex, reviewed; branch codex/brianvision-011-udim, copied into main's working tree): <UDIM> /
+  <udim> in groom / style / colour map paths, tiles 1001-1999, clamped per tile, missing tile = missing map. fur_tests 63 OK.
+  bvFur's resolveMap resolves a project-relative <UDIM> path through tile 1001 (only compiled; no Maya test with tile files).
+- Not built yet: the fur SET (fur on every mesh in a set and below). HQ card 011 merged into 008 (user).
+- BrianTest_Scene1 now also has (user asked, saved; backup .before-hair3-20261208.mb): XGen Interactive Groom xgenGroom on pSphere3
+  (RedshiftPrincipledHair xgenHair, under |Scene) and bvFur on pSphere1 with the spec test maps (project sourceimages/bvFur).
+  All three render in BV; shapes match Redshift; colours don't: Principled Hair ours red-brown vs Redshift olive-gold, classic Hair
+  ours grey vs orange. Asked on 008 whether to queue matching. HQ is delegate-only (Codex / Gemini) until 2026-12-10 22:00.

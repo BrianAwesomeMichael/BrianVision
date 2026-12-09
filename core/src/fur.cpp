@@ -15,7 +15,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <thread>
@@ -92,6 +94,12 @@ enum : uint32_t
     kRndFrizz,
     kRndHue,
     kRndValue,
+    // (added for the GeoFur settings: new streams go at the end so existing grooms don't change)
+    kRndTilt,
+    kRndTiltSide,
+    kRndThickness,
+    kRndGravity,
+    kRndDensityNoise,
 };
 
 // Smooth value noise in -1..1 (3D, for the direction noise; 1D per channel, for frizz).
@@ -218,6 +226,18 @@ std::vector<std::array<float, 4>> mikkTangents(const Mesh& mesh)
     return tangents;
 }
 
+Vec2 tileSelectionUv(Vec2 uv, Vec2 a, Vec2 b, Vec2 c)
+{
+    // At an exact integer edge, use the lower tile when the triangle extends only below that edge.
+    // Nudge only the tile lookup coordinates so filtering still samples the exact edge.
+    auto select = [](float x, float p0, float p1, float p2) {
+        if (x == std::floor(x) && std::max({p0, p1, p2}) <= x && std::min({p0, p1, p2}) < x)
+            return std::nextafter(x, -std::numeric_limits<float>::infinity());
+        return x;
+    };
+    return {select(uv.x, a.x, b.x, c.x), select(uv.y, a.y, b.y, c.y)};
+}
+
 struct Surface
 {
     const Mesh* mesh = nullptr;
@@ -236,10 +256,10 @@ struct Surface
     struct Point
     {
         Vec3 p, n, u, v; // position, normal, surface directions along +U and +V (unit, perpendicular to n)
-        Vec2 uv;
+        Vec2 uv, tileUv;
     };
 
-    Point at(uint32_t tri, float b1, float b2) const
+    Point at(uint32_t tri, float b1, float b2, bool tiled = false) const
     {
         const Mesh& m = *mesh;
         const float b0 = 1.0f - b1 - b2;
@@ -251,6 +271,7 @@ struct Surface
         if (hasUvs)
         {
             s.uv = {m.uvs[i0].x * b0 + m.uvs[i1].x * b1 + m.uvs[i2].x * b2, m.uvs[i0].y * b0 + m.uvs[i1].y * b1 + m.uvs[i2].y * b2};
+            s.tileUv = tiled ? tileSelectionUv(s.uv, m.uvs[i0], m.uvs[i1], m.uvs[i2]) : s.uv;
             const auto& t0 = tangents[size_t(tri) * 3];
             const auto& t1 = tangents[size_t(tri) * 3 + 1];
             const auto& t2 = tangents[size_t(tri) * 3 + 2];
@@ -276,17 +297,15 @@ float triangleArea(const Mesh& m, size_t tri)
 }
 
 // Map values at a uv, with the spec's defaults for missing maps.
-void groomAt(const FurMaps& maps, bool hasUvs, Vec2 uv, float g[4], float s[4])
+void groomAt(const FurMaps& maps, bool hasUvs, Vec2 uv, Vec2 tileUv, float g[4], float s[4])
 {
     g[0] = g[1] = 0.5f;
     g[2] = g[3] = 1.0f;
     s[0] = s[1] = s[2] = s[3] = 1.0f;
     if (!hasUvs)
         return;
-    if (maps.groom.valid())
-        maps.groom.sample(uv.x, uv.y, g);
-    if (maps.style.valid())
-        maps.style.sample(uv.x, uv.y, s);
+    maps.groom.trySample(uv, tileUv, g);
+    maps.style.trySample(uv, tileUv, s);
 }
 
 // Estimated GPU memory of one hair of n segments, at its peak while the curve structure is built: ~215 bytes per
@@ -427,19 +446,23 @@ struct Grower
     {
         Vec3 root, normal, start; // start = first direction
         float length = 0;
+        float gravity = 0;        // this hair's gravity (Gravity x its variation)
         float style[4];
-        Vec2 uv;
+        Vec2 uv, tileUv;
     };
 
     Base base(const Surface& surface, const Surface& rest, const FurRoot& r) const
     {
-        const Surface::Point s = surface.at(r.triangle, r.b1, r.b2);
+        const bool tiled = !maps.groom.tiles.empty() || !maps.style.tiles.empty() ||
+                           !maps.color.tiles.empty() || !maps.tipColor.tiles.empty();
+        const Surface::Point s = surface.at(r.triangle, r.b1, r.b2, tiled);
         Base b;
         b.root = s.p;
         b.normal = s.n;
         b.uv = s.uv;
+        b.tileUv = s.tileUv;
         float g[4];
-        groomAt(maps, surface.hasUvs, s.uv, g, b.style);
+        groomAt(maps, surface.hasUvs, s.uv, s.tileUv, g, b.style);
 
         // Direction in the surface: the Groom map's (R, G), normalized after filtering; none below 0.02.
         const float du = (g[0] - 0.5f) * 2.0f, dv = (g[1] - 0.5f) * 2.0f;
@@ -464,16 +487,41 @@ struct Grower
         // Lean: flatness x Max Lean, from the normal towards the direction.
         const float lean = std::clamp(b.style[0], 0.0f, 1.0f) * p.maxLean * kPi / 180.0f;
         b.start = normalize(s.n * std::cos(lean) + d * std::sin(lean), s.n);
-        b.length = p.length * std::max(g[2], 0.0f) * (1.0f - std::clamp(p.lengthVariance, 0.0f, 1.0f) * rnd(r.id, kRndLength));
+        // Tilt spread: off the start direction by up to Tilt Variation (x sqrt(random): even over the cone's area),
+        // towards a random side, kept a little above the surface.
+        if (p.tiltVariation > 0.0f)
+        {
+            const float a = std::min(p.tiltVariation, 180.0f) * kPi / 180.0f * std::sqrt(rnd(r.id, kRndTilt));
+            const float side = 2.0f * kPi * rnd(r.id, kRndTiltSide);
+            Vec3 e1 = s.u - b.start * dot(s.u, b.start);
+            if (length(e1) < 1e-4f)
+                e1 = s.v - b.start * dot(s.v, b.start);
+            e1 = normalize(e1, s.u);
+            const Vec3 e2 = cross(b.start, e1);
+            Vec3 t = normalize(b.start * std::cos(a) + (e1 * std::cos(side) + e2 * std::sin(side)) * std::sin(a), b.start);
+            const float up = dot(t, s.n);
+            if (up < 0.05f)
+                t = normalize(t + s.n * (0.05f - up), b.start);
+            b.start = t;
+        }
+        const float lv = std::clamp(p.lengthVariance, 0.0f, 1.0f);
+        const float lengthScale = p.lengthVarianceBothWays ? 1.0f + lv * (2.0f * rnd(r.id, kRndLength) - 1.0f)
+                                                           : 1.0f - lv * rnd(r.id, kRndLength);
+        b.length = p.length * std::max(g[2], 0.0f) * lengthScale;
+        b.gravity = p.gravity;
+        if (p.gravityVariance > 0.0f)
+            b.gravity *= std::max(0.0f, 1.0f + std::clamp(p.gravityVariance, 0.0f, 1.0f) * (2.0f * rnd(r.id, kRndGravity) - 1.0f));
+        if (p.rootOffset != 0.0f)
+            b.root = b.root + s.n * p.rootOffset;
         return b;
     }
 
     // Direction at t: the start direction pulled towards world down by gravity x t, kept above the surface.
     Vec3 directionAt(const Base& b, float t) const
     {
-        Vec3 d = normalize(b.start + down * (p.gravity * t), b.start);
+        Vec3 d = normalize(b.start + down * (b.gravity * t), b.start);
         const float below = dot(d, b.normal);
-        if (p.gravity > 0.0f && below < 0.0f)
+        if (b.gravity > 0.0f && below < 0.0f)
             d = normalize(d - b.normal * below, b.start);
         return d;
     }
@@ -751,11 +799,25 @@ struct JsonParser
 
 void FurImage::sample(float u, float v, float out[4]) const
 {
-    if (!valid())
-    {
+    if (!trySample({u, v}, {u, v}, out))
         out[0] = out[1] = out[2] = out[3] = 1.0f;
-        return;
+}
+
+bool FurImage::trySample(Vec2 uv, Vec2 tileUv, float out[4]) const
+{
+    if (!tiles.empty())
+    {
+        if (!(tileUv.x >= 0.0f && tileUv.x < 10.0f && tileUv.y >= 0.0f && tileUv.y < 100.0f))
+            return false;
+        const float u = std::floor(tileUv.x), v = std::floor(tileUv.y);
+        const auto tile = tiles.find(1001 + int(u) + 10 * int(v));
+        if (tile == tiles.end())
+            return false;
+        return tile->second.trySample({uv.x - u, uv.y - v}, {}, out);
     }
+    if (!valid())
+        return false;
+    const float u = uv.x, v = uv.y;
     // Texel centres at (i + 0.5) / size; v = 0 is the bottom row (row height - 1).
     const float x = u * float(width) - 0.5f, y = (1.0f - v) * float(height) - 0.5f;
     const float fx = std::floor(x), fy = std::floor(y);
@@ -773,6 +835,7 @@ void FurImage::sample(float u, float v, float out[4]) const
         const float top = a[k] + (b[k] - a[k]) * tx, bottom = c[k] + (d[k] - c[k]) * tx;
         out[k] = top + (bottom - top) * ty;
     }
+    return true;
 }
 
 bool loadFurImage(const std::string& path, bool colour, FurImage& out, std::string& error)
@@ -857,6 +920,46 @@ void loadFurMaps(const FurMapPaths& paths, FurMaps& maps, std::vector<std::strin
         img = FurImage();
         if (path.empty())
             return;
+        namespace fs = std::filesystem;
+        const fs::path pattern(path);
+        const std::string name = pattern.filename().string();
+        const size_t token = name.find("<UDIM>");
+        const size_t marker = token == std::string::npos ? name.find("<udim>") : token;
+        if (marker != std::string::npos)
+        {
+            const std::string prefix = name.substr(0, marker), suffix = name.substr(marker + 6);
+            const fs::path folder = pattern.has_parent_path() ? pattern.parent_path() : fs::path(".");
+            std::error_code ec;
+            bool matched = false;
+            for (fs::directory_iterator file(folder, ec), end; !ec && file != end; file.increment(ec))
+            {
+                const std::string filename = file->path().filename().string();
+                if (filename.size() != prefix.size() + 4 + suffix.size() ||
+                    !filename.starts_with(prefix) || !filename.ends_with(suffix))
+                    continue;
+                const std::string digits = filename.substr(prefix.size(), 4);
+                if (digits.find_first_not_of("0123456789") != std::string::npos)
+                    continue;
+                const int number = std::stoi(digits);
+                std::error_code statusError;
+                if (number < 1001 || number > 1999 || file->is_directory(statusError))
+                    continue;
+                matched = true;
+                const std::string tilePath = file->path().string();
+                FurImage tile;
+                std::string error;
+                if (loadFurImage(tilePath, colour, tile, error))
+                    img.tiles.emplace(number, std::move(tile));
+                else
+                    warnings.push_back(std::string(what) + " tile '" + tilePath + "': " + error + " (treated as missing)");
+            }
+            if (!matched)
+                warnings.push_back(std::string(what) + " '" + path + "': no matching UDIM files (treated as missing)");
+            if (ec)
+                warnings.push_back(std::string(what) + " '" + path + "': could not scan UDIM folder: " + ec.message());
+            img.path = path;
+            return;
+        }
         std::string error;
         if (!loadFurImage(path, colour, img, error))
         {
@@ -921,9 +1024,20 @@ std::vector<FurRoot> scatterFurRoots(const Mesh& rest, const FurParams& p, const
                     const float b0 = 1.0f - r.b1 - r.b2;
                     const float u = rest.uvs[i0].x * b0 + rest.uvs[i1].x * r.b1 + rest.uvs[i2].x * r.b2;
                     const float v = rest.uvs[i0].y * b0 + rest.uvs[i1].y * r.b1 + rest.uvs[i2].y * r.b2;
+                    const Vec2 uv{u, v};
+                    const Vec2 tileUv = maps.groom.tiles.empty() ? uv : tileSelectionUv(uv, rest.uvs[i0], rest.uvs[i1], rest.uvs[i2]);
                     float g[4];
-                    maps.groom.sample(u, v, g);
-                    if (!(rnd(r.id, kRndDensity) < g[3]))
+                    if (maps.groom.trySample(uv, tileUv, g) && !(rnd(r.id, kRndDensity) < g[3]))
+                        continue;
+                }
+                // Density noise: a smooth pattern (rest position / scale) removes up to Density Noise of the hairs.
+                if (p.densityNoise > 0.0f)
+                {
+                    const float b0 = 1.0f - r.b1 - r.b2;
+                    const Vec3 q = (rest.positions[i0] * b0 + rest.positions[i1] * r.b1 + rest.positions[i2] * r.b2) *
+                                   (1.0f / std::max(p.densityNoiseScale, 1e-4f));
+                    const float n01 = 0.5f + 0.5f * valueNoise3(q.x, q.y, q.z, p.seed * 2654435761u + 91u);
+                    if (rnd(r.id, kRndDensityNoise) < std::clamp(p.densityNoise, 0.0f, 1.0f) * n01)
                         continue;
                 }
                 out.push_back(r);
@@ -997,6 +1111,9 @@ struct GuideSet
 
 Vec3 downIn(const FurParams& p) { return normalize(p.gravityDirection, {0, -1, 0}); }
 
+// How far along the root -> tip thickness change a point at t is (Taper Power; 1 = straight).
+inline float taperAt(const FurParams& p, float t) { return p.taperPower == 1.0f ? t : std::pow(t, std::max(p.taperPower, 0.01f)); }
+
 } // namespace
 
 void growFur(const Mesh& mesh, const Mesh& rest, const std::vector<FurRoot>& roots, const FurParams& p, const FurMaps& maps,
@@ -1052,8 +1169,12 @@ void growFur(const Mesh& mesh, const Mesh& rest, const std::vector<FurRoot>& roo
             const uint32_t n = lodSegments(p, b.root, b.length);
             const int gi = guides.roots.empty() ? -1 : guides.grid.nearest(restSurface.at(r.triangle, r.b1, r.b2).p);
             grower.grow(b, r, n, gi >= 0 ? &guides.curves[size_t(gi)] : nullptr, pts);
+            // This hair's thickness (Thickness Variation) on top of the thinning compensation.
+            const float hairThicken = thicken * (p.thicknessVariance > 0.0f
+                ? std::max(0.05f, 1.0f + std::clamp(p.thicknessVariance, 0.0f, 1.0f) * (2.0f * rnd(r.id, kRndThickness) - 1.0f))
+                : 1.0f);
             // Root sits on the surface: the tube's centre half a root width above it.
-            const float rootRadius = 0.5f * p.thicknessRoot * thicken;
+            const float rootRadius = 0.5f * p.thicknessRoot * hairThicken;
             const Vec3 lift = b.normal * rootRadius;
             Vec3 liftEnd = lift;
             if (endSurface)
@@ -1066,7 +1187,7 @@ void growFur(const Mesh& mesh, const Mesh& rest, const std::vector<FurRoot>& roo
             for (uint32_t k = 0; k <= n; ++k)
             {
                 const float t = float(k) / float(n);
-                const float radius = 0.5f * (p.thicknessRoot + (p.thicknessTip - p.thicknessRoot) * t) * thicken;
+                const float radius = 0.5f * (p.thicknessRoot + (p.thicknessTip - p.thicknessRoot) * taperAt(p, t)) * hairThicken;
                 Vec3 q = pts[k] + lift;
                 if (endSurface)
                 {
@@ -1080,15 +1201,13 @@ void growFur(const Mesh& mesh, const Mesh& rest, const std::vector<FurRoot>& roo
             // colour) x Tip Tint; per-hair hue / value variation, the same for both ends.
             Vec3 root = p.defaultColor;
             float c4[4];
-            if (surface.hasUvs && maps.color.valid())
+            if (surface.hasUvs && maps.color.trySample(b.uv, b.tileUv, c4))
             {
-                maps.color.sample(b.uv.x, b.uv.y, c4);
                 root = {c4[0], c4[1], c4[2]};
             }
             Vec3 tip = root;
-            if (surface.hasUvs && maps.tipColor.valid())
+            if (surface.hasUvs && maps.tipColor.trySample(b.uv, b.tileUv, c4))
             {
-                maps.tipColor.sample(b.uv.x, b.uv.y, c4);
                 tip = {c4[0], c4[1], c4[2]};
             }
             tip = {tip.x * p.tipTint.x, tip.y * p.tipTint.y, tip.z * p.tipTint.z};
@@ -1173,7 +1292,7 @@ void growFurGuides(const Mesh& mesh, const FurParams& p, const FurMaps& maps, Cu
         {
             const float t = float(k) / float(guides.curves[i].size() - 1);
             const Vec3 v = guides.curves[i][k];
-            out.points.push_back({v.x, v.y, v.z, 0.5f * (p.thicknessRoot + (p.thicknessTip - p.thicknessRoot) * t)});
+            out.points.push_back({v.x, v.y, v.z, 0.5f * (p.thicknessRoot + (p.thicknessTip - p.thicknessRoot) * taperAt(p, t))});
         }
     }
 }
@@ -1319,6 +1438,14 @@ bool loadFurPreset(const std::string& path, FurParams& p, FurMapPaths& maps, std
     num("directionNoise", p.directionNoise);
     num("directionNoiseScale", p.directionNoiseScale);
     num("gravity", p.gravity);
+    num("tiltVariation", p.tiltVariation);
+    flag("lengthVarianceBothWays", p.lengthVarianceBothWays);
+    num("thicknessVariance", p.thicknessVariance);
+    num("gravityVariance", p.gravityVariance);
+    num("taperPower", p.taperPower);
+    num("rootOffset", p.rootOffset);
+    num("densityNoise", p.densityNoise);
+    num("densityNoiseScale", p.densityNoiseScale);
     num("curlRadius", p.curlRadius);
     num("curlFrequency", p.curlFrequency);
     num("curlRandomness", p.curlRandomness);

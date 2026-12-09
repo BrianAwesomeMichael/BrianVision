@@ -121,6 +121,27 @@ std::string resolveMap(std::string file)
 {
     if (file.empty())
         return file;
+    // A UDIM set (<UDIM> / <udim>): resolve the folder through tile 1001, then put the token back.
+    for (const char* token : {"<UDIM>", "<udim>"})
+    {
+        const size_t at = file.find(token);
+        if (at == std::string::npos)
+            continue;
+        std::string tile = file;
+        tile.replace(at, 6, "1001");
+        MFileObject fo;
+        fo.setRawFullName(tile.c_str());
+        fo.setResolveMethod(MFileObject::kInputFile);
+        if (fo.exists())
+        {
+            std::string resolved = fo.resolvedFullName().asChar();
+            const std::string name = std::filesystem::path(file).filename().string();
+            const size_t slash = resolved.find_last_of("/\\");
+            resolved = (slash == std::string::npos ? std::string() : resolved.substr(0, slash + 1)) + name;
+            return resolved;
+        }
+        return file;
+    }
     MFileObject fo;
     fo.setRawFullName(file.c_str());
     fo.setResolveMethod(MFileObject::kInputFile);
@@ -284,6 +305,59 @@ FurNodeSettings furSettings(const MFnDependencyNode& fn)
     s.useRestFrame = plugBool(fn, "useRestFrame", true);
     s.restFrame = plugFloat(fn, "restFrame", 1.0f);
     s.displayPercent = plugFloat(fn, "displayPercent", 10.0f);
+    return s;
+}
+
+// Redshift's GeoFur in our generator's terms. Measured against Redshift 2026 GPU renders on 2026-12-08 (scratch
+// geofur/: emissive hair on black planes, a wall and a sphere, orthographic cameras):
+//   direction   with no Comb Direction map the hair grows straight along the surface normal
+//   density     hairs per cm^2 of the mesh's own (unscaled) surface; the fur scales with the transform
+//   thickness   the RADIUS in cm (as Redshift's curve Width): diameter = 2 x thickness
+//   taper       tip = root x (1 - taper), thinning mostly near the end (~ t^4)
+//   gravity x bend   the droop depends on their product: our gravity = 0.069 (g b)^0.7 (2 cm hair, 4 points, <=12%)
+//   length var  lengths spread both ways (0.5: 50-150%)
+//   direction var    tilt off the normal ~ var x 90 deg x sqrt(random) (median 11.5 deg at 0.2)
+//   curl        a helix whose radius grows with curl x length^2 (0.0128 curl L^2), ~0.3 turns per cm
+// Not measured: Density Variation (+ scale), Thickness / Bend / Curl Variation, Surface Offset: read by their names.
+FurNodeSettings geoFurSettings(const MFnDependencyNode& fn, std::vector<std::string>& warnings)
+{
+    FurNodeSettings s;
+    bv::FurParams& p = s.params;
+    p.density = std::max(0.0f, plugFloat(fn, "density", 25.0f));
+    p.length = std::max(0.0f, plugFloat(fn, "length", 5.0f));
+    p.lengthVariance = std::clamp(plugFloat(fn, "length_variation", 0.2f), 0.0f, 1.0f);
+    p.lengthVarianceBothWays = true;
+    const float radius = std::max(0.0f, plugFloat(fn, "thickness", 0.03f));
+    const float taper = std::clamp(plugFloat(fn, "taper", 0.5f), 0.0f, 1.0f);
+    p.thicknessRoot = 2.0f * radius;
+    p.thicknessTip = 2.0f * radius * (1.0f - taper);
+    p.taperPower = 4.0f;
+    p.thicknessVariance = std::clamp(plugFloat(fn, "radius_variation", 0.2f), 0.0f, 1.0f);
+    p.maxLean = 0.0f; // along the normal
+    p.tiltVariation = 90.0f * std::clamp(plugFloat(fn, "direction_variation", 0.2f), 0.0f, 2.0f);
+    const float g = std::max(0.0f, plugFloat(fn, "gravity", 9.8f)), bend = std::max(0.0f, plugFloat(fn, "bend", 0.2f));
+    p.gravity = g * bend > 0.0f ? 0.069f * std::pow(g * bend, 0.7f) : 0.0f;
+    p.gravityVariance = std::clamp(plugFloat(fn, "gravity_variation", 0.2f), 0.0f, 1.0f);
+    const float curl = std::max(0.0f, plugFloat(fn, "curl", 0.0f));
+    p.curlRadius = 0.0128f * curl * p.length * p.length;
+    p.curlFrequency = 0.3f;
+    p.curlRandomness = std::clamp(plugFloat(fn, "curl_variation", 0.0f), 0.0f, 1.0f);
+    p.curlStart = 0.0f;
+    p.densityNoise = std::clamp(plugFloat(fn, "density_variation", 0.0f), 0.0f, 1.0f);
+    p.densityNoiseScale = std::max(1e-3f, plugFloat(fn, "density_variation_scale", 0.01f));
+    p.rootOffset = plugFloat(fn, "surface_offset", 0.0f);
+    p.segments = plugBool(fn, "auto_segments", true) ? 8u : uint32_t(std::clamp(plugInt(fn, "curve_segments", 6), 1, 64));
+    p.seed = 1;
+    for (const char* map : {"map_surface_offset", "map_density", "map_length", "map_thickness", "initial_direction",
+                            "map_bend", "bend_direction", "map_curl", "map_gravity"})
+    {
+        const MPlug plug = fn.findPlug(map, true);
+        if (!plug.isNull() && !plug.source().isNull())
+            warnings.push_back(std::string("its '") + map + "' map isn't read yet (the plain value is used)");
+    }
+    if (plugBool(fn, "lod_enabled", false))
+        warnings.push_back("Level of Detail isn't read (every hair is grown)");
+    s.useRestFrame = false;
     return s;
 }
 

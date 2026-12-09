@@ -7,7 +7,7 @@ What BrianVision's Fur node reads. Michelangelo must write exactly this. The spe
 
 - All maps: linear (non-colour) data, 16-bit PNG or EXR, same UV set. 8-bit PNG is read too (values / 255).
 - **[BV]** v = 0 is the bottom row of the image, v = 1 the top (the usual UV convention). Bilinear filtering,
-  the image repeats outside 0..1.
+  clamped at the image edges.
 - Tangent frame: MikkTSpace tangents from the selected UV set (U = tangent, V = bitangent).
 - Every map value multiplies its node parameter (1.0 = the full value). A missing map = 1.0 in every channel,
   except direction, which is "none".
@@ -36,6 +36,14 @@ way. Magnitude < 0.02 = no direction: the node's Default Direction (or gravity) 
 ## Colour maps
 
 Color Map (root colour) and Tip Color Map: ordinary colour images (**[BV]** 8- / 16-bit sRGB, EXR linear).
+
+## UDIM tiles
+
+Groom, Style, Color and Tip Color paths can use `<UDIM>` or `<udim>`, for example
+`head_groom.<UDIM>.png`. The number is `1001 + floor(u) + 10 * floor(v)` (ten columns per row,
+tiles 1001–1999). Each tile filters in its own 0..1 UV space and clamps at its edges. On an exact
+tile border, a triangle on the lower side samples that lower tile. A missing tile uses the same
+defaults as a missing map.
 
 ## `<name>.fur.json`
 

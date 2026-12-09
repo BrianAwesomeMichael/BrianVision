@@ -69,6 +69,8 @@ struct FurNodeSettings
     float displayPercent = 10.0f;
 };
 FurNodeSettings furSettings(const MFnDependencyNode& node);
+// A Redshift GeoFur node read as our fur (measured mapping: see FurNode.cpp). Warnings for what isn't read.
+FurNodeSettings geoFurSettings(const MFnDependencyNode& node, std::vector<std::string>& warnings);
 
 // The mesh plugged into a bvFur's inMesh as a triangle mesh (object space; per-corner normals and the UV set,
 // welded), optionally smoothed. at = null: now. False + error if there is no mesh.
