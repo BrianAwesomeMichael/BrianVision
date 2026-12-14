@@ -1,0 +1,12 @@
+global proc string bvCreateClipGeo()
+{
+    string $receivers[] = `ls -selection -objectsOnly -long -dag`;
+    string $node = `createNode -name "bvClipGeo#" -skipSelect "bvClipGeo"`;
+    if (size($receivers))
+    {
+        string $group = `sets -name "bvClipReceivers#" $receivers`;
+        connectAttr ($group + ".message") ($node + ".receivers");
+    }
+    select -replace -noExpand $node;
+    return $node;
+}

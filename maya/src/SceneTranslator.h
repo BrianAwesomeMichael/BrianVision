@@ -27,6 +27,9 @@ struct TranslatedScene
     // The Maya node each material came from (same order as scene.materials; null for the
     // default material). Lets IPR re-read materials without walking the meshes again.
     std::vector<MObjectHandle> materialNodes;
+    bool cameraFacingParticles = false;
+    bool particleMaterialOverrides = false;
+    bool clipGeometry = false;
     bool needsFullRead = false; // IPR: some material can't be re-read on its own (a material blender)
     // The object each instance came from (same order as scene.instances), so IPR can move objects
     // without reading the scene again; and their transforms now (filled by instanceTransforms).
@@ -36,7 +39,7 @@ struct TranslatedScene
     uint32_t meshCount = 0;
     uint32_t meshesReused = 0;
     uint32_t meshesSameLayout = 0; // meshes that only changed shape: triangles and uvs kept from the last read    // meshes unchanged since the last read (copied from memory, not read from Maya)
-    uint32_t particleCount = 0;   // Maya particles read as spheres
+    uint32_t particleCount = 0;   // Maya particles and Alembic points
     uint32_t curveCount = 0;      // hair strands (curve sets, hair systems)
     uint32_t instancedCopies = 0; // copies of meshes made by particle instancers
     uint32_t triangleCount = 0;

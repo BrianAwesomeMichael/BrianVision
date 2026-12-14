@@ -12,21 +12,25 @@
 #include "bv/scene.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace bv
 {
 
-// An image as float RGBA, sampled bilinearly, clamped at the edges (0..1 UV space; no UDIM tiles). Row 0 is the top of the image,
+// Float RGBA, sampled bilinearly and clamped at each image's edges. Row 0 is the top of the image,
 // so v = 0 is the bottom row (as the renderer's textures).
 struct FurImage
 {
     int width = 0, height = 0;
     std::vector<float> rgba; // width * height * 4
     std::string path;
-    bool valid() const { return width > 0 && height > 0 && rgba.size() == size_t(width) * size_t(height) * 4; }
+    std::map<int, FurImage> tiles;
+    bool valid() const { return !tiles.empty() || (width > 0 && height > 0 && rgba.size() == size_t(width) * size_t(height) * 4); }
     void sample(float u, float v, float out[4]) const;
+    // tileUv selects the tile at a triangle edge. Returns false without writing out when the image is missing.
+    bool trySample(Vec2 uv, Vec2 tileUv, float out[4]) const;
 };
 
 // Reads PNG (8 or 16 bit), JPG, TGA, BMP, HDR, EXR. colour = false: data, values as stored (0..1 for
@@ -107,6 +111,17 @@ struct FurParams
     float cuticleTilt = 3.0f;       // degrees
     float ior = 1.55f;
     float transmission = 1.0f;      // light through the fibre (TT lobe)
+
+    // --- per-hair spread (Redshift GeoFur's Variation settings; all off = the Fur node as before) ---
+    float tiltVariation = 0.0f;     // degrees: each hair tilts off its start direction by up to this (x sqrt(random)),
+                                    // towards a random side; kept above the surface
+    bool lengthVarianceBothWays = false; // lengthVariance spreads lengths 1 +- variance (GeoFur) instead of 1 - variance x random
+    float thicknessVariance = 0.0f; // 0..1: each hair's thickness x (1 +- variance)
+    float gravityVariance = 0.0f;   // 0..1: each hair's gravity x (1 +- variance)
+    float taperPower = 1.0f;        // thickness goes root -> tip along t^power (1 = straight; GeoFur ~4: thins near the end)
+    float rootOffset = 0.0f;        // cm: roots moved along the normal (GeoFur Surface Offset)
+    float densityNoise = 0.0f;      // 0..1: hairs removed in a smooth noise pattern, up to this share (GeoFur Density Variation)
+    float densityNoiseScale = 1.0f; // cm: size of that pattern
 
     // --- preview / performance ---
     float keepFraction = 1.0f;      // share of hairs generated (viewport % display); stable subset

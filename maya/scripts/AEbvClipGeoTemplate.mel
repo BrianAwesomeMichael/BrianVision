@@ -1,0 +1,72 @@
+global proc bvClipGeoSetSelection(string $plug)
+{
+    string $objects[] = `ls -selection -objectsOnly -long -dag`;
+    if (!size($objects))
+    {
+        warning "Select the meshes or groups you want to assign.";
+        return;
+    }
+    string $group = `sets -name "bvClipMembers#" $objects`;
+    connectAttr -force ($group + ".message") $plug;
+}
+
+global proc bvClipGeoSelectSet(string $plug)
+{
+    string $sets[] = `listConnections -source true -destination false $plug`;
+    if (size($sets))
+        select -replace -noExpand $sets[0];
+}
+
+global proc bvClipGeoSetNew(string $plug, string $name)
+{
+    string $row = `rowLayout -numberOfColumns 2 $name`;
+    button -label "Assign Selected";
+    button -label "Select Set";
+    setParent ..;
+    bvClipGeoSetReplace($plug, $row);
+}
+
+global proc bvClipGeoSetReplace(string $plug, string $row)
+{
+    string $children[] = `rowLayout -query -childArray $row`;
+    button -edit -command ("bvClipGeoSetSelection \"" + $plug + "\"") ($row + "|" + $children[0]);
+    button -edit -command ("bvClipGeoSelectSet \"" + $plug + "\"") ($row + "|" + $children[1]);
+}
+
+global proc bvClipGeoReceiverNew(string $plug)
+{
+    bvClipGeoSetNew($plug, "bvClipReceiversRow");
+}
+
+global proc bvClipGeoReceiverReplace(string $plug)
+{
+    bvClipGeoSetReplace($plug, "bvClipReceiversRow");
+}
+
+global proc bvClipGeoCutterNew(string $plug)
+{
+    bvClipGeoSetNew($plug, "bvClipCuttersRow");
+}
+
+global proc bvClipGeoCutterReplace(string $plug)
+{
+    bvClipGeoSetReplace($plug, "bvClipCuttersRow");
+}
+
+global proc AEbvClipGeoTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "Clip Geometry" -collapse false;
+        editorTemplate -addControl "enabled";
+        editorTemplate -addControl "edgeRadius";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Receivers" -collapse false;
+        editorTemplate -callCustom "bvClipGeoReceiverNew" "bvClipGeoReceiverReplace" "receivers";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Cutters" -collapse false;
+        editorTemplate -callCustom "bvClipGeoCutterNew" "bvClipGeoCutterReplace" "cutters";
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

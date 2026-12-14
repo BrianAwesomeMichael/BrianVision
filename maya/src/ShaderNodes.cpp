@@ -23,6 +23,24 @@ namespace
 
 using K = AttrKind;
 
+const AttrDef kDistance[] = {
+    {"traceset", "Target Set", K::Message},
+    {"distanceNear", "Distance Near (cm)", K::Float, 0, 0, 0, 0, 100},
+    {"distanceFar", "Distance Far (cm)", K::Float, 1, 0, 0, 0, 100},
+    {"normalizeToRange", "Normalize Distance", K::Bool, 0},
+    {"colorNear", "Near Color", K::Color, 0, 0, 0},
+    {"colorFar", "Far Color", K::Color, 1, 1, 1},
+    {"useGradient", "Use Gradient", K::Bool, 0},
+    {"gradient", "Gradient", K::ColorRamp},
+};
+
+const AttrDef kClipGeo[] = {
+    {"enabled", "Enabled", K::Bool, 1},
+    {"receivers", "Receivers", K::Message},
+    {"cutters", "Cutters", K::Message},
+    {"edgeRadius", "Edge Radius (cm)", K::Float, 0.1f, 0, 0, 0, 5},
+};
+
 // --- attribute tables (Redshift's names and defaults) ----------------------------------------
 
 const AttrDef kAmbientOcclusion[] = {
@@ -534,6 +552,8 @@ NodeType g_types[] = {
     {"bvUVProjection", 0x00143510, BV_TEXTURE, BV_N(bvtwins::kUVProjection), {{"outColor", true}, {"outAlpha", false}}, 2},
     {"bvFlakes", 0x00143511, BV_TEXTURE, BV_N(bvtwins::kFlakes), {{"outColor", true}}, 1},
     {"bvShaderSwitch", 0x00143512, BV_MATERIAL, BV_N(bvtwins::kShaderSwitch), {{"outColor", true}}, 1},
+    {"bvDistance", 0x00143513, BV_TEXTURE, BV_N(kDistance), {{"outColor", true}, {"outDistance", false}}, 2},
+    {"bvClipGeo", 0x00143514, BV_UTILITY, BV_N(kClipGeo), {}, 0},
 };
 constexpr int kTypeCount = int(sizeof(g_types) / sizeof(g_types[0]));
 MString g_classifications[kTypeCount];

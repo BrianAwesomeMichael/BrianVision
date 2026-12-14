@@ -161,8 +161,17 @@ enum ShaderOp : uint32_t
     // rotation (turns). The renderer adds the OpSetUv step (mode 5).
     OpUvProjection,
 
+    // Closest mesh surface. in0/1: near/far colors, in2/3: interior colors.
+    // i0: table offset, i1: ramp key count, i2: geometry float count, i3: target mode.
+    // f0/1: near/far in cm, f2: normalize distance, f3: include backsides, f4: interior, f5: solid mode.
+    // Geometry records: min xyz, max xyz, escape offset, triangle count, then triangles (xyz x 3, object ID).
+    OpDistance,
+
     OpCount
 };
+
+constexpr int kDistanceBounds = 8;
+constexpr int kDistanceTriangle = 10;
 
 // Layer blend modes (Redshift Color Layer's order, then Maya layeredTexture extras).
 enum BlendMode : uint32_t

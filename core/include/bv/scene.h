@@ -17,6 +17,8 @@
 namespace bv
 {
 
+uint32_t objectCryptoId(const std::string& name);
+
 struct Vec2
 {
     float x = 0, y = 0;

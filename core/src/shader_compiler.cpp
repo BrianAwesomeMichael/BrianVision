@@ -92,6 +92,9 @@ int ShaderCompiler::visit(int index, int context, int depth)
         v.op.i[2] += base;
         break;
     }
+    case OpDistance:
+        v.op.i[0] += tableBase();
+        break;
     case OpRemapColor:
         v.op.i[1] += tableBase();
         break;

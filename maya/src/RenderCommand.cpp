@@ -550,6 +550,9 @@ struct LastRender
     std::vector<MDagPath> instancePaths; // the object each instance came from (IPR: moving objects)
     std::vector<std::pair<MObjectHandle, uint64_t>> meshHashes; // each mesh and its shape hash when read
     bool motionBlur = false;
+    bool cameraFacingParticles = false;
+    bool particleMaterialOverrides = false;
+    bool clipGeometry = false;
     bool valid = false;
     bool iprWanted = false; // the render being started is for IPR
 } g_last;
@@ -602,6 +605,9 @@ bool startFull(RenderSession& session)
     session.setPostFx(translated.output.postFx);
     g_emptyAovs = translated.output.emptyAovs;
     g_last.motionBlur = translated.scene.motionBlur;
+    g_last.cameraFacingParticles = translated.cameraFacingParticles;
+    g_last.particleMaterialOverrides = translated.particleMaterialOverrides;
+    g_last.clipGeometry = translated.clipGeometry;
     session.start(translated, RenderSession::Upload::Full); // (takes translated.scene; the GPU upload runs on the render thread)
     g_last.materialNodes = translated.materialNodes;
     g_last.instancePaths = translated.instancePaths;
@@ -649,6 +655,13 @@ std::string iprUpdate(RenderSession& session)
         MGlobal::displayWarning("BrianVision IPR stopped: its camera is gone.");
         return "stopped";
     }
+
+    if (g_last.cameraFacingParticles && (changes & (ipr::Camera | ipr::Moved | ipr::Settings)))
+        changes |= ipr::Geometry;
+    if (g_last.particleMaterialOverrides && (changes & (ipr::Shading | ipr::Moved)))
+        changes |= ipr::Geometry;
+    if (g_last.clipGeometry && (changes & (ipr::Shading | ipr::Moved)))
+        changes |= ipr::Geometry;
 
     std::string done;
     if (changes & ipr::Geometry)

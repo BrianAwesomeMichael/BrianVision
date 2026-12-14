@@ -393,6 +393,87 @@ __device__ float3 curveValue(const float* keys, int count, int channels, float t
     return val(keys + (count - 1) * width);
 }
 
+__device__ float3 distanceToSegment(float3 p, float3 a, float3 b)
+{
+    const float3 edge = b - a;
+    return a + edge * clamp01(dot(p - a, edge) / fmaxf(dot(edge, edge), 1e-24f));
+}
+
+__device__ float4 distanceShader(const GpuShaderOp& op, const ShadeCtx& ctx,
+                                 float3 nearColor, float3 farColor, float3 insideNear, float3 insideFar)
+{
+    const uint32_t self = params.instanceCrypto && ctx.geom ? __float_as_uint(params.instanceCrypto[ctx.instance].x) : 0u;
+    const float* ramp = params.shaderTable ? params.shaderTable + op.i[0] : nullptr;
+    const float* tree = ramp ? ramp + 5 * op.i[1] : nullptr;
+    const float far = op.f[1];
+    float best = far * far;
+    float3 direction = f3(0.0f);
+    bool interior = false;
+    for (uint32_t offset = 0; offset < uint32_t(op.i[2]);)
+    {
+        const float* node = tree + offset;
+        const float3 lower = f3(node[0], node[1], node[2]);
+        const float3 upper = f3(node[3], node[4], node[5]);
+        const float3 outside = max3(f3(0.0f), max3(lower - ctx.P, ctx.P - upper));
+        if (dot(outside, outside) > best)
+        {
+            offset = __float_as_uint(node[6]);
+            continue;
+        }
+        const int count = int(node[7]);
+        offset += kDistanceBounds + count * kDistanceTriangle;
+        const float* tri = node + kDistanceBounds;
+        for (int k = 0; k < count; ++k, tri += kDistanceTriangle)
+        {
+            const bool sameObject = self == __float_as_uint(tri[9]);
+            if ((op.i[3] == 0 && sameObject) || (op.i[3] == 1 && !sameObject))
+                continue;
+            const float3 a = f3(tri[0], tri[1], tri[2]), b = f3(tri[3], tri[4], tri[5]);
+            const float3 c = f3(tri[6], tri[7], tri[8]);
+            const float3 normal = cross(b - a, c - a);
+            const float normal2 = dot(normal, normal);
+            if (normal2 <= 1e-24f)
+                continue;
+            const float side = dot(normal, ctx.P - a);
+            if (side < 0.0f && op.f[3] == 0.0f && op.f[4] == 0.0f)
+                continue;
+            float3 closest = ctx.P - normal * (side / normal2);
+            if (dot(cross(b - a, closest - a), normal) < 0.0f ||
+                dot(cross(c - b, closest - b), normal) < 0.0f ||
+                dot(cross(a - c, closest - c), normal) < 0.0f)
+            {
+                closest = distanceToSegment(ctx.P, a, b);
+                const float3 q = distanceToSegment(ctx.P, b, c);
+                const float3 r = distanceToSegment(ctx.P, c, a);
+                if (dot(q - ctx.P, q - ctx.P) < dot(closest - ctx.P, closest - ctx.P))
+                    closest = q;
+                if (dot(r - ctx.P, r - ctx.P) < dot(closest - ctx.P, closest - ctx.P))
+                    closest = r;
+            }
+            const float3 delta = closest - ctx.P;
+            const float distance2 = dot(delta, delta);
+            if (distance2 > best || (sameObject && op.i[3] != 3 && distance2 < 1e-10f))
+                continue;
+            best = distance2;
+            direction = distance2 > 0.0f ? delta * rsqrtf(distance2) : f3(0.0f);
+            interior = side < 0.0f;
+        }
+    }
+    const float distance = sqrtf(best);
+    const float near = op.f[0];
+    const float t = far > near ? clamp01((distance - near) / (far - near)) : float(distance >= far);
+    if (op.f[6] != 0.0f)
+        return f4(direction, 1.0f);
+    float3 color;
+    if (op.i[1] > 0)
+        color = curveValue(ramp, op.i[1], 3, t);
+    else if (op.f[4] != 0.0f && interior)
+        color = lerp3(insideNear, insideFar, op.f[5] == 1.0f || op.f[5] == 3.0f ? 0.0f : t);
+    else
+        color = lerp3(nearColor, farColor, op.f[4] != 0.0f && (op.f[5] == 2.0f || op.f[5] == 3.0f) ? 0.0f : t);
+    return f4(color, op.f[2] != 0.0f ? t : distance);
+}
+
 // --- blending ------------------------------------------------------------------------------------
 
 __device__ float3 blendColours(float3 a, float3 b, uint32_t mode)
@@ -576,6 +657,9 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
         float4 r = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
         switch (op.op)
         {
+        case OpDistance:
+            r = distanceShader(op, ctx, rgb(in(0)), rgb(in(1)), rgb(in(2)), rgb(in(3)));
+            break;
         case OpFile:
         {
             const float2 uv = placeUv(ctx.uv, op.f[0], op.f[1], op.f[2], op.f[3], op.f[4]);

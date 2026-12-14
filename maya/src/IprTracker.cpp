@@ -1,5 +1,7 @@
 #include "IprTracker.h"
 
+#include <string_view>
+
 #include <maya/MCallbackIdArray.h>
 #include <maya/MDGMessage.h>
 #include <maya/MDagMessage.h>
@@ -146,7 +148,8 @@ void onDirty(MObject& node, MPlug& plug, void* data)
 
 void onNodeAdded(MObject& node, void*)
 {
-    if (node.hasFn(MFn::kMesh))
+    const MString type = MFnDependencyNode(node).typeName();
+    if (node.hasFn(MFn::kMesh) || type == "bvClipGeo" || type == "aiClipGeo")
         note(Geometry | Rewatch);
     else if (isLight(node))
         note(Shading | Rewatch);
@@ -154,7 +157,8 @@ void onNodeAdded(MObject& node, void*)
 
 void onNodeRemoved(MObject& node, void*)
 {
-    if (node.hasFn(MFn::kMesh) || node.hasFn(MFn::kTransform))
+    const MString type = MFnDependencyNode(node).typeName();
+    if (node.hasFn(MFn::kMesh) || node.hasFn(MFn::kTransform) || type == "bvClipGeo" || type == "aiClipGeo")
         note(Geometry | Rewatch);
     else if (isLight(node))
         note(Shading | Rewatch);
@@ -231,7 +235,8 @@ void watchAll()
         // description through Maya's graph; classic XGen edits made in XGen's own editor don't tell Maya.)
         if (node.hasFn(MFn::kMesh) || node.hasFn(MFn::kNurbsCurve) || type == "hairSystem" || type == "pfxHair" ||
             type == "xgmSplineDescription" || type == "xgmDescription" || type == "RedshiftVolumeShape" || type == "bvVolumeShape" || type == "fluidShape" ||
-            type == "bvFur")
+            type == "bvFur" || type == "RedshiftGeoFur" || node.hasFn(MFn::kParticle) || type == "nParticle" ||
+            type == "abcPointsShape")
             classifyPath(path, Geometry);
         if (type == "bvVolumeShape")
         {
@@ -279,12 +284,29 @@ void watchAll()
         }
     }
 
-    // Hair materials plugged straight into hair systems / curves / curve sets (not through a shading group).
+    // Materials plugged directly into hair systems, curves or settings sets.
     for (MItDependencyNodes it; !it.isDone(); it.next())
     {
         MFnDependencyNode fn(it.thisNode());
-        for (const char* attr : {"bvHairShader", "rsHairShader"})
+        const bool objectSettings = fn.typeName() == "bvObjectSettings";
+        if (objectSettings)
+            classify(it.thisNode(), Geometry);
+        if (fn.typeName() == "bvClipGeo")
         {
+            classify(it.thisNode(), Geometry);
+            for (const char* attr : {"receivers", "cutters"})
+            {
+                MStatus status;
+                const MPlug plug = fn.findPlug(attr, true, &status);
+                const MPlug upstream = status ? plug.source() : MPlug();
+                if (!upstream.isNull())
+                    classify(upstream.node(), Geometry);
+            }
+        }
+        for (const char* attr : {"bvHairShader", "rsHairShader", "particleShader", "shader"})
+        {
+            if (std::string_view(attr) == "shader" && !objectSettings)
+                continue;
             MStatus s;
             const MPlug p = fn.findPlug(attr, true, &s);
             if (!s)

@@ -605,6 +605,34 @@ __device__ ResolvedMaterial resolveMaterial(const GpuMaterial& m, const Hit& hit
     return r;
 }
 
+// Smoothed (and bumped) normals can lean so far from the true surface at silhouettes that the mirror
+// direction of the view ray points into the object: the reflection there sees the object itself, and
+// at that grazing angle Fresnel gives the reflection nearly all the weight, so a dark rim runs round
+// every low-poly smooth object (BrianTest_Scene1's bent cylinders, 2026-12-11). Same idea as Cycles'
+// ensure_valid_reflection and Redshift's shading-normal adaption: lean n towards the geometric normal
+// ng just enough that the mirror direction stays above the surface. wo = towards the viewer, both
+// normals faced to it. Only the few hits that need it pay for the search.
+__device__ __forceinline__ float3 keepReflectionAbove(float3 n, float3 ng, float3 wo)
+{
+    const float cosG = dot(ng, wo);
+    const float minUp = fminf(0.9f * cosG, 0.01f);
+    float3 r = n * (2.0f * dot(n, wo)) - wo;
+    if (dot(ng, r) >= minUp)
+        return n;
+    float lo = 0.0f, hi = 1.0f; // blend towards ng: hi always works (its mirror direction is wo's height)
+    for (int i = 0; i < 8; ++i)
+    {
+        const float t = 0.5f * (lo + hi);
+        const float3 m = normalize(n + (ng - n) * t);
+        r = m * (2.0f * dot(m, wo)) - wo;
+        if (dot(ng, r) >= minUp)
+            hi = t;
+        else
+            lo = t;
+    }
+    return normalize(n + (ng - n) * hi);
+}
+
 // Bump maps made by node graphs: step in uv (with the matching step in space) between heights.
 constexpr float kGraphBumpStep = 1.0f / 2048.0f;
 
@@ -2231,6 +2259,8 @@ __device__ __forceinline__ void renderPixel()
                 n = -n;
             if (dot(n, ng) <= 0.0f)
                 n = ng;
+            if (!params.keepRawNormals)
+                n = keepReflectionAbove(n, ng, -dir);
 
             // Caustics off: after a matte or rough bounce, sharp lobes are blurred ("filter glossy").
             // (A boundary between two nested media is shaded as from inside, whichever wall the ray met

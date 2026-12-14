@@ -1,0 +1,51 @@
+global proc bvDistanceSetFromSelection(string $plug)
+{
+    string $targets[] = `ls -selection -objectsOnly -long`;
+    if (!size($targets))
+    {
+        warning "Select target meshes or groups in the Outliner.";
+        return;
+    }
+    string $targetSet = `sets -name "bvDistanceTargets#" $targets`;
+    connectAttr -force ($targetSet + ".message") $plug;
+}
+
+global proc bvDistanceTargetsReplace(string $plug)
+{
+    button -edit -command ("bvDistanceSetFromSelection \"" + $plug + "\"") bvDistanceTargetsButton;
+    button -edit -command ("bvDistanceSelectTargetSet \"" + $plug + "\"") bvDistanceSelectSetButton;
+}
+
+global proc bvDistanceSelectTargetSet(string $plug)
+{
+    string $sets[] = `listConnections -source true -destination false $plug`;
+    if (size($sets))
+        select -replace -noExpand $sets[0];
+    else
+        warning "This distance node has no target set.";
+}
+
+global proc bvDistanceTargetsNew(string $plug)
+{
+    button -label "Use Selected Objects as Targets" bvDistanceTargetsButton;
+    button -label "Select Target Set" bvDistanceSelectSetButton;
+    bvDistanceTargetsReplace($plug);
+}
+
+global proc AEbvDistanceTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "Distance Falloff" -collapse false;
+        editorTemplate -callCustom "bvDistanceTargetsNew" "bvDistanceTargetsReplace" "traceset";
+        editorTemplate -addControl "distanceNear";
+        editorTemplate -addControl "distanceFar";
+        editorTemplate -addControl "normalizeToRange";
+        editorTemplate -addControl "colorNear";
+        editorTemplate -addControl "colorFar";
+        editorTemplate -addControl "useGradient";
+        AEaddRampControl ($nodeName + ".gradient");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

@@ -12,6 +12,7 @@ add_library(BrianVisionMaya SHARED
     src/LightNodes.cpp
     src/RenderGlobalsNode.cpp
     src/SceneTranslator.cpp
+    src/ClipGeometry.cpp
     src/RenderCommand.cpp
     src/RenderSession.cpp
     src/IprTracker.cpp

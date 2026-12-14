@@ -24,8 +24,8 @@ global proc AEbvObjectSettingsTemplate(string $nodeName)
         bvAEAdd("curveOverride curveRender mode width sampleRate curveSides curveCaps shader");
     editorTemplate -endLayout;
     editorTemplate -beginLayout "Particle Instancing" -collapse true;
-        editorTemplate -callCustom "bvAENote \"Point clouds in this set (Alembic points, abcPointsShape) render as spheres, points, or copies of the Instance Objects (each point's objectIndex picks one; position, rotation and scale from the points). Material: the Material slot in Curves. Connect objects with: connectAttr obj.message set.instanceObjects -nextAvailable\"" "bvAENoteReplace";
-        bvAEAdd("instanceOverride particleInstanceMode particleRadius particleRadiusScale instanceObjects");
+        editorTemplate -callCustom "bvAENote \"Maya particles, nParticles and Alembic points use these modes. Dot Diameter is in pixels. Circle is a ring. Streak Width is the particle radius, and length follows velocity. Glow uses particle colour and the Particle Material emission. Instance Objects are picked by objectIndex.\"" "bvAENoteReplace";
+        bvAEAdd("instanceOverride particleInstanceMode particleRadius particleRadiusScale particleDotSize particleRingThickness particleStreakLength particleStreakRoundEnds particleShading particleGlowIntensity particleShader instanceObjects");
     editorTemplate -endLayout;
     editorTemplate -suppress "dagSetMembers";
     editorTemplate -suppress "dnSetMembers";

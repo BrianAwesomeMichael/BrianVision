@@ -938,6 +938,11 @@ void cryptoColour(uint32_t bits, float rgb[3])
 
 } // namespace
 
+uint32_t objectCryptoId(const std::string& name)
+{
+    return cryptoBits(name);
+}
+
 std::vector<std::pair<std::string, std::string>> CryptoImage::attributes() const
 {
     const std::string prefix = "cryptomatte/" + hex8(murmur3(info->layer)).substr(0, 7) + "/";
@@ -1467,17 +1472,7 @@ Renderer::~Renderer()
     m.instanceLight.release();
     m.domeRowCdf.release();
     m.domeColCdf.release();
-    if (m.pipeline)
-        optixPipelineDestroy(m.pipeline);
-    for (OptixProgramGroup g : {m.raygenGroup, m.resolveGroup, m.aovRaygenGroup, m.missRadianceGroup, m.missShadowGroup, m.hitTrianglesGroup,
-                                m.hitSpheresGroup, m.graphGroup, m.hitTrianglesGraphsGroup, m.hitSpheresGraphsGroup,
-                                m.displaceGroup, m.hitCurvesGroup, m.hitCurvesGraphsGroup, m.hitTrianglesStoresGroup,
-                                m.hitSpheresStoresGroup, m.hitCurvesStoresGroup})
-        if (g)
-            optixProgramGroupDestroy(g);
-    if (m.module)
-        optixModuleDestroy(m.module);
-    // The built-in sphere module belongs to the context and goes with it.
+    m.destroyPipeline();
     m.geometryData.clear();
     m.gasBuffers.clear();
     m.iasBuffer.release();
@@ -1528,14 +1523,17 @@ void Renderer::Impl::destroyPipeline()
             optixProgramGroupDestroy(*g);
             *g = nullptr;
         }
-    if (module)
-        optixModuleDestroy(module);
     pipeline = nullptr;
-    module = nullptr;
-    sphereModule = nullptr; // (built-in, owned by the context)
-    curveModule = nullptr;
+    for (OptixModule* compiled : {&module, &sphereModule, &curveModule})
+    {
+        if (*compiled)
+            optixModuleDestroy(*compiled);
+        *compiled = nullptr;
+    }
     stackSizes = {};
     stackSizesGraphs = {};
+    stackSizesNested = {};
+    stackSizesNestedGraphs = {};
 }
 
 void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
@@ -1839,10 +1837,18 @@ void Renderer::setScene(const Scene& scene)
     if (scene.instances.empty() && scene.volumes.empty())
         throw std::runtime_error("The scene has nothing in it to render.");
 
-    if (scene.motionBlur != m.pipelineMotion)
+    if (!m.pipeline || scene.motionBlur != m.pipelineMotion)
     {
         m.destroyPipeline();
-        m.createPipeline(m.programDir, scene.motionBlur);
+        try
+        {
+            m.createPipeline(m.programDir, scene.motionBlur);
+        }
+        catch (...)
+        {
+            m.destroyPipeline();
+            throw;
+        }
     }
     m.motionBlur = scene.motionBlur;
     m.motionKeySpan = scene.motionKeySpan > 0.0f ? scene.motionKeySpan : 1.0f;
@@ -3365,6 +3371,7 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
     lp.maxCombined = settings.maxCombined;
     lp.maxTransparency = settings.maxTransparency;
     lp.cutoutAnyHit = m.cutoutAnyHit ? 1u : 0u;
+    lp.keepRawNormals = std::getenv("BV_RAW_NORMALS") ? 1u : 0u;
     {
         // BV_SAMPLER=random: plain random numbers throughout (as before 2026-12-01); otherwise the pixel and lens
         // positions come from the low-discrepancy pattern (any patternDims > 0; see patternPair in pathtracer.cu).

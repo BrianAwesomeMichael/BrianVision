@@ -447,6 +447,8 @@ struct LaunchParams
     // Set when the scene has cut-out materials (and none inside a Material Blender); built-in spheres always use
     // the path loop.
     uint32_t cutoutAnyHit;
+    // 1 (BV_RAW_NORMALS=1, a test aid): shading normals are used as they come, without keepReflectionAbove.
+    uint32_t keepRawNormals;
     // 0 = all plain random (BV_SAMPLER=random); otherwise the pixel and lens positions come from the low-discrepancy
     // pattern (see patternPair in pathtracer.cu).
     uint32_t patternDims;

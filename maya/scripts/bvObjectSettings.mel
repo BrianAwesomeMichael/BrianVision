@@ -29,7 +29,7 @@ proc string bvObjectAttrName(string $name)
     return ("bv" + capitalizeString($name));
 }
 
-// Puts the selected objects (or groups) in a new BrianVision settings set and selects it.
+// Puts the selected objects (including particle shapes or their groups) in a new BrianVision settings set and selects it.
 global proc string bvCreateObjectSettings()
 {
     string $sel[] = `ls -selection -long`;
@@ -95,6 +95,7 @@ global proc bvObjectSettingsMenu(string $parent)
     menuItem -label "Object Settings" -subMenu true -tearOff true -parent $parent;
         menuItem -label "Create Settings Set from Selection" -command "bvCreateObjectSettings";
         menuItem -label "Select Settings Sets" -command "select -replace -noExpand `ls -type bvObjectSettings`";
+        menuItem -label "Create Clip Geo from Selection" -command "bvCreateClipGeo";
         menuItem -divider true;
         menuItem -label "Add Attributes to Selection (all)" -command "bvAddObjectAttributes \"\"";
         menuItem -label "Add Tessellation / Displacement Attributes" -command "bvAddObjectAttributes mesh";
