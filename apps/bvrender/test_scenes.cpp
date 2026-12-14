@@ -1547,6 +1547,7 @@ Scene hairFurnaceScene()
     h.name = "white hair";
     h.hair = true;
     h.metalness = 0.0f; // no melanin
+    h.hairPheomelanin = 0.0f;
     h.specularRoughness = envf("BV_HAIR_ROUGH", 0.3f);
     h.hairRoughnessA = envf("BV_HAIR_ROUGHA", 0.3f);
     h.specularIor = 1.55f;
