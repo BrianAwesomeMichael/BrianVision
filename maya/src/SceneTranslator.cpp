@@ -2369,12 +2369,61 @@ public:
         readColor(fn, {"strayAlbedo"}, m.hairStrayColor);
         readFloat(fn, {"glintSize"}, m.hairGlintSize);
         readFloat(fn, {"glintStrength"}, m.hairGlintStrength);
+        if (fn.typeName() == "RedshiftPrincipledHair")
+        {
+            // Redshift's pheomelanin has no effect on white fibres. Match the
+            // stronger absorption of pigmented fibres in the calibration groom.
+            const float melanin = std::clamp(m.metalness, 0.0f, 1.0f);
+            if (!m.metalnessTexture.connected())
+            {
+                m.metalness = 1.0f - std::pow(1.0f - melanin, 4.0f);
+                m.hairPheomelanin *= std::min(1.0f, 6.0f * melanin);
+            }
+
+            // The key and dome probes need a broader response than the physical
+            // lobes alone give. Fit a broad component from the white groom and
+            // attenuate it from the pigmented and dyed groom measurements.
+            const float rough = std::clamp((m.specularRoughness - 0.3f) / 0.3f, 0.0f, 1.0f);
+            const float surface = 0.018f + 0.137f * rough;
+            const float transmission = 0.060f;
+            float broad = 0.0f;
+            if (!m.metalnessTexture.connected() && !m.baseColorTexture.connected() &&
+                !m.specularRoughnessTexture.connected())
+            {
+                const float eu = -std::log(std::max(1.0f - melanin, 1e-4f));
+                const float pheo = -std::log(std::max(1.0f - std::clamp(m.hairPheomelanin, 0.0f, 1.0f), 1e-4f));
+                auto channel = [&](float albedo, float tint, float euAbsorption, float pheoAbsorption) {
+                    const float pigment = std::exp(-eu * euAbsorption - pheo * pheoAbsorption);
+                    return std::lerp(pigment, std::pow(std::max(albedo, 0.0f), 0.28f), m.hairAlbedoMix) * tint * tint;
+                };
+                const Vec3 colour = {
+                    channel(m.baseColor.x, m.hairTint.x, 3.7f, 0.6f),
+                    channel(m.baseColor.y, m.hairTint.y, 5.0f, 0.9f),
+                    channel(m.baseColor.z, m.hairTint.z, 8.0f, 1.6f)};
+                broad = 0.074f + 0.38f * rough;
+                const float artistDiffuse = std::clamp(m.hairDiffuse, 0.0f, 1.0f);
+                const float extra = (1.0f - artistDiffuse) * broad;
+                const float diffuse = artistDiffuse + extra;
+                m.hairDiffuseColor = {
+                    (m.hairDiffuseColor.x * artistDiffuse + colour.x * extra) / diffuse,
+                    (m.hairDiffuseColor.y * artistDiffuse + colour.y * extra) / diffuse,
+                    (m.hairDiffuseColor.z * artistDiffuse + colour.z * extra) / diffuse};
+                m.hairDiffuse = diffuse;
+            }
+            m.specularRoughness = std::max(0.02f, m.specularRoughness - 0.05f);
+            m.hairRoughnessA = std::min(1.0f, m.hairRoughnessA + 0.15f);
+            m.hairCuticle += 2.0f;
+            const float normalization = 1.0f / (1.0f - broad);
+            auto scale = [](Vec3 tint, float gain) { return Vec3{tint.x * gain, tint.y * gain, tint.z * gain}; };
+            m.hairTintR = scale(m.hairTintR, surface * normalization);
+            m.hairTintTT = scale(m.hairTintTT, transmission * normalization);
+            m.hairTintTRT = scale(m.hairTintTRT, 0.02f * normalization);
+        }
         return m;
     }
 
-    // Redshift's classic Hair shader: drawn with the physical hair model, white fibres (no absorption) and
-    // each lobe tinted by Redshift's colour x weight: Reflection (surface), Transmission (through),
-    // Internal Reflection (inner bounces), Diffuse. An approximation, not measured against Redshift.
+    // Classic Hair's internal reflection is much broader than our TRT response on the calibration groom.
+    // Approximate its broad component with the matte lobe. Keep the narrow reflection and transmission separate.
     Material redshiftClassicHair(const MFnDependencyNode& fn)
     {
         Material m;
@@ -2385,19 +2434,27 @@ public:
         auto value = [&](const char* name, float fallback) { return plugFloat(plugNamed(fn, name), fallback); };
         m.specularIor = std::max(value("ior", 1.55f), 1.01f);
         const float f0 = std::pow((m.specularIor - 1.0f) / (m.specularIor + 1.0f), 2.0f);
-        // Redshift's reflection weight is the highlight's strength (Fresnel off by default): ours has the
-        // surface's Fresnel in it, so it is divided out.
-        const bool fresnel = plugNamed(fn, "applyFresnel").asBool();
         auto scaled = [](Vec3 c, float k) { return Vec3{c.x * k, c.y * k, c.z * k}; };
-        m.hairTintR = scaled(colour("refl_color", {1, 1, 1}), value("refl_weight", 0.1f) / (fresnel ? 1.0f : f0));
-        m.hairTintTT = scaled(colour("trans_color", {1, 0.5f, 0.2f}), value("trans_weight", 0.5f));
-        m.hairTintTRT = scaled(colour("irefl_color", {1, 0.5f, 0.2f}), value("irefl_weight", 0.5f));
+        const bool fresnel = plugNamed(fn, "applyFresnel").asBool();
+        const float reflection = value("refl_weight", 0.1f) * (plugNamed(fn, "refl_norefl").asBool() ? 0.00004f : 0.003f);
+        m.hairTintR = scaled(colour("refl_color", {1, 1, 1}), reflection / (fresnel ? 1.0f : f0));
+        m.hairTintTT = scaled(colour("trans_color", {1, 0.5f, 0.2f}), 0.0002f * value("trans_weight", 0.5f));
+        m.hairTintTRT = {0, 0, 0};
         m.specularRoughness = std::clamp(1.0f - value("refl_gloss", 0.85f), 0.02f, 1.0f);
         m.hairRoughnessA = std::clamp(1.0f - value("trans_wgloss", 0.5f), 0.02f, 1.0f);
         m.hairCuticle = -value("angularShift", -5.0f);
-        m.hairDiffuse = std::clamp(value("diffuse_weight", 0.0f), 0.0f, 1.0f);
-        m.hairDiffuseColor = colour("diffuse_color", {1, 0.5f, 0.2f});
-        warn("Hair material '" + m.name + "': Redshift's classic Hair shader is approximated (not matched to Redshift).");
+        const float diffuse = 0.55f * std::clamp(value("diffuse_weight", 0.0f), 0.0f, 1.0f);
+        const float internal = 0.40f * std::clamp(value("irefl_weight", 0.5f), 0.0f, 1.0f);
+        m.hairDiffuse = diffuse + (1.0f - diffuse) * internal;
+        if (m.hairDiffuse > 0.0f)
+        {
+            const Vec3 d = scaled(colour("diffuse_color", {1, 0.5f, 0.2f}), diffuse);
+            const Vec3 tint = colour("irefl_color", {1, 0.5f, 0.2f});
+            auto deepen = [](float x) { return x * std::pow(std::clamp(x, 0.0f, 1.0f), 0.9f); };
+            const Vec3 r = scaled({deepen(tint.x), deepen(tint.y), deepen(tint.z)}, (1.0f - diffuse) * internal);
+            m.hairDiffuseColor = scaled({d.x + r.x, d.y + r.y, d.z + r.z}, 1.0f / m.hairDiffuse);
+        }
+        warn("Hair material '" + m.name + "': Redshift's classic Hair lobes are approximated.");
         return m;
     }
 
