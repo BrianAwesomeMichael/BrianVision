@@ -58,6 +58,9 @@ int main(int argc, char** argv)
     RenderSettings settings;
     std::string out = "renders/test.exr";
     std::string sceneName = "materials";
+    std::string network;
+    bool widthSet = false, heightSet = false;
+    std::vector<std::string> overrides;
     float fStop = 0.0f;
     float sunOverride = -1.0f;  // <0 = keep the scene's sun
     float focalOverride = 0.0f; // 0 = keep the scene's lens
@@ -116,9 +119,11 @@ int main(int argc, char** argv)
             return 0;
         }
         if (!std::strcmp(a, "--out")) out = argValue(i, argc, argv);
+        else if (!std::strcmp(a, "--mnode")) network = argValue(i, argc, argv);
+        else if (!std::strcmp(a, "--mnode-set")) overrides.emplace_back(argValue(i, argc, argv));
         else if (!std::strcmp(a, "--scene")) sceneName = argValue(i, argc, argv);
-        else if (!std::strcmp(a, "--width")) settings.width = std::atoi(argValue(i, argc, argv));
-        else if (!std::strcmp(a, "--height")) settings.height = std::atoi(argValue(i, argc, argv));
+        else if (!std::strcmp(a, "--width")) { settings.width = std::atoi(argValue(i, argc, argv)); widthSet = true; }
+        else if (!std::strcmp(a, "--height")) { settings.height = std::atoi(argValue(i, argc, argv)); heightSet = true; }
         else if (!std::strcmp(a, "--spp")) settings.samples = std::atoi(argValue(i, argc, argv));
         else if (!std::strcmp(a, "--gi")) settings.maxDiffuse = std::atoi(argValue(i, argc, argv));
         else if (!std::strcmp(a, "--reflection")) settings.maxReflection = std::atoi(argValue(i, argc, argv));
@@ -248,6 +253,8 @@ int main(int argc, char** argv)
     {
         Scene scene;
         const std::string textures = (fs::path(BV_SOURCE_DIR) / "tests" / "textures").string();
+        if (!network.empty()) sceneName = "mnode";
+        else if (!overrides.empty()) throw std::runtime_error("--mnode-set needs --mnode");
         if (!makeTestScene(sceneName, textures, scene))
         {
             std::fprintf(stderr, "Unknown scene %s. Scenes:", sceneName.c_str());
@@ -255,6 +262,15 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, " %s", n.c_str());
             std::fprintf(stderr, "\n");
             return 2;
+        }
+        if (!network.empty())
+        {
+            if (!widthSet) settings.width = heightSet ? settings.height : 512;
+            if (!heightSet) settings.height = settings.width;
+            if (settings.width > settings.height && settings.height)
+                scene.camera.orthographicWidth *= float(settings.width) / float(settings.height);
+            scene.materials[0].mnodeFile = network;
+            scene.materials[0].mnodeSettings = overrides;
         }
         if (fStop > 0.0f)
             scene.camera.fStop = fStop;
@@ -295,6 +311,7 @@ int main(int argc, char** argv)
         std::printf("Scene build: %.3f s (GPU memory %.0f MB, %.0f MB at the peak of the build)\n", r.sceneBuildSeconds, r.sceneMemoryMb,
                     r.sceneMemoryPeakMb);
         std::printf("Render:      %.3f s  (%.1f million camera paths per second)\n", r.seconds, paths / r.seconds / 1e6);
+        std::fflush(stdout);
 
         const fs::path outPath = fs::absolute(out);
         if (outPath.has_parent_path())

@@ -1093,6 +1093,12 @@ Scene nodesScene(const std::string& tex)
     return s;
 }
 
+float envFloat(const char* name, float fallback)
+{
+    const char* v = std::getenv(name);
+    return v ? float(std::atof(v)) : fallback;
+}
+
 // Faux Volume node: three blobs (a ball with an arm and a thin fin, one mesh each) whose emission is the node:
 // thick parts glow, the same with noise inside, thin parts glow.
 Scene fauxVolumeScene()
@@ -1128,6 +1134,8 @@ Scene fauxVolumeScene()
         n.f[3] = 100.0f;
         n.f[4] = 1.0f;
         n.i = {1, 4, k == 2 ? 1 : 0, 3};
+        n.f[5] = envFloat("BV_FAUX_BLUR", 0.0f); // Blur Inside
+        n.f[6] = envFloat("BV_FAUX_SOLID", 0.0f); // 1 = Solid (fill hollows)
         m.emissionWeight = 1.0f;
         m.emissionColor = {1, 1, 1};
         m.emissionColorTexture.node = int(s.shaderNodes.size());
@@ -2198,7 +2206,23 @@ std::vector<std::string> testSceneNames()
 
 bool makeTestScene(const std::string& name, const std::string& textureFolder, Scene& out)
 {
-    if (name == "materials") out = materialsScene();
+    if (name == "mnode")
+    {
+        Material mat;
+        mat.bumpHeight = .15f;
+        mat.displacementScale = .04f;
+        out.materials.push_back(mat);
+        Mesh ball = makeSphereMesh(3, 256, 512, 0, 2);
+        for (auto& uv : ball.uvs) uv.x = 1 - uv.x;
+        ball.displace = true;
+        out.meshes.push_back(std::move(ball));
+        out.instances = {{0, identityTransform()}};
+        out.camera.orthographicWidth = 6 / .92f;
+        out.lights = {domeLight("", .32f), sunLight({-.45f, .6f, .66f}, 2.5f, {1,1,1}, 38),
+                      sunLight({.75f, .4f, -.6f}, 1.6f, {.8f,.9f,1}, 45)};
+        out.lights.front().cameraScale = .16f;
+    }
+    else if (name == "materials") out = materialsScene();
     else if (name == "textures") out = texturesScene(textureFolder);
     else if (name == "lights") out = lightsScene(textureFolder);
     else if (name == "lightshapes") out = lightShapesScene();

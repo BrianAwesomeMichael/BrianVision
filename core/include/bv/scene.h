@@ -69,7 +69,13 @@ struct TextureRef
     int32_t node = -1;      // a shader node instead of a file (index into Scene::shaderNodes)
     uint32_t component = 0; // which of the node's outputs: 0 colour, 1..4 = r, g, b, alpha
 
-    bool connected() const { return !path.empty() || node >= 0; }
+    // A channel of a Michelangelo node network instead (index into Scene::mnodes; channel = mnode's
+    // channel number: 0 Colour, 1 Metal, 2 Rough, 3 AO, 4 Opacity, 5 Emission, 6 Height, 7 SSS,
+    // 8 SSSColour, 9 Mask, 10 Sculpt). A material takes its channels from one network.
+    int32_t mnode = -1;
+    uint32_t mnodeChannel = 0;
+
+    bool connected() const { return !path.empty() || node >= 0 || mnode >= 0; }
 };
 
 // --- shader nodes -----------------------------------------------------------------------
@@ -119,6 +125,12 @@ struct AovStore
 struct Material
 {
     std::string name;
+
+    // A whole Michelangelo surface on this material, its channels in fixed places (bvrender --mnode).
+    // Maya's bvMNode node instead wires single channels to inputs (TextureRef::mnode).
+    // Each override is "label=value" (RGB: r,g,b).
+    std::string mnodeFile;
+    std::vector<std::string> mnodeSettings;
 
     // Base
     float baseWeight = 1.0f;
@@ -264,6 +276,9 @@ struct Material
     // Bit k set: blendLayers[k] is added on top of what's below (Redshift's Additive Mode) instead of
     // laid over it.
     uint32_t blendAdditive = 0;
+    // What shadow rays see of the blend (they see the base material otherwise): the opacity an Add Shader
+    // works out from its parts (1 - everything see-through in it, at least 0). Negative = the base's.
+    float blendShadowOpacity = -1.0f;
 
     // Displacement (from the shading group's displacement shader): meshes that allow it are
     // moved along their normals by the map's value, remapped from oldRange to newRange, times
@@ -389,6 +404,12 @@ struct Instance
     // Photon caustics: this object bends or reflects photons on to matte surfaces (Redshift's Caustic
     // Caster: off unless asked, as in Redshift).
     bool causticCaster = false;
+    // Render-time Clip Geo (Scene::clipTrees). A receiver: its own bit (one of 32) and the cutters that cut it
+    // (bit per cutter index): its surface inside any of them is not there. A cutter: its index + 1 and the
+    // receivers it caps (bits): it is seen only where it lies inside one of them (the cut faces).
+    // A cutter's clipCutBy: the other cutters of those receivers (a cut face inside one of them isn't there).
+    uint32_t clipReceiver = 0, clipCutBy = 0;
+    uint32_t clipCutter = 0, clipCaps = 0;
 };
 
 // --- lights -----------------------------------------------------------------------------
@@ -542,9 +563,20 @@ struct Scene
 {
     // Custom passes (Store ... To AOV): their names; Material::aovStores' slots index this. At most 8 (kCustomAovs).
     std::vector<std::string> customAovs;
+    // Render-time Clip Geo: each cutter's world-space triangles as a tree (DistanceTree format, offsets from
+    // the tree's start) in clipTable; clipTrees[cutter index] = (start, length). At most 32 cutters.
+    std::vector<float> clipTable;
+    std::vector<std::array<uint32_t, 2>> clipTrees;
     std::vector<Material> materials;
     std::vector<Volume> volumes;
     std::vector<ShaderNode> shaderNodes; // texture and utility nodes the materials' inputs point at
+    // Michelangelo node networks (.mnode files) that material inputs take channels from (TextureRef::mnode).
+    struct MNodeSource
+    {
+        std::string file;
+        std::vector<std::string> settings; // "label=value" overrides of the file's settings
+    };
+    std::vector<MNodeSource> mnodes;
     std::vector<Mesh> meshes;
     std::vector<SphereSet> sphereSets;
     std::vector<CurveSet> curveSets;

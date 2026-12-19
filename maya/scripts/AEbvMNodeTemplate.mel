@@ -1,0 +1,16 @@
+// Attribute Editor layout for bvMNode (BrianVision's own node).
+
+global proc AEbvMNodeTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"MNode: a node network made in Michelangelo (File > Export .mnode), run as it is at render time (no baking, no image size). Each output is one channel of the network: plug Out Color into Base Color, Out Roughness into Reflection Roughness, Out Metal into Metalness, and so on. Height goes through a Bump node (Bump Value) for bump, or a Displacement node for displacement; Sculpt is meant for displacement. A channel the file doesn't have leaves that input as it is. One MNode file per material. Settings: change the network's own exposed settings, one per line or separated by ; as Label=value (colours Label=r,g,b).\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Network" -collapse false;
+        bvAEAdd("file settings");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

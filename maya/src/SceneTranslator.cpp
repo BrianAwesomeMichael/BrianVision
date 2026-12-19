@@ -1,5 +1,6 @@
 #include "FurNode.h"
 #include "ClipGeometry.h"
+#include <bv/distance_tree.h>
 #include "SceneTranslator.h"
 #include "VolumeNodes.h"
 #include "XGenReader.h"
@@ -50,6 +51,8 @@
 #include <maya/MFnFluid.h>
 #include <memory>
 #include <filesystem>
+#include <sstream>
+#include <maya/MFileObject.h>
 #include <maya/MFileObject.h>
 #include <maya/MRampAttribute.h>
 #include <maya/MRenderLine.h>
@@ -377,6 +380,23 @@ Transform toTransform(const MMatrix& m)
             float(m[0][2]), float(m[1][2]), float(m[2][2]), float(m[3][2])};
 }
 
+// A projection's Placement Matrix (bvPlacement / place3dTexture worldInverseMatrix plugged in): world space ->
+// the placement box's -1..1 space, as 12 floats in the node's table (OpSetUv / OpTriPlanar read it there and
+// skip the node's own scale / offset / rotation). Nothing plugged in: the table stays empty.
+void placementTable(const MFnDependencyNode& fn, bv::ShaderNode& n)
+{
+    MStatus s;
+    const MPlug p = fn.findPlug("placementMatrix", true, &s);
+    if (!s || !p.isDestination())
+        return;
+    MObject data = p.asMObject();
+    MFnMatrixData md(data, &s);
+    if (!s)
+        return;
+    const bv::Transform m = toTransform(md.matrix());
+    n.table.assign(m.begin(), m.end());
+}
+
 // The node feeding a plug, or of any of its children (a colour connected per channel).
 MPlug sourceOf(const MPlug& plug)
 {
@@ -395,56 +415,8 @@ MPlug sourceOf(const MPlug& plug)
     return MPlug();
 }
 
-struct DistanceTriangle
-{
-    std::array<std::array<float, 3>, 3> points;
-    uint32_t object;
-};
-
-// Build a preorder tree with an escape offset per node. A shader can prune it without a traversal stack.
-void packDistanceTree(std::vector<DistanceTriangle>::iterator first, std::vector<DistanceTriangle>::iterator last,
-                      std::vector<float>& table, size_t base)
-{
-    const size_t node = table.size();
-    table.resize(node + kDistanceBounds);
-    std::copy(first->points[0].begin(), first->points[0].end(), table.begin() + node);
-    std::copy(first->points[0].begin(), first->points[0].end(), table.begin() + node + 3);
-    for (auto tri = first; tri != last; ++tri)
-        for (const auto& point : tri->points)
-            for (int axis = 0; axis < 3; ++axis)
-            {
-                table[node + axis] = std::min(table[node + axis], point[axis]);
-                table[node + 3 + axis] = std::max(table[node + 3 + axis], point[axis]);
-            }
-    const auto count = last - first;
-    if (count <= 4)
-    {
-        table[node + 7] = float(count);
-        for (auto tri = first; tri != last; ++tri)
-        {
-            for (const auto& point : tri->points)
-                table.insert(table.end(), point.begin(), point.end());
-            table.push_back(std::bit_cast<float>(tri->object));
-        }
-    }
-    else
-    {
-        int axis = 0;
-        for (int a = 1; a < 3; ++a)
-            if (table[node + 3 + a] - table[node + a] > table[node + 3 + axis] - table[node + axis])
-                axis = a;
-        const auto middle = first + count / 2;
-        std::nth_element(first, middle, last, [axis](const DistanceTriangle& a, const DistanceTriangle& b) {
-            auto center = [axis](const DistanceTriangle& t) {
-                return t.points[0][axis] + t.points[1][axis] + t.points[2][axis];
-            };
-            return center(a) < center(b);
-        });
-        packDistanceTree(first, middle, table, base);
-        packDistanceTree(middle, last, table, base);
-    }
-    table[node + 6] = std::bit_cast<float>(uint32_t(table.size() - base));
-}
+using bvtree::DistanceTriangle;
+using bvtree::packDistanceTree;
 
 void distanceTargets(const MFnDependencyNode& node, bool native, int mode, std::vector<float>& table)
 {
@@ -578,6 +550,20 @@ public:
     explicit Translator(TranslatedScene& out) : out_(out) {}
 
     ClipGeometry clipGeometry;
+    // Render-time Clip Geo: while finishClip reads a cutter as cut faces: which cutter, the receivers it caps,
+    // the shading group to use (null: the cutter's own) and the Edge Radius.
+    struct CutterPass
+    {
+        uint32_t index = 0, caps = 0;
+        uint32_t others = 0; // the other cutters of those receivers: a cut face inside one of them isn't there
+        MObject sg;
+        float radius = 0.0f;
+        bool open = false; // Cut Faces None: the cutter only takes away (no cut faces)
+    };
+    const CutterPass* cutterPass_ = nullptr;
+    std::map<uint32_t, MObject> clipReceiverSg_;                 // receiver bit -> its (first) shading group
+    std::map<uint32_t, uint32_t> clipReceiverCutBy_;             // receiver bit -> its cutters
+    std::vector<std::vector<DistanceTriangle>> clipTriangles_; // per cutter: world triangles as rendered
 
     // --- colour management: Maya's OpenColorIO, asked through brianvision/ocio.py ---------------
 
@@ -692,8 +678,38 @@ public:
         return !has.isNull() && !has.asBool();
     }
 
+    // A texture node's own output (its swatch): the node itself, not what feeds a plug.
+    bool outputTexture(const MPlug& out, TextureRef& ref)
+    {
+        if (mnodeOutput(out, ref))
+            return true;
+        MFnDependencyNode file(out.node());
+        if (file.typeName() == "file" && plainFile(file))
+            return fileTexture(file, ref, out);
+        const int node = graphNode(out);
+        if (node < 0)
+            return false;
+        ref = TextureRef{};
+        ref.node = node;
+        ref.component = componentOf(out);
+        return true;
+    }
+
     bool texture(const MPlug& plug, TextureRef& ref)
     {
+        // One bvMNode output wired into each of a colour's R, G, B (a single value into a colour input).
+        if (plug.isCompound() && plug.numChildren() >= 3)
+        {
+            const MPlug first = sourceOf(plug.child(0));
+            if (!first.isNull() && MFnDependencyNode(first.node()).typeName() == "bvMNode")
+            {
+                bool same = true;
+                for (unsigned c = 1; c < 3; ++c)
+                    same = same && sourceOf(plug.child(c)) == first;
+                if (same)
+                    return mnodeOutput(first, ref);
+            }
+        }
         if (const int split = perChannelNode(plug); split >= 0)
         {
             ref = TextureRef{};
@@ -703,7 +719,11 @@ public:
         const MPlug src = sourceOf(plug);
         if (src.isNull())
             return false;
+        if (mnodeOutput(src, ref))
+            return true;
         MFnDependencyNode file(src.node());
+        if (file.typeName() == "bvMNode")
+            return false; // (no usable file: already warned)
         if (file.typeName() == "file" && plainFile(file))
             return fileTexture(file, ref, src);
         const int node = graphNode(src);
@@ -712,6 +732,69 @@ public:
         ref = TextureRef{};
         ref.node = node;
         ref.component = componentOf(src);
+        return true;
+    }
+
+    // One output of a bvMNode (a Michelangelo .mnode network): that channel of the network, read on the GPU by the
+    // network itself. Each node's file is listed once in Scene::mnodes. False for any other node.
+    bool mnodeOutput(const MPlug& src, TextureRef& ref)
+    {
+        MFnDependencyNode fn(src.node());
+        if (fn.typeName() != "bvMNode")
+            return false;
+        static const char* const outs[] = {"outColor", "outMetal", "outRoughness", "outAO", "outOpacity", "outEmission",
+                                           "outHeight", "outSSS", "outSSSColor", "outMask", "outSculpt"};
+        const MPlug out = src.isChild() ? src.parent() : src;
+        const std::string leaf = out.partialName(false, false, false, false, false, true).asChar();
+        int channel = -1;
+        for (int k = 0; k < int(sizeof(outs) / sizeof(outs[0])); ++k)
+            if (leaf == outs[k])
+                channel = k;
+        if (channel < 0)
+            return false;
+        const std::string key = std::to_string(MObjectHandle(src.node()).hashCode()) + "|" + fn.name().asChar();
+        int index;
+        if (const auto it = mnodeIndex_.find(key); it != mnodeIndex_.end())
+            index = it->second;
+        else
+        {
+            Scene::MNodeSource source;
+            source.file = plugNamed(fn, "file").asString().asChar();
+            if (!source.file.empty())
+            {
+                MFileObject fo; // (a path relative to the project)
+                fo.setRawFullName(source.file.c_str());
+                fo.setResolveMethod(MFileObject::kInputFile);
+                if (fo.exists())
+                    source.file = fo.resolvedFullName().asChar();
+            }
+            // Settings: "label=value" (colours r,g,b), one per line or separated by ';'.
+            std::string text = plugNamed(fn, "settings").asString().asChar();
+            std::replace(text.begin(), text.end(), ';', '\n');
+            std::istringstream lines(text);
+            for (std::string line; std::getline(lines, line);)
+            {
+                const size_t a = line.find_first_not_of(" \t\r"), b = line.find_last_not_of(" \t\r");
+                if (a != std::string::npos)
+                    source.settings.push_back(line.substr(a, b - a + 1));
+            }
+            index = -1;
+            if (source.file.empty())
+                warn("'" + std::string(fn.name().asChar()) + "' (bvMNode) has no .mnode file; its outputs are left out.");
+            else if (!std::filesystem::exists(std::filesystem::u8path(source.file)))
+                warn("PROBLEM: '" + std::string(fn.name().asChar()) + "' (bvMNode): file not found: '" + source.file + "'.");
+            else
+            {
+                out_.scene.mnodes.push_back(std::move(source));
+                index = int(out_.scene.mnodes.size() - 1);
+            }
+            mnodeIndex_[key] = index;
+        }
+        if (index < 0)
+            return false;
+        ref = TextureRef{};
+        ref.mnode = index;
+        ref.mnodeChannel = uint32_t(channel);
         return true;
     }
 
@@ -970,10 +1053,18 @@ public:
         std::string key = std::to_string(MObjectHandle(obj).hashCode()) + "|" + name;
         if (type == "samplerInfo" || type == "plusMinusAverage" || type.find("State") != std::string::npos ||
             type.find("IORToMetalTints") != std::string::npos || type.find("AttributeLookup") != std::string::npos ||
-            (type == "RedshiftDistance" && leafIs(src.isChild() ? src.parent() : src, "outDirection")))
+            (type == "RedshiftDistance" && leafIs(src.isChild() ? src.parent() : src, "outDirection")) ||
+            (type == "bvDistance" && leafIs(src, "outAlpha")) || type == "bvParticleInfo")
             key += "|" + std::string((src.isChild() ? src.parent() : src).partialName(false, false, false, false, false, true).asChar());
         if (const auto it = graphIndex_.find(key); it != graphIndex_.end())
             return it->second;
+        if (type == "bvMNode")
+        {
+            graphIndex_[key] = -1;
+            warn("'" + name + "' (bvMNode): its outputs work plugged straight into a material's inputs (Height through "
+                 "a Bump or Displacement node), not into other nodes; left out there.");
+            return -1;
+        }
         if (++graphDepth_ > 64)
         {
             --graphDepth_;
@@ -991,9 +1082,173 @@ public:
     {
         if (type.rfind("Redshift", 0) == 0)
             return type.substr(8);
+        if (type == "bvNoise") // BrianVision's noise has every Redshift Maxon Noise type and its settings
+            return "MaxonNoise";
         if (type.rfind("bv", 0) == 0)
             return type.substr(2);
         return type;
+    }
+
+    // A coordinate step for the procedurals: the point in object / uv / world space, moved by pre, scaled, turned by
+    // rotation (degrees) and moved by offset (OpCoord).
+    int coordNode(const std::string& name, NoiseSpace space, Vec3 scale, Vec3 offset, Vec3 rotationDeg, Vec3 pre)
+    {
+        ShaderNode c;
+        c.name = name + ".coordinates";
+        c.op = OpCoord;
+        c.i[0] = int32_t(space);
+        c.f[0] = scale.x;
+        c.f[1] = scale.y;
+        c.f[2] = scale.z;
+        c.f[3] = offset.x;
+        c.f[4] = offset.y;
+        c.f[5] = offset.z;
+        c.f[6] = rotationDeg.x / 360.0f;
+        c.f[7] = rotationDeg.y / 360.0f;
+        c.f[8] = rotationDeg.z / 360.0f;
+        c.f[9] = pre.x;
+        c.f[10] = pre.y;
+        c.f[11] = pre.z;
+        return addGraphNode(c);
+    }
+
+    // bvNoiseLab, bvTissue, bvSurfacePattern: one OpPattern step after a coordinate step (shader_ops.h PatternKind).
+    void patternNode(const MFnDependencyNode& fn, ShaderNode& n, const std::string& kind, const std::string& name)
+    {
+        auto f = [&](const char* attr, float fallback) { return plugFloat(plugNamed(fn, attr), fallback); };
+        auto i = [&](const char* attr, int fallback) {
+            const MPlug p = plugNamed(fn, attr);
+            return p.isNull() ? fallback : p.asInt();
+        };
+        auto vec = [&](const char* attr, Vec3 fallback) {
+            const MPlug p = plugNamed(fn, attr);
+            if (p.isNull() || !p.isCompound() || p.numChildren() < 3)
+                return fallback;
+            return Vec3{p.child(0).asFloat(), p.child(1).asFloat(), p.child(2).asFloat()};
+        };
+        n.op = OpPattern;
+        n.in[0] = nodeInput(fn, "color1", {0, 0, 0, 1});
+        n.in[1] = nodeInput(fn, "color2", {1, 1, 1, 1});
+        n.f[15] = plugNamed(fn, "invert").asBool() ? 1.0f : 0.0f;
+        auto extraInput = [&](const char* attr) {
+            const MPlug p = plugNamed(fn, attr);
+            if (!p.isNull() && !sourceOf(p).isNull())
+            {
+                n.in[3] = nodeInput(fn, attr, {0, 0, 0, 1});
+                n.i[1] = 1;
+            }
+        };
+        bool fractal = false;
+        Vec3 evolution{0, 0, 0};
+        if (kind == "NoiseLab")
+        {
+            const int t = i("labType", 0);
+            n.i[0] = t;
+            if (t >= int(PatMandelbrot))
+            {
+                fractal = true;
+                n.f[0] = float(i("iterations", 100));
+                n.f[1] = f("zoom", 1.0f);
+                n.f[2] = f("centerX", -0.5f);
+                n.f[3] = f("centerY", 0.0f);
+                n.f[4] = f("juliaX", -0.8f);
+                n.f[5] = f("juliaY", 0.156f);
+                n.f[6] = f("power", 3.0f);
+                n.f[9] = f("insideValue", 0.0f);
+                n.f[10] = f("growth", 1.0f);
+            }
+            else
+            {
+                n.i[2] = i("fractal", 2);
+                n.i[3] = i("metric", 1) | (i("shape", 1) << 4);
+                n.f[0] = f("octaves", 6.0f);
+                n.f[1] = f("lacunarity", 2.0f);
+                n.f[2] = f("gain", 0.5f);
+                n.f[3] = f("octaveTurn", 0.0f) * 0.01745329f;
+                n.f[4] = f("jitter", 1.0f);
+                n.f[5] = f("warp", 0.0f);
+                n.f[6] = f("warpScale", 1.0f);
+                n.f[7] = f("contrast", 1.0f);
+                n.f[8] = f("brightness", 0.0f);
+                n.f[9] = f("bands", 4.0f);
+                n.f[12] = float(i("seed", 0));
+                const float e = f("evolution", 0.0f);
+                evolution = {0.37f * e, 0.71f * e, 0.13f * e};
+            }
+        }
+        else if (kind == "Tissue")
+        {
+            const float angle = f("angle", 0.0f), tilt = f("tilt", 0.0f), seed = float(i("seed", 1));
+            const int t = i("tissueType", 0);
+            n.i[0] = int32_t(PatMuscle) + t;
+            const std::vector<float> v =
+                t == 0 ? std::vector<float>{f("muscleBundle", 0.4f), f("muscleLong", 20.0f), f("muscleFibres", 0.7f), f("muscleGap", 0.04f),
+                                            f("muscleTwist", 0.0f), float(i("muscleGives", 0)), angle, tilt, seed}
+              : t == 1 ? std::vector<float>{f("endsMiddle", 0.0f), f("endsLength", 3.0f), f("endsRagged", 0.6f), f("endsFinger", 0.3f),
+                                            f("endsSoft", 0.1f), float(i("endsWhich", 0)), angle, tilt, seed}
+              : t == 2 ? std::vector<float>{f("tendonSize", 0.06f), f("tendonCrimp", 0.5f), f("tendonCrimpLength", 0.08f),
+                                            f("tendonStreaks", 0.5f), float(i("tendonGives", 0)), angle, tilt, f("tendonRandom", 0.3f), seed}
+              : t == 3 ? std::vector<float>{f("fatSize", 0.18f), f("fatCoverage", 0.5f), f("fatCluster", 1.5f), f("fatSoft", 0.45f),
+                                            float(i("fatGives", 0)), f("fatRandomSize", 0.5f), f("fatSquash", 0.0f), seed}
+              : t == 4 ? std::vector<float>{f("fasciaSize", 0.3f), f("fasciaLong", 6.0f), f("fasciaAmount", 0.5f),
+                                            float(i("fasciaDetail", 3)), f("fasciaSharp", 0.5f), angle, tilt, seed}
+              : t == 5 ? std::vector<float>{f("vesselSize", 1.5f), f("vesselThickness", 0.3f), float(i("vesselBranches", 3)),
+                                            f("vesselWander", 0.6f), f("vesselAmount", 0.7f), float(i("vesselGives", 0)),
+                                            f("vesselTaper", 0.5f), seed, f("vesselTrunkWidth", 1.0f), f("vesselBranchWidth", 1.0f),
+                                            f("vesselBranchLength", 1.0f)}
+              : t == 6 ? std::vector<float>{float(i("boneKind", 0)), f("boneSize", 0.25f), f("bonePorous", 0.6f), f("boneStretch", 1.0f),
+                                            float(i("boneGives", 0)), angle, tilt, seed}
+              : t == 7 ? std::vector<float>{f("sutureWidth", 0.04f), f("sutureWiggle", 1.6f), f("sutureSize", 0.3f),
+                                            f("sutureDetail", 0.6f), float(i("sutureGives", 0)), angle, f("sutureOffset", 0.0f), seed}
+                       : std::vector<float>{f("fibreThickness", 0.08f), f("fibreLength", 30.0f), angle, f("fibreWave", 0.4f), seed};
+            for (size_t k = 0; k < v.size() && k < 15; ++k)
+                n.f[k] = v[k];
+            if (t == 1)
+                extraInput("endsBundles");
+        }
+        else
+        {
+            const float turn = f("turn", 0.0f), seed = float(i("seed", 0));
+            const int t = i("patternType", 0);
+            n.i[0] = int32_t(PatWeave) + t;
+            const std::vector<float> v =
+                t == 0 ? std::vector<float>{float(i("weaveKind", 0)), f("weaveSize", 0.1f), f("weaveThread", 0.85f), f("weaveRound", 1.0f),
+                                            f("weaveStrands", 0.3f), float(i("weaveGives", 0)), float(i("weaveBands", 4)), turn}
+              : t == 1 ? std::vector<float>{float(i("knitStitch", 0)), f("knitSize", 0.2f), f("knitTall", 0.8f), f("knitYarn", 0.7f),
+                                            float(i("knitRib", 2)), f("knitTwist", 0.5f), turn, f("knitIrregular", 0.3f)}
+              : t == 2 ? std::vector<float>{float(i("scaleShape", 0)), f("scaleSize", 0.5f), f("scaleLong", 1.2f), f("scaleOverlap", 0.5f),
+                                            f("scaleBevel", 0.4f), float(i("scaleGives", 0)), f("scaleRandom", 0.3f), turn}
+              : t == 3 ? std::vector<float>{float(i("stripeShape", 0)), f("stripeSize", 0.3f), float(i("stripeCount", 12)),
+                                            float(i("stripeProfile", 0)), f("stripeWidth", 1.0f), turn, f("stripeBend", 1.0f),
+                                            f("stripeRandom", 0.0f)}
+              : t == 4 ? std::vector<float>{float(i("tileShape", 2)), f("tileSize", 1.0f), f("tileFill", 0.85f), f("tileBevel", 0.3f), turn,
+                                            f("tileRandom", 0.0f), f("tileShiftRows", 0.0f), seed}
+              : t == 5 ? std::vector<float>{float(i("shapeKind", 0)), f("shapeSize", 1.0f), f("shapeStretch", 1.0f), f("shapeSoft", 0.1f),
+                                            float(i("shapeSides", 5)), f("shapeInner", 0.4f), turn}
+              : t == 6 ? std::vector<float>{f("scratchLength", 2.5f), f("scratchWidth", 0.012f), float(i("scratchCount", 3)), turn,
+                                            f("scratchSpread", 20.0f), seed, plugNamed(fn, "scratchCrossed").asBool() ? 1.0f : 0.0f}
+                       : std::vector<float>{f("swirlSize", 1.2f), f("swirlRings", 60.0f), f("swirlCover", 1.0f), seed,
+                                            plugNamed(fn, "swirlOneSpin").asBool() ? 1.0f : 0.0f, f("swirlArcs", 0.4f)};
+            for (size_t k = 0; k < v.size() && k < 15; ++k)
+                n.f[k] = v[k];
+            if (t == 3)
+                extraInput("stripeAlong");
+        }
+        // Placement. Object / world: one unit = Size cm. UV: the tile's middle at 0, UV Repeat units across a tile;
+        // fractals in UV: -1.5 .. 1.5 across the tile (Zoom and Centre do the rest).
+        const int source = i("coordSource", kind == "SurfacePattern" ? 0 : 1);
+        const NoiseSpace space = source == 0 ? NoiseUv : (source == 2 ? NoiseWorld : NoiseObject);
+        if (fractal)
+            n.f[11] = space == NoiseUv ? 0.0f : (space == NoiseWorld ? 2.0f : 1.0f); // lie across the facing axis
+        const Vec3 sc = vec("coordScale", {1, 1, 1});
+        // Fractals in object / world space: the whole set (-1.5 .. 1.5) spans Fractal Size cm.
+        const float k = space == NoiseUv ? (fractal ? 3.0f : f("uvRepeat", 10.0f))
+                        : fractal        ? 3.0f / std::max(f("fractalSize", 20.0f), 1e-4f)
+                                         : 1.0f / std::max(f("size", 1.0f), 1e-4f);
+        const Vec3 off = vec("coordOffset", {0, 0, 0});
+        n.in[2].node = coordNode(name, space, {sc.x * k, sc.y * k, sc.z * k},
+                                 {off.x + evolution.x, off.y + evolution.y, off.z + evolution.z}, vec("coordRotation", {0, 0, 0}),
+                                 space == NoiseUv ? Vec3{-0.5f, -0.5f, 0.0f} : Vec3{0, 0, 0});
     }
 
     int makeGraphNode(const MFnDependencyNode& fn, const std::string& type, const std::string& name, const MPlug& src)
@@ -1358,7 +1613,10 @@ public:
             n.f[3] = ours || plugNamed(fn, "includeBackside").asBool();
             n.f[4] = !ours && plugNamed(fn, "enableInterior").asBool();
             n.f[5] = float(i("solidInterior", 0));
-            n.f[6] = leafIs(src.isChild() ? src.parent() : src, "outDirection");
+            // What this graph node gives: 0 colour (+ distance in alpha), 1 direction, 2 alpha (Falloff + breakup).
+            n.f[6] = leafIs(src.isChild() ? src.parent() : src, "outDirection") ? 1.0f
+                     : ours && leafIs(src, "outAlpha")                         ? 2.0f
+                                                                               : 0.0f;
             n.i[3] = ours ? 3 : i("includeMode", 0);
             n.in[0] = nodeInput(fn, "colorNear", {0, 0, 0, 1});
             n.in[1] = nodeInput(fn, "colorFar", {1, 1, 1, 1});
@@ -1369,9 +1627,40 @@ public:
             }
             if (ours && plugNamed(fn, "useGradient").asBool())
                 curveKeys(fn, "gradient", "gradient", true, n.table, n.i[1]);
+            if (ours)
+            {
+                int falloffKeys = 0;
+                curveKeys(fn, "falloff", "falloff", false, n.table, falloffKeys);
+                n.f[7] = float(falloffKeys); // 0 = a straight line, 1 at near to 0 at far
+                n.f[8] = float(i("breakupMode", 0));
+                n.f[9] = std::clamp(f("breakupAmount", 1.0f), 0.0f, 1.0f);
+                n.f[10] = std::clamp(f("breakupSoftness", 0.1f), 0.001f, 1.0f);
+                if (n.f[8] != 0.0f)
+                    n.in[4] = nodeInput(fn, "breakupNoise", {0.5f, 0.5f, 0.5f, 1});
+            }
             const size_t start = n.table.size();
             distanceTargets(fn, ours, n.i[3], n.table);
             n.i[2] = int(n.table.size() - start);
+        }
+        else if (kind == "ParticleInfo")
+        {
+            n.op = OpParticleInfo;
+            const std::string out = (src.isChild() ? src.parent() : src).partialName(false, false, false, false, false, true).asChar();
+            static const std::pair<const char*, uint32_t> outputs[] = {
+                {"outIndex", ParticleIndex}, {"outRandom", ParticleRandom}, {"outAge", ParticleAge},
+                {"outLifetime", ParticleLifetime}, {"outAgeNormalized", ParticleAgeNormalized}, {"outSize", ParticleSize},
+                {"outVelocity", ParticleVelocity}, {"outSpeed", ParticleSpeed}, {"outColor", ParticleColor},
+                {"outOpacity", ParticleOpacity}, {"outPosition", ParticlePosition}};
+            n.i[1] = ParticleColor;
+            for (const auto& [o, v] : outputs)
+                if (out == o)
+                    n.i[1] = int32_t(v);
+            const uint32_t o = uint32_t(n.i[1]);
+            n.attribute = o == ParticleVelocity || o == ParticleSpeed     ? BV_PARTICLE_INFO_V
+                          : o == ParticleColor || o == ParticleOpacity    ? BV_PARTICLE_INFO_C
+                          : o == ParticlePosition                         ? BV_PARTICLE_INFO_P
+                                                                          : BV_PARTICLE_INFO_A;
+            n.f[0] = std::max(0.0f, f("lifetimeFallback", 0.0f));
         }
         else if (kind == "AmbientOcclusion")
         {
@@ -1427,46 +1716,50 @@ public:
             n.f[13] = off.y;
             n.f[14] = off.z;
         }
-        else if (type == "RedshiftMaxonNoise")
+        else if (kind == "MaxonNoise")
         {
+            // Redshift Maxon Noise and its twin bvNoise: every noise type, drawn by BrianVision's lookalikes
+            // (device/procedural.h). The point comes from a coordinate step (scale, rotation, offset).
             n.op = OpNoise;
             n.in[0] = nodeInput(fn, "color1", {0, 0, 0, 1});
             n.in[1] = nodeInput(fn, "color2", {1, 1, 1, 1});
             const int t = i("noise_type", 13);
-            // Type 1 is Box Noise (seen in a Redshift render of it, 2026-11-29: scratchpad calib/).
-            n.i[0] = t == 1 ? NoiseBox
-                     : (t == 4 || t == 24 || t == 27 || t == 28 || t == 29) ? NoiseCell
-                     : (t == 21 || t == 2 || t == 23) ? NoiseTurbulence
-                     : t == 34 ? NoiseRidged
-                               : NoiseFractal;
-            n.i[1] = std::max(1, int(f("octaves", 5.0f)));
-            n.i[2] = i("coord_source", 2) == 0 ? NoiseUv : (i("coord_source", 2) == 3 ? NoiseWorld : NoiseObject);
+            n.i[0] = int32_t(NoiseMaxon + uint32_t(std::max(t, 1)));
+            n.i[1] = std::max(1, int(f("octaves", 5.0f) + 0.5f));
+            n.i[2] = NoiseFromInput;
             n.i[3] = i("seed", 123);
             n.f[1] = f("low_clip", 0.0f);
             n.f[2] = f("high_clip", 1.0f);
             n.f[3] = 0.5f;
             n.f[4] = f("gain", 0.5f);
             n.f[5] = f("lacunarity", 2.1f);
+            // Animation: the point drifts through the noise (Global = the scene's time, Custom = Animation Time).
+            const double seconds = i("animation_source", 0) == 1 ? f("animation_time", 0.0f)
+                                                                 : MAnimControl::currentTime().as(MTime::kSeconds);
+            n.f[8] = float(seconds) * f("animation_speed", 0.0f);
+            n.f[9] = plugNamed(fn, "absolute").asBool() ? 1.0f : 0.0f;
+            n.f[10] = f("brightness", 0.0f);
+            n.f[11] = f("cycles", 0.0f);
+            n.f[15] = f("contrast", 0.0f);
             // Frequency per cm: about 8 / global scale (fitted by eye to a Redshift render: global 1 gave
             // bumps ~0.12 cm across, global 10 ~1.2 cm). Maxon's types differ in feature size: the
             // default type (13) came out finer than Redshift's on the artist test scene's sphere
-            // (8: too fine, 4.7 and 6: too big, by the user's eye), so it gets 7. To check against
-            // more Redshift renders.
+            // (8: too fine, 4.7 and 6: too big, by the user's eye), so it gets 7.
             // Box Noise: its biggest blocks came out ~0.42 cm wide at global scale 2 in Redshift (same render).
-            const float base = t == 1 ? 4.8f : t == 13 ? 7.0f : 8.0f;
             // In UV space (coord_source 0) the features are per UV tile, not per cm: 3.5 / global
             // fitted by eye against Redshift (BSC catheter shaft, global 0.5, 2026-11-24).
-            const float perCm = (n.i[2] == NoiseUv ? 3.5f : base) / std::max(f("coord_scale_global", 1.0f), 1e-4f);
-            const Vec3 sc = vec("coord_scale", {1, 1, 1}), off = vec("coord_offset", {0, 0, 0});
-            n.f[9] = sc.x * perCm;
-            n.f[10] = sc.y * perCm;
-            n.f[11] = sc.z * perCm;
-            n.f[12] = off.x;
-            n.f[13] = off.y;
-            n.f[14] = off.z;
-            n.f[15] = f("contrast", 0.0f);
-            warn("Maxon Noise '" + name + "' is drawn with BrianVision's own noise of the nearest kind: similar, not identical.");
+            const int source = i("coord_source", 2);
+            const NoiseSpace space = source == 0 ? NoiseUv : (source == 3 ? NoiseWorld : NoiseObject);
+            const float base = t == 1 ? 4.8f : t == 13 ? 7.0f : 8.0f;
+            const float perCm = (space == NoiseUv ? 3.5f : base) / std::max(f("coord_scale_global", 1.0f), 1e-4f);
+            const Vec3 sc = vec("coord_scale", {1, 1, 1}), off = vec("coord_offset", {0, 0, 0}),
+                       rot = vec("coord_rotation", {0, 0, 0});
+            n.in[2].node = coordNode(name, space, {sc.x * perCm, sc.y * perCm, sc.z * perCm}, off, rot, {0, 0, 0});
+            if (redshift)
+                warn("Maxon Noise '" + name + "' is drawn with BrianVision's own lookalike of its type: similar, not identical.");
         }
+        else if (kind == "NoiseLab" || kind == "Tissue" || kind == "SurfacePattern")
+            patternNode(fn, n, kind, name);
         else if (kind == "ColorCorrection")
         {
             n.op = OpColorCorrect;
@@ -1568,6 +1861,8 @@ public:
             n.i[1] = std::clamp(i("noiseOctaves", 3), 1, 8);
             n.i[2] = i("mode", 0);
             n.i[3] = i("noiseSeed", 0);
+            n.f[6] = i("inside", 1) == 1 ? 1.0f : 0.0f;
+            n.f[5] = std::clamp(f("blurInside", 0.0f), 0.0f, 1.0f);
         }
         else if (kind == "Curvature")
         {
@@ -1612,6 +1907,7 @@ public:
             n.f[9] = rot.y / 360.0f;
             n.f[10] = rot.z / 360.0f;
             n.i[1] = i("projSpaceType", 1) == 0 ? 0 : 1;
+            placementTable(fn, n);
         }
         else if (kind == "UVProjection")
         {
@@ -1648,6 +1944,7 @@ public:
             n.f[13] = ou;
             n.f[14] = ov;
             n.f[15] = f("uv_rotate", 0.0f) / 360.0f;
+            placementTable(fn, n);
         }
         else if (kind == "Flakes")
         {
@@ -1816,6 +2113,28 @@ public:
             return storeToAov(fn, kind);
         if (kind == "ShaderSwitch")
             return shaderSwitch(fn);
+        if (kind == "AddShader")
+            return addShader(fn);
+        // A texture or utility plugged straight into the shading group (noise, ramp, file, AO... into Surface Shader):
+        // its colour glows as is, as a Surface Shader would show it. On purpose, so no warning.
+        if (!isMaterialType(type))
+        {
+            MPlug out = plugNamed(fn, "outColor");
+            if (out.isNull())
+                out = firstPlug(fn, {"out", "outValue", "outAlpha", "outFloat", "outScalar"});
+            const int node = out.isNull() ? -1 : graphNode(out);
+            if (node >= 0)
+            {
+                m.baseColor = {0, 0, 0};
+                m.baseWeight = 0.0f;
+                m.specularWeight = 0.0f;
+                m.emissionWeight = 1.0f;
+                m.emissionColor = {1, 1, 1};
+                m.emissionColorTexture.node = node;
+                m.emissionColorTexture.component = componentOf(out);
+                return m;
+            }
+        }
         if (type == "RedshiftMaterial")
             return redshiftClassicMaterial(fn);
         // (bv twins of Redshift's materials have the same attributes: read the same way.)
@@ -2031,8 +2350,21 @@ public:
         if (type == "bump2d" || kind == "BumpMap")
         {
             const bool maya = type == "bump2d";
+            // Redshift's / our Bump Map: Enabled off = no bump from it.
+            if (const MPlug inuse = plugNamed(b, "inuse"); !maya && !inuse.isNull() && !inuse.asBool())
+                return;
             const int mode = plugNamed(b, maya ? "bumpInterp" : "inputType").asInt();
             float amount = plugNamed(b, maya ? "bumpDepth" : "scale").asFloat();
+            if (!maya && mode == 0)
+            {
+                // Change Range (heights): old min..max becomes new min..max. A bump only sees slopes, so the
+                // shift drops out and what is left is the stretch. (By the attribute names; not measured
+                // against Redshift. The defaults 0..1 -> 0..1 change nothing.)
+                const float oldSpan = plugNamed(b, "oldrange_max").asFloat() - plugNamed(b, "oldrange_min").asFloat();
+                const float newSpan = plugNamed(b, "newrange_max").asFloat() - plugNamed(b, "newrange_min").asFloat();
+                if (std::abs(oldSpan) > 1e-6f)
+                    amount *= newSpan / oldSpan;
+            }
             const MPlug in = plugNamed(b, maya ? "bumpValue" : "input");
             if (!maya && !sourceOf(in).isNull())
             {
@@ -2041,7 +2373,8 @@ public:
                 // render (BSC catheter shaft, scale 0.01, 2026-11-24). To measure properly.
                 // (That fit was made when a Redshift Bump Map's height was read 10x too small; x2 keeps its result.)
                 MFnDependencyNode srcFn(sourceOf(in).node());
-                if (srcFn.typeName() == "RedshiftMaxonNoise" && plugNamed(srcFn, "coord_source").asInt() == 0)
+                if ((srcFn.typeName() == "RedshiftMaxonNoise" || srcFn.typeName() == "bvNoise") &&
+                    plugNamed(srcFn, "coord_source").asInt() == 0)
                     amount *= 2.0f;
             }
             if (mode == 0)
@@ -2091,13 +2424,11 @@ public:
             n.f[0] = float(plugNamed(b, "radius").asDouble());
             n.i[0] = std::clamp(plugNamed(b, "numSamples").asInt(), 1, 64);
             n.i[1] = plugNamed(b, "sameObjectOnly").asBool() ? 1 : 0;
-            // Falloff fitted to Redshift 2026-11-26 (scratchpad round/: hard-edged cube, side light, profile
-            // across an edge, Redshift CPU): even radius, bell width 0.28 of it: within 0.007 (radius 1 cm)
-            // and 0.012 (2 cm) of Redshift's brightness (lit face 0.175). Even weighting rounded too wide.
-            // BV_ROUND_SIGMA / BV_ROUND_SCALE: test knobs.
-            n.f[1] = 0.28f;
-            if (const char* e = std::getenv("BV_ROUND_SIGMA"))
-                n.f[1] = float(std::atof(e));
+            // Min Edge Angle (bvRoundCorners only; Redshift's node rounds every edge): degrees.
+            if (const MPlug angle = plugNamed(b, "minEdgeAngle"); !angle.isNull())
+                n.f[5] = std::clamp(angle.asFloat(), 0.0f, 179.0f);
+            // The tilt's falloff is fixed in OpRoundCorners (measured against Redshift 2026-12-16). BV_ROUND_SCALE:
+            // test knob.
             if (const char* e = std::getenv("BV_ROUND_SCALE"))
                 n.f[0] *= float(std::atof(e));
             NormalTerm world;
@@ -2220,6 +2551,29 @@ public:
             m.bumpMap.component = 1;
             m.bumpHeight = 1.0f;
         }
+    }
+
+    // A material's normal map as a graph input: its node, or (a plain file) a file node with raw colours and its tiling.
+    NodeInput normalMapInput(const TextureRef& map, const std::string& name)
+    {
+        NodeInput in;
+        if (map.node >= 0)
+        {
+            in.node = map.node;
+            in.component = map.component;
+            return in;
+        }
+        ShaderNode file;
+        file.name = name + ".normalMap";
+        file.op = OpFile;
+        file.file.path = map.path;
+        file.file.colorSpace = ColorSpace::Raw;
+        file.f = {map.uvScale.x, map.uvScale.y, map.uvOffset.x, map.uvOffset.y, 0, 0, 1, 0};
+        file.in[0].set(1, 1, 1, 1);
+        file.in[2].set(1, 1, 1, 1);
+        in.node = addGraphNode(file);
+        in.component = 0;
+        return in;
     }
 
     // Several tangent-space normal maps (a Bump Blender's layers), or one under a textured blender weight: one
@@ -3644,6 +3998,91 @@ public:
         return m;
     }
 
+    // Add Shader (as Cycles'): Shader 1 + Shader 2 + See-Through x what is behind, added, not mixed. Glowing,
+    // half see-through particles: Shader 1 = an emission-only material, See-Through 1. Drawn as an additive
+    // material blender (one part picked per hit, weighted so the sum comes out on average). Shadows see the
+    // parts' see-through amounts added up.
+    Material addShader(const MFnDependencyNode& fn)
+    {
+        Material m;
+        m.name = fn.name().asChar();
+        std::vector<uint32_t> parts;
+        for (const char* attr : {"shader1", "shader2"})
+        {
+            const MPlug src = sourceOf(plugNamed(fn, attr));
+            if (src.isNull())
+                continue;
+            const uint32_t index = materialIndexFor(src.node());
+            if (out_.scene.materials[index].blendBase >= 0)
+            {
+                warn("Add Shader '" + m.name + "': a blender or Add Shader inside it isn't supported; " + attr + " left out.");
+                continue;
+            }
+            parts.push_back(index);
+        }
+        const float seeThrough = std::clamp(plugFloat(plugNamed(fn, "seeThrough"), 0.0f), 0.0f, 1.0f);
+        if (seeThrough > 0.0f)
+        {
+            Material clear;
+            clear.name = m.name + " (see-through)";
+            clear.opacity = 0.0f;
+            clear.baseWeight = 0.0f;
+            clear.specularWeight = 0.0f;
+            out_.scene.materials.push_back(clear);
+            out_.materialNodes.push_back(MObjectHandle());
+            parts.push_back(uint32_t(out_.scene.materials.size() - 1));
+        }
+        if (parts.empty())
+        {
+            warn("Add Shader '" + m.name + "': nothing plugged in (Shader 1, Shader 2) and See-Through 0; drawn black.");
+            m.baseColor = {0, 0, 0};
+            m.specularWeight = 0.0f;
+            return m;
+        }
+        float shadowSeeThrough = 0.0f;
+        for (size_t k = 0; k < parts.size(); ++k)
+        {
+            const Material& part = out_.scene.materials[parts[k]];
+            const float weight = (k + 1 == parts.size() && seeThrough > 0.0f) ? seeThrough : 1.0f;
+            shadowSeeThrough += weight * (part.opacityTexture.connected() ? 0.0f : 1.0f - part.opacity);
+        }
+        m.blendBase = int32_t(parts[0]);
+        for (size_t k = 1; k < parts.size(); ++k)
+        {
+            const float weight = (k + 1 == parts.size() && seeThrough > 0.0f) ? seeThrough : 1.0f;
+            ShaderNode constant;
+            constant.name = m.name + ".weight" + std::to_string(k);
+            constant.op = OpMath;
+            constant.i[0] = MathAdd;
+            constant.in[0].set(weight);
+            TextureRef mask;
+            mask.node = addGraphNode(constant);
+            mask.component = 1;
+            m.blendAdditive |= 1u << m.blendLayers.size();
+            m.blendLayers.push_back({parts[k], mask});
+        }
+        m.blendShadowOpacity = std::max(0.0f, 1.0f - shadowSeeThrough);
+        out_.needsFullRead = true; // IPR re-reads it whole (its parts are other materials), as a blender
+        return m;
+    }
+
+    // A node type Maya files as a material (surface / volume shader); textures and utilities aren't.
+    static bool isMaterialType(const std::string& type)
+    {
+        if (type == "surfaceShader" || type == "shadingEngine")
+            return true;
+        MStringArray classes;
+        MFnDependencyNode::classification(MString(type.c_str())).split(':', classes);
+        for (unsigned i = 0; i < classes.length(); ++i)
+        {
+            const std::string c = classes[i].asChar();
+            if (c.find("shader/surface") != std::string::npos || c.find("shader/volume") != std::string::npos ||
+                c.find("shader/displacement") != std::string::npos)
+                return true;
+        }
+        return false;
+    }
+
     // Index of a material node's bv::Material (made once; also for blender layers).
     uint32_t materialIndexFor(const MObject& shader)
     {
@@ -4103,6 +4542,14 @@ public:
             m.displacementOldMax = plugFloat(plugNamed(d, "oldrange_max"), 1.0f);
             m.displacementNewMin = plugFloat(plugNamed(d, "newrange_min"), 0.0f);
             m.displacementNewMax = plugFloat(plugNamed(d, "newrange_max"), 1.0f);
+            {
+                // bvDisplacement's Center: that map value doesn't move the surface (the new range is shifted so the
+                // remapped centre lands on 0).
+                const float shift = displacementCenterShift(d, m.displacementOldMin, m.displacementOldMax,
+                                                            m.displacementNewMin, m.displacementNewMax);
+                m.displacementNewMin -= shift;
+                m.displacementNewMax -= shift;
+            }
             if (plugNamed(d, "map_encoding").asInt() != 2)
             {
                 // Vector map: Space 0 world, 1 object, 2 tangent (Redshift's numbers).
@@ -4177,6 +4624,17 @@ public:
             warn("UNSUPPORTED: " + std::string(d.name().asChar()) + " (" + type + "): not supported as a displacement shader; no displacement.");
     }
 
+    // What bvDisplacement's Center value remaps to (0 when Use Center is off or the node has none).
+    float displacementCenterShift(const MFnDependencyNode& d, float oldMin, float oldMax, float newMin, float newMax)
+    {
+        const MPlug on = plugNamed(d, "bv_center_enable");
+        if (on.isNull() || !on.asBool())
+            return 0.0f;
+        const float c = plugFloat(plugNamed(d, "bv_center"), 0.5f);
+        const float t = oldMax - oldMin != 0.0f ? (c - oldMin) / (oldMax - oldMin) : 0.0f;
+        return newMin + t * (newMax - newMin);
+    }
+
     // One Redshift Displacement node (for the Displacement Blender) as a height graph in cm:
     // map x a + b, with its old / new range and scale folded into a and b. -1 if it can't be one.
     int displacementHeightNode(const MFnDependencyNode& d)
@@ -4214,7 +4672,7 @@ public:
         add.op = OpMath;
         add.i[0] = MathAdd;
         add.in[0].node = addGraphNode(mul);
-        add.in[1].set(scale * (newMin - oldMin * span));
+        add.in[1].set(scale * (newMin - oldMin * span - displacementCenterShift(d, oldMin, oldMax, newMin, newMax)));
         return addGraphNode(add);
     }
 
@@ -4284,6 +4742,136 @@ public:
     static double particleScale(const MVector& v)
     {
         return (std::abs(v.x) + std::abs(v.y) + std::abs(v.z)) / 3.0;
+    }
+
+    // --- Particle Info: per-particle records the bvParticleInfo node reads (only when the scene has one) ------
+
+    bool particleInfo_ = false; // a bvParticleInfo node is in the scene
+
+    // What a particle source knows besides position and radius (arrays may be empty: not there).
+    struct ParticleInfoData
+    {
+        MDoubleArray id, age, life, opacity;
+        MVectorArray velocity, colour;
+    };
+
+    static MDoubleArray firstScalars(const std::function<MDoubleArray(const char*)>& get, std::initializer_list<const char*> names,
+                                     unsigned count)
+    {
+        for (const char* n : names)
+        {
+            MDoubleArray a = get(n);
+            if (a.length() == count && count)
+                return a;
+        }
+        return {};
+    }
+
+    static MVectorArray firstVectors(const std::function<MVectorArray(const char*)>& get, std::initializer_list<const char*> names,
+                                     unsigned count)
+    {
+        for (const char* n : names)
+        {
+            MVectorArray a = get(n);
+            if (a.length() == count && count)
+                return a;
+        }
+        return {};
+    }
+
+    // Maya particles / nParticles.
+    static ParticleInfoData particleInfoOf(MFnParticleSystem& fn, unsigned count)
+    {
+        ParticleInfoData d;
+        MIntArray ids;
+        fn.particleIds(ids);
+        if (ids.length() == count)
+            for (unsigned i = 0; i < count; ++i)
+                d.id.append(double(ids[i]));
+        fn.age(d.age);
+        if (d.age.length() != count)
+            d.age.clear();
+        auto scalars = [&](const char* n) { return particleScalars(fn, n); };
+        auto vectors = [&](const char* n) { return particleVectors(fn, n); };
+        d.life = firstScalars(scalars, {"lifespanPP", "finalLifespanPP"}, count);
+        d.opacity = firstScalars(scalars, {"opacityPP"}, count);
+        fn.velocity(d.velocity);
+        if (d.velocity.length() != count)
+            d.velocity.clear();
+        d.colour = firstVectors(vectors, {"rgbPP", "Cd", "color"}, count);
+        return d;
+    }
+
+    // Alembic points, instancer input (particles, MASH): arrays by name.
+    static ParticleInfoData particleInfoOf(MFnArrayAttrsData& a, unsigned count)
+    {
+        ParticleInfoData d;
+        auto scalars = [&](const char* n) { return pointScalars(a, n); };
+        auto vectors = [&](const char* n) { return pointVectors(a, n); };
+        d.id = firstScalars(scalars, {"id", "particleId", "ids", "particleIds"}, count);
+        d.age = firstScalars(scalars, {"age"}, count);
+        d.life = firstScalars(scalars, {"lifespanPP", "finalLifespanPP", "lifespan", "lifetime", "life"}, count);
+        d.opacity = firstScalars(scalars, {"opacityPP", "opacity", "alpha", "Color_w"}, count);
+        d.velocity = firstVectors(vectors, {"velocity", "v", "vel"}, count);
+        d.colour = firstVectors(vectors, {"rgbPP", "Cd", "color", "colour"}, count);
+        return d;
+    }
+
+    // The four records of particle i: (id, age, lifetime, size), (velocity, speed), (colour, opacity), (position, 1).
+    // Velocity and position in world space (world = the points' own space to world).
+    static std::array<std::array<float, 4>, 4> particleRecords(const ParticleInfoData& d, unsigned i, double size,
+                                                               const MPoint& worldPos, const MMatrix& world)
+    {
+        std::array<std::array<float, 4>, 4> r{};
+        r[0] = {float(i < d.id.length() ? d.id[i] : double(i)), float(i < d.age.length() ? d.age[i] : 0.0),
+                float(i < d.life.length() ? d.life[i] : 0.0), float(size)};
+        const MVector v = i < d.velocity.length() ? d.velocity[i] * world : MVector();
+        r[1] = {float(v.x), float(v.y), float(v.z), float(v.length())};
+        const MVector c = i < d.colour.length() ? d.colour[i] : MVector(1, 1, 1);
+        r[2] = {float(c.x), float(c.y), float(c.z), float(i < d.opacity.length() ? d.opacity[i] : 1.0)};
+        r[3] = {float(worldPos.x), float(worldPos.y), float(worldPos.z), 1.0f};
+        return r;
+    }
+
+    static constexpr const char* kParticleRecordNames[4] = {BV_PARTICLE_INFO_A, BV_PARTICLE_INFO_V, BV_PARTICLE_INFO_C,
+                                                           BV_PARTICLE_INFO_P};
+
+    // Sphere sets: one attribute set per record; sphere k came from source particle kept[k] (all when empty).
+    void addParticleInfo(bv::SphereSet& set, const ParticleInfoData& d, const std::vector<unsigned>& kept, const MMatrix& world)
+    {
+        if (!particleInfo_)
+            return;
+        const double worldScale = ((MVector::xAxis * world).length() + (MVector::yAxis * world).length() +
+                                   (MVector::zAxis * world).length()) / 3.0;
+        bv::AttributeSet sets[4];
+        for (int k = 0; k < 4; ++k)
+        {
+            sets[k].name = kParticleRecordNames[k];
+            sets[k].values.reserve(set.spheres.size());
+        }
+        for (size_t s = 0; s < set.spheres.size(); ++s)
+        {
+            const unsigned i = kept.empty() ? unsigned(s) : kept[s];
+            const auto& sp = set.spheres[s];
+            const auto r = particleRecords(d, i, sp[3] * worldScale, MPoint(sp[0], sp[1], sp[2]) * world, world);
+            for (int k = 0; k < 4; ++k)
+                sets[k].values.push_back(r[size_t(k)]);
+        }
+        for (auto& a : sets)
+            set.attributes.push_back(std::move(a));
+    }
+
+    // Instancer copies: the records as the last copy's user data (size = the particle's scale, position = the
+    // particle's, world space).
+    void addParticleInfo(std::vector<std::vector<std::pair<std::string, std::array<float, 4>>>>& userData, size_t copies,
+                         const ParticleInfoData& d, unsigned i, double size, const MPoint& worldPos, const MMatrix& pointsWorld)
+    {
+        if (!particleInfo_ || !copies)
+            return;
+        const auto r = particleRecords(d, i, size, worldPos, pointsWorld);
+        userData.resize(copies);
+        for (int k = 0; k < 4; ++k)
+            userData.back().push_back({kParticleRecordNames[k], r[size_t(k)]});
     }
 
     static Instance particleInstance(const MDagPath& path, const ObjectSettings& settings)
@@ -4380,15 +4968,15 @@ public:
         const uint32_t sourceId = overrideMaterial >= 0 ? uint32_t(overrideMaterial) : materialOfShape(path);
         const bool glow = hasSet && plugNamed(s, "particleShading").asInt() == 1;
         const bool builtInGlow = glow && overrideMaterial < 0;
-        const auto findAttribute = [&](const char* name) {
+        const auto findAttribute = [&](const char* name) { // (ignoring case: C4D's points say "Color")
             return std::find_if(data.attributes.begin(), data.attributes.end(),
-                                [&](const bv::AttributeSet& a) { return a.name == name; });
+                                [&](const bv::AttributeSet& a) { return _stricmp(a.name.c_str(), name) == 0; });
         };
         std::string colour;
         for (const char* name : {"rgbPP", "Cd", "color", "colour"})
-            if (findAttribute(name) != data.attributes.end())
+            if (const auto found = findAttribute(name); found != data.attributes.end())
             {
-                colour = name;
+                colour = found->name;
                 break;
             }
         const auto opacity = findAttribute("opacityPP");
@@ -4651,6 +5239,8 @@ public:
             }
             pending.set.attributes.push_back(std::move(alpha));
         }
+        if (particleInfo_)
+            addParticleInfo(pending.set, particleInfoOf(fn, count), {}, path.inclusiveMatrix());
         finishParticles(pending, set, mode, velocity, mode == Square ? particleSpin(fn, count) : MDoubleArray{});
     }
 
@@ -5725,6 +6315,29 @@ public:
         if (!fn.allInstances(paths, matrices, starts, indices))
             return;
         const std::string name = path.partialPathName().asChar();
+        // Particle Info: the points the instancer copies onto (its inputPoints: a particle shape's instance data,
+        // MASH's points...). Read from the particle shape itself when that is the source (age, lifespan...).
+        ParticleInfoData info;
+        if (particleInfo_)
+        {
+            const unsigned count = starts.length() ? starts.length() - 1 : 0;
+            const MPlug inputPoints = MFnDependencyNode(path.node()).findPlug("inputPoints", true);
+            const MPlug from = inputPoints.isNull() ? MPlug() : sourceOf(inputPoints);
+            MDagPath particlePath;
+            if (!from.isNull() && from.node().hasFn(MFn::kParticle) && MDagPath::getAPathTo(from.node(), particlePath))
+            {
+                MFnParticleSystem ps(particlePath);
+                if (ps.count() == count)
+                    info = particleInfoOf(ps, count);
+            }
+            if (!info.id.length() && !inputPoints.isNull())
+            {
+                MObject keep = inputPoints.asMObject();
+                MFnArrayAttrsData a;
+                if (!keep.isNull() && a.setObject(keep))
+                    info = particleInfoOf(a, count);
+            }
+        }
         for (unsigned p = 0; p + 1 < starts.length() && p < matrices.length(); ++p)
             for (int k = starts[p]; k < starts[p + 1] && k < int(indices.length()); ++k)
             {
@@ -5734,6 +6347,13 @@ public:
                 Copies& c = copies_[MObjectHandle(shape.node()).hashCode()];
                 c.name = name;
                 c.matrices.push_back(matrices[p]);
+                if (particleInfo_)
+                {
+                    const MMatrix& m = matrices[p];
+                    const double size = ((MVector::xAxis * m).length() + (MVector::yAxis * m).length() +
+                                         (MVector::zAxis * m).length()) / 3.0;
+                    addParticleInfo(c.userData, c.matrices.size(), info, p, size, MPoint() * m, MMatrix::identity);
+                }
             }
     }
 
@@ -5775,18 +6395,30 @@ public:
         return bool(out.setObject(keep));
     }
 
-    static MVectorArray pointVectors(MFnArrayAttrsData& data, const char* name)
+    // A point array by name, ignoring case when there's no exact match (Cinema 4D's Alembic points say "Color",
+    // "Age", "Lifetime"; Houdini's "Cd", "age").
+    static MString pointArrayName(MFnArrayAttrsData& data, const char* name, MFnArrayAttrsData::Type want)
     {
         MFnArrayAttrsData::Type type;
-        return data.checkArrayExist(name, type) && type == MFnArrayAttrsData::kVectorArray
-            ? data.vectorArray(name) : MVectorArray{};
+        if (data.checkArrayExist(name, type))
+            return type == want ? MString(name) : MString();
+        const MStringArray names = data.list();
+        for (unsigned i = 0; i < names.length(); ++i)
+            if (_stricmp(names[i].asChar(), name) == 0 && data.checkArrayExist(names[i], type) && type == want)
+                return names[i];
+        return MString();
+    }
+
+    static MVectorArray pointVectors(MFnArrayAttrsData& data, const char* name)
+    {
+        const MString n = pointArrayName(data, name, MFnArrayAttrsData::kVectorArray);
+        return n.length() ? data.vectorArray(n) : MVectorArray{};
     }
 
     static MDoubleArray pointScalars(MFnArrayAttrsData& data, const char* name)
     {
-        MFnArrayAttrsData::Type type;
-        return data.checkArrayExist(name, type) && type == MFnArrayAttrsData::kDoubleArray
-            ? data.doubleArray(name) : MDoubleArray{};
+        const MString n = pointArrayName(data, name, MFnArrayAttrsData::kDoubleArray);
+        return n.length() ? data.doubleArray(n) : MDoubleArray{};
     }
 
     // Particle Instancing "Instanced Objects": copies of the set's Instance Objects at the points (before the meshes
@@ -5802,6 +6434,7 @@ public:
         MVectorArray pos, rot, scl, colour;
         MDoubleArray index, visible;
         std::string colourName;
+        ParticleInfoData info;
         MStatus status;
         MFnParticleSystem fn(path, &status);
         if (status)
@@ -5818,6 +6451,8 @@ public:
                     rot.append(MVector(0, 0, spin[i]));
             }
             scl = particleVectors(fn, "scale");
+            if (particleInfo_)
+                info = particleInfoOf(fn, pos.length());
             index = particleScalars(fn, "objectIndex");
             visible = particleScalars(fn, "visibility");
             for (const char* name : {"rgbPP", "Cd", "color"})
@@ -5839,6 +6474,8 @@ public:
             pos = pointVectors(a, "position");
             rot = pointVectors(a, "rotation");
             scl = pointVectors(a, "scale");
+            if (particleInfo_)
+                info = particleInfoOf(a, pos.length());
             index = pointScalars(a, "objectIndex");
             visible = pointScalars(a, "visibility");
             for (const char* name : {"Cd", "color", "rgbPP", "colour"})
@@ -5919,6 +6556,9 @@ public:
                     c.userData.push_back({{colourName, {float(colour[i].x), float(colour[i].y), float(colour[i].z), 1.0f}}});
                 else if (!c.userData.empty())
                     c.userData.emplace_back();
+                if (particleInfo_)
+                    addParticleInfo(c.userData, c.matrices.size(), info, i,
+                                    i < scl.length() ? particleScale(scl[i]) : 1.0, MPoint(pos[i]) * pointsWorld, pointsWorld);
             }
         }
     }
@@ -6029,26 +6669,45 @@ public:
                 continue;
             pending.set.attributes.push_back(std::move(attribute));
         }
+        if (particleInfo_)
+            addParticleInfo(pending.set, particleInfoOf(a, count), kept, path.inclusiveMatrix());
         finishParticles(pending, set, mode, velocities, keptSpin);
     }
 
     // own: the mesh itself is in the picture (visible, in the layer); false = only its instancer copies.
     void mesh(const MDagPath& path, bool own = true)
     {
-        if (clipGeometry.isCutter(path))
-            return;
+        if (clipGeometry.isCutter(path) && !cutterPass_)
+            return; // (render-time cutters are read last, by finishClip)
         MStatus status;
         MFnMesh fn(path, &status);
         if (!status || fn.numPolygons() == 0)
             return;
-        const ObjectSettings settings = objectSettings(path);
+        ObjectSettings settings = objectSettings(path);
+        if (cutterPass_)
+            settings.displacement = false; // (cut faces must stay where the cutter's shape says)
         const MPlug inMeshPlug = fn.findPlug("inMesh", true), outMeshPlug = fn.findPlug("outMesh", true);
         out_.meshHashes.push_back({MObjectHandle(path.node()), meshShapeHash(path.node())});
 
         MObjectArray sgs;
         MIntArray faceSg;
         fn.getConnectedShaders(path.instanceNumber(), sgs, faceSg);
-        const auto clipped = own ? clipGeometry.cut(path, faceSg, out_.warnings) : ClipGeometry::Result{};
+        // Render-time Clip Geo: this object's bit and its cutters (the renderer leaves out what they cut).
+        ClipGeometry::RenderReceiver rclip;
+        if (own && !cutterPass_)
+            rclip = clipGeometry.renderReceiver(path, out_.warnings);
+        if (rclip.bit)
+            clipReceiverCutBy_[rclip.bit] = rclip.cutBy;
+        if (rclip.bit && sgs.length())
+            clipReceiverSg_[rclip.bit] = sgs[faceSg.length() && faceSg[0] >= 0 ? unsigned(faceSg[0]) : 0u];
+        if (cutterPass_ && !cutterPass_->sg.isNull())
+        {
+            // Cut faces in the receiver's material.
+            sgs.clear();
+            sgs.append(cutterPass_->sg);
+            faceSg = MIntArray(unsigned(fn.numPolygons()), 0);
+        }
+        const auto clipped = own && !cutterPass_ ? clipGeometry.cut(path, sgs, faceSg, out_.warnings) : ClipGeometry::Result{};
         if (clipped.fullyCut)
             return;
         const bool hasClip = !clipped.mesh.isNull();
@@ -6106,13 +6765,14 @@ public:
         };
         std::map<uint32_t, Builder> byMaterial;
         std::map<uint32_t, int> slotOfMaterial; // which shading-group slot a bucket came from (-1: default)
+        std::set<uint32_t> capMats;            // Clip Geo's cut faces' material copies
         bool hasUvs = false;
 
         // Kept from the last read? (See g_keptMeshes.) Not for meshes whose colour sets are read
         // or whose deformation over the frame is sampled: those are read every time.
         const bool samplesDeformation = !hasClip && motionVectors && sampleDeformation && settings.motionVectors &&
                                         !inMeshPlug.source().isNull();
-        const bool keepable = !hasClip && attributeNames_.empty() && !samplesDeformation && !std::getenv("BV_NO_MESH_CACHE");
+        const bool keepable = !hasClip && !cutterPass_ && attributeNames_.empty() && !samplesDeformation && !std::getenv("BV_NO_MESH_CACHE");
         uint64_t keepKey = 0;
         KeptMesh* kept = nullptr;
         if (keepable)
@@ -6127,13 +6787,22 @@ public:
             }
             h = (h ^ uint64_t(settings.smooth ? 3 : 5)) * 1099511628211ull;
             h = hashInts(h, faceSg);
-            for (unsigned i = 0; i < sgs.length(); ++i)
+            // Which slots share a material (faces are grouped by material), not which materials they are: a new
+            // material or shading group dropped on the object (IPR) reuses the geometry instead of smoothing again.
             {
-                MFnDependencyNode sgFn(sgs[i]);
-                for (const char* a : {"surfaceShader", "displacementShader", "rsDisplacementShader"})
+                std::vector<uint32_t> slotMats(sgs.length());
+                for (unsigned i = 0; i < sgs.length(); ++i)
+                    slotMats[i] = materialForShadingGroup(sgs[i], settings.displacement);
+                for (unsigned i = 0; i < sgs.length(); ++i)
                 {
-                    const MPlug src = sourceOf(plugNamed(sgFn, a));
-                    h = (h ^ uint64_t(src.isNull() ? 1ul : MObjectHandle(src.node()).hashCode())) * 1099511628211ull;
+                    unsigned first = i;
+                    for (unsigned j = 0; j < i; ++j)
+                        if (slotMats[j] == slotMats[i])
+                        {
+                            first = j;
+                            break;
+                        }
+                    h = (h ^ uint64_t(first + 1 + (slotMats[i] == defaultMaterial() ? 1000000u : 0u))) * 1099511628211ull;
                 }
             }
             // UVs (values and which corner uses which), normals (hard / soft edges), creases
@@ -6226,9 +6895,50 @@ public:
                 }
             }
         }
+        if (cutterPass_ && cutterPass_->index < clipTriangles_.size())
+        {
+            // The cutter's shape as rendered (smoothed too): what the renderer tests "inside" against.
+            auto& tris = clipTriangles_[cutterPass_->index];
+            tris.clear();
+            MPointArray cp;
+            MIntArray triCounts, triVerts;
+            const MMatrix world = path.inclusiveMatrix();
+            if (fn.getPoints(cp, MSpace::kObject) && fn.getTriangles(triCounts, triVerts))
+                for (unsigned k = 0; k + 2 < triVerts.length(); k += 3)
+                {
+                    DistanceTriangle t{};
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const MPoint q = cp[triVerts[k + c]] * world;
+                        t.points[c] = {float(q.x), float(q.y), float(q.z)};
+                    }
+                    t.object = cutterPass_->index;
+                    tris.push_back(t);
+                }
+        }
         std::vector<uint32_t> sgMaterial(sgs.length());
         for (unsigned i = 0; i < sgs.length(); ++i)
             sgMaterial[i] = materialForShadingGroup(sgs[i], settings.displacement);
+        // Clip Geo's cut faces: copies of their materials, so they are pieces of their own (Edge Radius
+        // rounds only where a cut face meets the original surface).
+        if (clipped.capSlotStart >= 0)
+        {
+            std::map<uint32_t, uint32_t> capCopy;
+            for (unsigned i = unsigned(clipped.capSlotStart); i < sgs.length(); ++i)
+            {
+                const uint32_t from = sgMaterial[i];
+                auto found = capCopy.find(from);
+                if (found == capCopy.end())
+                {
+                    Material copy = out_.scene.materials[from];
+                    found = capCopy.emplace(from, uint32_t(out_.scene.materials.size())).first;
+                    out_.scene.materials.push_back(std::move(copy));
+                    out_.materialNodes.push_back(out_.materialNodes[from]);
+                }
+                sgMaterial[i] = found->second;
+                capMats.insert(found->second);
+            }
+        }
 
         std::unique_ptr<MeshTimer> readTimer = std::make_unique<MeshTimer>(g_meshSeconds[1]);
         MFloatPointArray points;
@@ -6383,6 +7093,15 @@ public:
         for (unsigned f = 0; f < vertCounts.length(); ++f)
         {
             const int sgIndex = f < faceSg.length() ? faceSg[f] : -1;
+            if (sgIndex == kClipOpenFace)
+            {
+                // Clip Geo open hole: this cut face isn't there.
+                triIndex += unsigned(triCounts[f]);
+                faceVertexBase += unsigned(vertCounts[f]);
+                if (hasUvs)
+                    uvBase += unsigned(uvCounts[f]);
+                continue;
+            }
             const uint32_t mat = sgIndex >= 0 && unsigned(sgIndex) < sgMaterial.size() ? sgMaterial[sgIndex] : defaultMaterial();
             Builder& b = byMaterial[mat];
             slotOfMaterial.try_emplace(mat, sgIndex >= 0 && unsigned(sgIndex) < sgMaterial.size() ? sgIndex : -1);
@@ -6521,7 +7240,36 @@ public:
             motionStart = toTransform(matrixAt(wm, now + MTime(motionOpen, MTime::uiUnit())));
             motionEnd = toTransform(matrixAt(wm, now + MTime(motionClose, MTime::uiUnit())));
         }
+        // Clip Geo Edge Radius: a Round Corners normal. The pieces of this object get one instance each, in
+        // byMaterial's order, the cut faces' pieces last (their material copies are the newest): then only
+        // the cut edge is rounded (where a cut-face piece meets an original-surface piece). Otherwise (no
+        // separate cut faces, instancer copies in between) the whole object's edges, as before.
         int clipNormal = -1;
+        // (Render-time Clip Geo: receivers and their cut faces round where they meet; see OpRoundCorners i1 = 3.)
+        const bool renderClipRound = cutterPass_ || rclip.bit;
+        const float clipRadius = cutterPass_ ? cutterPass_->radius : rclip.bit ? rclip.radius : clipped.radius;
+        float roundFirst = 0.0f, roundCaps = 0.0f, roundEnd = 0.0f;
+        bool cutEdgeOnly = false;
+        if (clipped.radius > 0.0f && own && !capMats.empty() && !copies_.count(MObjectHandle(path.node()).hashCode()))
+        {
+            uint32_t index = uint32_t(out_.scene.instances.size());
+            int64_t firstCap = -1;
+            bool together = true;
+            for (const auto& [mat, b] : byMaterial)
+            {
+                if (b.mesh.indices.empty())
+                    continue;
+                const bool cap = capMats.count(mat) != 0;
+                if (cap && firstCap < 0)
+                    firstCap = index;
+                together = together && (cap || firstCap < 0);
+                ++index;
+            }
+            cutEdgeOnly = together && firstCap > int64_t(out_.scene.instances.size());
+            roundFirst = float(out_.scene.instances.size());
+            roundCaps = float(firstCap);
+            roundEnd = float(index);
+        }
         for (auto& [mat, b] : byMaterial)
         {
             if (b.mesh.indices.empty())
@@ -6529,7 +7277,8 @@ public:
             if (!hasUvs)
                 b.mesh.uvs.clear();
             b.mesh.materialId = mat;
-            if (clipped.radius > 0.0f && !out_.scene.materials[mat].normalMap.connected())
+            const Material& base = out_.scene.materials[mat];
+            if (clipRadius > 0.0f && !(base.normalMap.connected() && base.normalMapWorld))
             {
                 if (clipNormal < 0)
                 {
@@ -6537,14 +7286,36 @@ public:
                     round.name = "Clip Geo Edge Radius";
                     round.op = OpRoundCorners;
                     round.i[0] = 16;
-                    round.i[1] = 1; // Keep the rounding on this receiver.
-                    round.f[0] = clipped.radius;
+                    round.i[1] = renderClipRound ? 3 : cutEdgeOnly ? 2 : 1; // 1: keep the rounding on this receiver
+                    round.f[0] = clipRadius;
                     round.f[1] = 0.28f;
+                    round.f[2] = roundFirst;
+                    round.f[3] = roundCaps;
+                    round.f[4] = roundEnd;
+                    round.f[5] = clipGeometry.minEdgeAngle();
                     clipNormal = addGraphNode(std::move(round));
                 }
-                Material variant = out_.scene.materials[mat];
-                variant.normalMap.node = clipNormal;
+                int normal = clipNormal;
+                if (base.normalMap.connected())
+                {
+                    // The material's own (tangent-space) normal map, laid over the rounded normal.
+                    ShaderNode tilt;
+                    tilt.name = "Clip Geo Edge Radius + normal map";
+                    tilt.op = OpNormalTilt;
+                    tilt.in[0].node = clipNormal;
+                    tilt.in[1] = normalMapInput(base.normalMap, tilt.name);
+                    tilt.f[0] = base.normalMapStrength;
+                    tilt.i[0] = base.normalMapFlipY ? 1 : 0;
+                    if (tilt.in[1].node >= 0)
+                        normal = addGraphNode(std::move(tilt));
+                }
+                Material variant = base;
+                variant.normalMap = TextureRef{};
+                variant.normalMap.node = normal;
+                variant.normalMap.colorSpace = ColorSpace::Raw;
                 variant.normalMapWorld = true;
+                variant.normalMapStrength = 1.0f;
+                variant.normalMapFlipY = false;
                 b.mesh.materialId = uint32_t(out_.scene.materials.size());
                 out_.scene.materials.push_back(std::move(variant));
                 out_.materialNodes.emplace_back();
@@ -6573,6 +7344,14 @@ public:
             inst.matteShowBackground = settings.matteBackground;
             inst.matteAlpha = settings.matteAlpha;
             inst.causticCaster = settings.causticCaster;
+            inst.clipReceiver = rclip.bit;
+            inst.clipCutBy = rclip.cutBy;
+            if (cutterPass_)
+            {
+                inst.clipCutter = cutterPass_->index + 1;
+                inst.clipCaps = cutterPass_->open ? 0u : cutterPass_->caps; // (0: never kept by any ray)
+                inst.clipCutBy = cutterPass_->others; // (clipped like a receiver by the other cutters)
+            }
             if (own)
             {
                 out_.scene.instances.push_back(inst);
@@ -6583,6 +7362,7 @@ public:
             if (copies != copies_.end())
             {
                 Instance copy = inst;
+                copy.clipReceiver = copy.clipCutBy = copy.clipCutter = copy.clipCaps = 0; // (copies aren't cut)
                 copy.name = copies->second.name;
                 copy.asset = copies->second.name;
                 copy.motionStart = copy.motionEnd = Transform{};
@@ -6606,6 +7386,56 @@ public:
             }
         }
         ++out_.meshCount;
+    }
+
+    // Render-time Clip Geo: the cutters, read last (once every receiver has its bit) as cut faces, and their
+    // triangle trees for the renderer's "inside a cutter?" test.
+    void finishClip()
+    {
+        const auto& cutters = clipGeometry.renderCutters();
+        if (cutters.empty())
+            return;
+        clipTriangles_.assign(cutters.size(), {});
+        bool any = false;
+        for (size_t i = 0; i < cutters.size(); ++i)
+        {
+            const auto& c = cutters[i];
+            if (!c.caps)
+                continue;
+            any = true;
+            auto readAs = [&](uint32_t caps, const MObject& sg) {
+                uint32_t others = 0;
+                for (uint32_t bits = caps; bits; bits &= bits - 1)
+                {
+                    const auto cut = clipReceiverCutBy_.find(bits & (~bits + 1));
+                    if (cut != clipReceiverCutBy_.end())
+                        others |= cut->second;
+                }
+                others &= ~(1u << i);
+                CutterPass pass{uint32_t(i), caps, others, sg, c.radius, c.open};
+                cutterPass_ = &pass;
+                mesh(c.path);
+                cutterPass_ = nullptr;
+            };
+            if (c.cutterMaterial)
+                readAs(c.caps, MObject::kNullObj);
+            else
+                for (uint32_t bits = c.caps; bits; bits &= bits - 1)
+                {
+                    const uint32_t bit = bits & (~bits + 1);
+                    const auto sg = clipReceiverSg_.find(bit);
+                    readAs(bit, sg != clipReceiverSg_.end() ? sg->second : MObject::kNullObj);
+                }
+        }
+        if (!any)
+            return;
+        for (auto& tris : clipTriangles_)
+        {
+            const size_t start = out_.scene.clipTable.size();
+            if (!tris.empty())
+                packDistanceTree(tris.begin(), tris.end(), out_.scene.clipTable, start);
+            out_.scene.clipTrees.push_back({uint32_t(start), uint32_t(out_.scene.clipTable.size() - start)});
+        }
     }
 
     void light(const MDagPath& path, const std::string& type)
@@ -7202,6 +8032,7 @@ public:
     void collectAttributeNames()
     {
         attributeNames_.clear();
+        particleInfo_ = false;
         MItDependencyNodes it;
         for (; !it.isDone(); it.next())
         {
@@ -7210,6 +8041,8 @@ public:
             const std::string type = fn.typeName().asChar();
             if (type.rfind("bv", 0) != 0 && type.rfind("Redshift", 0) != 0)
                 continue;
+            if (type == "bvParticleInfo")
+                particleInfo_ = true;
             if (kind == "VertexColor")
             {
                 const std::string set = plugNamed(fn, "vertexSet").asString().asChar();
@@ -7241,6 +8074,7 @@ private:
     std::unordered_map<unsigned long, uint32_t> materialIndex_;
     int defaultMaterial_ = -1;
     std::map<std::string, int> graphIndex_; // Maya node (and output) -> shader node
+    std::map<std::string, int> mnodeIndex_; // bvMNode node -> Scene::mnodes (-1: no usable file)
     int graphDepth_ = 0;
     std::set<std::string> attributeNames_;
     std::unordered_map<unsigned long, uint32_t> displacedIndex_; // (shader, displacement) -> material
@@ -7332,17 +8166,32 @@ bv::Material translateMaterial(const MObject& shader, TranslatedScene& into)
     if (type == "bvFur") // fur's own shading (its material's source node is the fur node)
         return bv::furMaterial(bvmaya::furSettings(fn).params, into.scene.shaderNodes, fn.name().asChar());
     MStatus s;
-    const MPlug out = fn.findPlug("outColor", true, &s);
+    MPlug out;
+    for (const char* name : {"outColor", "outValue", "out", "outAlpha", "outDistance"})
+    {
+        out = fn.findPlug(name, true, &s);
+        if (s)
+            break;
+    }
     const bool texture = s && type != "bvStandardMaterial" && type.rfind("RedshiftStandard", 0) != 0 &&
                          MFnDependencyNode::classification(fn.typeName()).indexW("shader/surface") < 0;
     if (texture)
     {
-        // A texture or utility node (its swatch): shown on a plain ball.
+        // A texture or utility node (its swatch): its colours glow on the ball as they are, like a texture
+        // plugged straight into a shading group. (It used to read what feeds the output, i.e. nothing: grey.)
         bv::Material m;
         m.name = fn.name().asChar();
-        m.baseColor = {0.5f, 0.5f, 0.5f};
-        m.specularWeight = 0.3f;
-        t.texture(out, m.baseColorTexture);
+        m.baseWeight = 0.0f;
+        m.specularWeight = 0.0f;
+        m.emissionWeight = 1.0f;
+        m.emissionColor = {1, 1, 1};
+        if (!t.outputTexture(out, m.emissionColorTexture))
+        {
+            m.baseWeight = 1.0f;
+            m.baseColor = {0.5f, 0.5f, 0.5f};
+            m.specularWeight = 0.3f;
+            m.emissionWeight = 0.0f;
+        }
         return m;
     }
     return t.material(shader);
@@ -7538,6 +8387,8 @@ bool translateMayaScene(const MDagPath& cameraPath, uint32_t width, uint32_t hei
         else if (includeMeshes && type == "abcPointsShape" && inLayer(path))
             t.pointSpheres(path); // (only in a bvObjectSettings set with Particle Instancing on)
     }
+    if (includeMeshes)
+        t.finishClip();
     t.finishMeshLights(includeMeshes);
     t.finishSpheres();
     t.finishCurves();

@@ -57,13 +57,19 @@ def _build_tree(tree_lister, post_command, filter_string):
     # Maya hands the post-create command encoded; addToRenderNodeTreeLister encodes it again.
     post_command = post_command.replace('\\"', '"').replace("\\\\", "\\")
     filters = filter_string.split()
+    # UV Projection / Tri-Planar made here get a placement box of their own (brianvision.placement.auto; other node
+    # types are left alone by it).
+    auto = 'python("import brianvision.placement as _bvp; _bvp.auto(\'%node\')")'
     for path, classification, as_flag, flag in SECTIONS:
         if filters and not any(classification.startswith(f) or f.startswith(classification) for f in filters):
             continue
         if not cmds.listNodeTypes(classification):
             continue
+        command = post_command
+        if as_flag == "-asUtility":
+            command = (post_command.rstrip().rstrip(";") + "; " if post_command.strip() else "") + auto
         mel.eval("addToRenderNodeTreeLister({}, {}, {}, {}, {}, {})".format(
-            _mel_str(tree_lister), _mel_str(post_command), _mel_str(path), _mel_str(classification),
+            _mel_str(tree_lister), _mel_str(command), _mel_str(path), _mel_str(classification),
             _mel_str(as_flag), _mel_str(flag)))
 
 

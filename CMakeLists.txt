@@ -54,7 +54,10 @@ if(MSVC)
 endif()
 
 # --- core library -----------------------------------------------------------------------------
+set(BV_MNODE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../MNode" CACHE PATH "MNode source tree")
+add_subdirectory("${BV_MNODE_DIR}" mnode EXCLUDE_FROM_ALL)
 add_library(bv_core STATIC
+    core/src/mnode_load.cpp
     core/src/renderer.cpp
     core/src/shader_compiler.cpp
     core/src/textures.cpp
@@ -71,7 +74,7 @@ target_include_directories(bv_core
     PUBLIC core/include
     PRIVATE core/shared "${BV_OPTIX_ROOT}/include"
 )
-target_link_libraries(bv_core PRIVATE bv_third_party)
+target_link_libraries(bv_core PRIVATE bv_third_party mnode mnode_miniz)
 
 # Intel Open Image Denoise 2.x (Apache 2.0), the second denoiser. Taken from the user's After Effects
 # plug-in project; its DLLs are copied into an "oidn" folder next to each program and loaded at run
@@ -140,6 +143,54 @@ set_source_files_properties("${BV_POSTFX_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE G
 target_sources(bv_core PRIVATE "${BV_POSTFX_OBJ}")
 
 # --- GPU programs: compiled once to OptiX-IR, then copied next to each program that uses them ---
+# v1 has no sampler callback. Adapt only the picture read in a build-local copy.
+# Keep the VM and its projection / interpolation maths supplied by MNode.
+set(MN_INCLUDE "${BV_MNODE_DIR}/include/mnode")
+file(GLOB MN_HEADERS CONFIGURE_DEPENDS "${MN_INCLUDE}/*.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MN_HEADERS})
+file(READ "${MN_INCLUDE}/run.h" MN_RUN)
+set(MN_READ "return sample(prog.numbers + pic.offset, int(pic.size), int(pic.components), u, v);")
+string(FIND "${MN_RUN}" "${MN_READ}" MN_FOUND)
+if(MN_FOUND EQUAL -1)
+    message(FATAL_ERROR "MNode sampler changed. Check the CUDA texture adapter.")
+endif()
+string(REPLACE "${MN_READ}" "#ifdef __CUDA_ARCH__\n        return bvPicture(prog, pic, u, v);\n#else\n        ${MN_READ}\n#endif" MN_RUN "${MN_RUN}")
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/cuda/mnode_run.h" CONTENT "@MN_RUN@" @ONLY)
+
+# Ship the same evaluator inside bv_core for NVRTC. The renderer needs no
+# include paths, source checkout or compiler executable on the render machine.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS core/shared/mnode_gpu.h)
+file(READ "${MN_INCLUDE}/program.h" MN_PROGRAM)
+file(READ "${MN_INCLUDE}/kinds.h" MN_KINDS)
+file(READ "${CMAKE_SOURCE_DIR}/core/shared/mnode_gpu.h" MN_GPU)
+file(READ "${MN_INCLUDE}/run.h" MN_CODE)
+string(REPLACE "#include \"kinds.h\"" "${MN_KINDS}" MN_CODE "${MN_CODE}")
+set(MN_CODE "using uint32_t = unsigned;\n${MN_PROGRAM}\n${MN_GPU}\n${MN_CODE}")
+string(REGEX REPLACE "#(include [^\n]+|pragma once)" "" MN_CODE "${MN_CODE}")
+string(REPLACE "MN_FN Vec3 plain(uint op," "template<unsigned op, int noise, int fractal> __device__ __noinline__ Vec3 plain(" MN_CODE "${MN_CODE}")
+string(REPLACE "ns.type = int(param[8]);" "ns.type = noise;" MN_CODE "${MN_CODE}")
+string(REPLACE "ns.fractal = int(param[9]);" "ns.fractal = fractal;" MN_CODE "${MN_CODE}")
+# MSVC limits individual string literals to 16 KiB.
+set(MN_EMBED "")
+string(LENGTH "${MN_CODE}" MN_LENGTH)
+foreach(offset RANGE 0 ${MN_LENGTH} 12000)
+    string(SUBSTRING "${MN_CODE}" ${offset} 12000 chunk)
+    string(APPEND MN_EMBED "R\"mn(${chunk})mn\",\n")
+endforeach()
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/cuda/mnode_source.inc" CONTENT "@MN_EMBED@" @ONLY)
+target_include_directories(bv_core PRIVATE "${CMAKE_BINARY_DIR}/cuda")
+target_sources(bv_core PRIVATE core/src/mnode_jit.cpp)
+target_link_libraries(bv_core PRIVATE CUDA::nvrtc delayimp)
+target_link_options(bv_core INTERFACE "/DELAYLOAD:nvrtc64_130_0.dll")
+set(MN_IR "${CMAKE_BINARY_DIR}/optix/mnode.optixir")
+set(MN_FLAGS -std=c++20 --fmad=false -arch=${BV_CUDA_ARCH} -ccbin "${CMAKE_CXX_COMPILER}"
+    -I "${BV_MNODE_DIR}/include" -I "${MN_INCLUDE}" -I "${CMAKE_BINARY_DIR}/cuda" -I "${CMAKE_SOURCE_DIR}/core/shared")
+add_custom_command(OUTPUT "${MN_IR}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/optix"
+    COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" --optix-ir -rdc=true ${MN_FLAGS}
+        -o "${MN_IR}" "${CMAKE_SOURCE_DIR}/core/device/mnode.cu"
+    DEPENDS core/device/mnode.cu core/shared/mnode_gpu.h "${CMAKE_BINARY_DIR}/cuda/mnode_run.h" ${MN_HEADERS}
+    VERBATIM)
 set(BV_OPTIX_IR "${CMAKE_BINARY_DIR}/optix/pathtracer.optixir")
 file(GLOB BV_SHARED_HEADERS "${CMAKE_SOURCE_DIR}/core/shared/*.h" "${CMAKE_SOURCE_DIR}/core/device/*.h"
      "${CMAKE_SOURCE_DIR}/core/include/bv/shader_ops.h")
@@ -149,17 +200,24 @@ add_custom_command(
     COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}"
             --optix-ir -rdc=true -arch=${BV_CUDA_ARCH} -use_fast_math -lineinfo -std=c++17
             -ccbin "${CMAKE_CXX_COMPILER}"
-            -I "${BV_OPTIX_ROOT}/include" -I "${CMAKE_SOURCE_DIR}/core/shared" -I "${CMAKE_SOURCE_DIR}/core/include"
+            -I "${BV_MNODE_DIR}/include" -I "${BV_OPTIX_ROOT}/include" -I "${CMAKE_SOURCE_DIR}/core/shared" -I "${CMAKE_SOURCE_DIR}/core/include"
             -o "${BV_OPTIX_IR}" "${CMAKE_SOURCE_DIR}/core/device/pathtracer.cu"
     DEPENDS "${CMAKE_SOURCE_DIR}/core/device/pathtracer.cu" ${BV_SHARED_HEADERS}
     COMMENT "Compiling GPU programs (pathtracer.cu -> pathtracer.optixir)"
     VERBATIM
 )
-add_custom_target(bv_optix_programs ALL DEPENDS "${BV_OPTIX_IR}")
+add_custom_target(bv_optix_programs ALL DEPENDS "${BV_OPTIX_IR}" "${MN_IR}")
+
+file(GLOB BV_NVRTC_RUNTIME "${CUDAToolkit_BIN_DIR}/nvrtc64_130_0.dll" "${CUDAToolkit_BIN_DIR}/nvrtc-builtins64_130.dll"
+     "${CUDAToolkit_BIN_DIR}/x64/nvrtc64_130_0.dll" "${CUDAToolkit_BIN_DIR}/x64/nvrtc-builtins64_130.dll")
+if(NOT BV_NVRTC_RUNTIME)
+    message(WARNING "NVRTC DLLs not found in ${CUDAToolkit_BIN_DIR}: MNode networks will run in the slower VM.")
+endif()
 
 function(bv_add_optix_programs target)
     add_dependencies(${target} bv_optix_programs)
     add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MN_IR}" "$<TARGET_FILE_DIR:${target}>/mnode.optixir"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${BV_OPTIX_IR}" "$<TARGET_FILE_DIR:${target}>/pathtracer.optixir"
         VERBATIM
     )
@@ -181,6 +239,15 @@ function(bv_add_optix_programs target)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>/oidn"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${BV_OIDN_RUNTIME} "$<TARGET_FILE_DIR:${target}>/oidn/"
+            VERBATIM
+        )
+    endif()
+    # NVRTC (CUDA's run-time compiler, compiles MNode networks to fast GPU code; without it they run slower in the
+    # MNode VM): its DLLs in an "nvrtc" folder next to each program (core/src/mnode_jit.cpp loads them from there).
+    if(BV_NVRTC_RUNTIME)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>/nvrtc"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${BV_NVRTC_RUNTIME} "$<TARGET_FILE_DIR:${target}>/nvrtc/"
             VERBATIM
         )
     endif()

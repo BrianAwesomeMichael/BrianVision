@@ -5,13 +5,16 @@ global proc AEbvDisplacementTemplate(string $nodeName)
     AEswatchDisplay $nodeName;
     editorTemplate -beginScrollLayout;
     editorTemplate -beginLayout "About" -collapse true;
-        editorTemplate -callCustom "bvAENote \"Height displacement: plug a texture into Displacement Map and this node into the shading group's Displacement Mat. Objects need subdivision for detail (smooth mesh preview, or a BrianVision / Redshift / Arnold subdivision setting). Value remapped from Old Range to New Range, times Scale, in cm.\"" "bvAENoteReplace";
+        editorTemplate -callCustom "bvAENote \"Height displacement: plug a texture into Displacement Map and this node into the shading group's Displacement Mat. Objects need subdivision for detail (smooth mesh preview, or a BrianVision / Redshift / Arnold subdivision setting). Value remapped from Old Range to New Range, times Scale, in cm. Use Center: the map value set in Center doesn't move the surface (0.5 = grey stays put, darker goes in, lighter comes out; 0 = black, as without it; 1 = white, everything goes in).\"" "bvAENoteReplace";
     editorTemplate -endLayout;
     editorTemplate -beginLayout "Displacement" -collapse false;
         bvAEAdd("texMap scale map_encoding space_type vertexSet");
     editorTemplate -endLayout;
     editorTemplate -beginLayout "Remap" -collapse false;
         bvAEAdd("oldrange_min oldrange_max newrange_min newrange_max");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Center" -collapse false;
+        bvAEAdd("bv_center_enable bv_center");
     editorTemplate -endLayout;
     AEdependNodeTemplate $nodeName;
     editorTemplate -addExtraControls;

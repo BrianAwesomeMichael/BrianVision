@@ -1,0 +1,16 @@
+// Attribute Editor layout for bvParticleInfo.
+
+global proc AEbvParticleInfoTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse false;
+        editorTemplate -callCustom "bvAENote \"The particle a ray hit, as Cycles' Particle Info. Works on Maya particles and nParticles, Alembic points (in a BrianVision Object Settings set with Particle Instancing), and copies made by an instancer (Maya particle instancer, MASH with an Instancer). Outputs: Index (particle id), Random (0..1, stays with the particle), Age and Lifetime (seconds), Age Normalized (age / lifetime, 0..1: plug into a ramp), Size (cm), Velocity (cm/s, world) and Speed, Color and Opacity (rgbPP / Cd and opacityPP), Position (world). Anything that isn't a particle reads index 0, colour white, the rest 0.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Settings" -collapse false;
+        bvAEAdd("lifetimeFallback");
+        editorTemplate -callCustom "bvAENote \"Lifetime When Missing: the lifetime Age Normalized uses for particles without one (e.g. Maya particles set to live forever). 0 = Age Normalized reads 0.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

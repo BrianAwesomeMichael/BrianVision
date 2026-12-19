@@ -1,0 +1,23 @@
+// Attribute Editor layout for bvBumpMap (Redshift's Bump Map: same names, sections and order). Greyed-out
+// settings aren't used by the renderer yet (bvNotBuilt in bvAEHelpers.mel).
+
+global proc AEbvBumpMapTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Bump from a height map or a tangent-space normal map. Plug the map into Input and this node's output into a material's Bump Map (or a Bump Blender). Height Scale 1 = a map value of 1 is 1 cm high.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "General" -collapse false;
+        bvAEAdd("inuse inputType input scale factorInObjScale");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Change Range" -collapse false;
+        bvAEAdd("oldrange_min oldrange_max newrange_min newrange_max unbiasedNormalMap flipY");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Advanced" -collapse true;
+        bvAEAdd("legacyNormalMap");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

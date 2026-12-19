@@ -6,6 +6,7 @@
 
 #include <maya/MFnAttribute.h>
 #include <maya/MFnEnumAttribute.h>
+#include <maya/MFnMatrixAttribute.h>
 #include <maya/MFnMessageAttribute.h>
 #include <maya/MFnNumericAttribute.h>
 #include <maya/MFnStringData.h>
@@ -32,7 +33,9 @@ enum class AttrKind
     Float2, // two floats (Redshift's repeats, uv ranges); children <name>0, <name>1
     Message,
     ColorRamp, // Maya colour ramp (<name>[i].<name>_Position / _Color / _Interp), black at 0 to white at 1 by default
-    Float3     // three floats with children <name>0, <name>1, <name>2 (Redshift's coord_scale etc.)
+    Float3,    // three floats with children <name>0, <name>1, <name>2 (Redshift's coord_scale etc.)
+    Matrix,    // a 4x4 matrix input (a placement node's worldInverseMatrix plugs in)
+    Curve      // Maya value curve (<name>[i].<name>_Position / _FloatValue / _Interp); new nodes get x at 0 -> y at 1
 };
 
 struct AttrDef
@@ -131,6 +134,15 @@ inline MStatus createAttributes(const AttrDef* defs, size_t count, const std::fu
         case AttrKind::ColorRamp:
             a = MRampAttribute::createColorRamp(d.name, d.name, &s);
             break;
+        case AttrKind::Curve:
+            a = MRampAttribute::createCurveRamp(d.name, d.name, &s);
+            break;
+        case AttrKind::Matrix:
+        {
+            MFnMatrixAttribute mx;
+            a = mx.create(d.name, d.name, MFnMatrixAttribute::kDouble, &s);
+            break;
+        }
         }
         if (!s)
             return s;
@@ -139,7 +151,8 @@ inline MStatus createAttributes(const AttrDef* defs, size_t count, const std::fu
         fn.setStorable(true);
         fn.setReadable(true);
         fn.setWritable(true);
-        if (d.kind != AttrKind::String && d.kind != AttrKind::Filename && d.kind != AttrKind::Message && d.kind != AttrKind::ColorRamp)
+        if (d.kind != AttrKind::String && d.kind != AttrKind::Filename && d.kind != AttrKind::Message && d.kind != AttrKind::ColorRamp &&
+            d.kind != AttrKind::Curve && d.kind != AttrKind::Matrix)
             fn.setKeyable(true);
         s = add(a);
         if (!s)

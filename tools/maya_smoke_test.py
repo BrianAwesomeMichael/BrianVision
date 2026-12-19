@@ -787,7 +787,7 @@ cmds.connectAttr(vc + ".outColor", m5 + ".emission_color")
 # 6 noise: varies across the plane
 p6, m6 = glow_plane("noisePlane", 30, -14)
 nz = cmds.shadingNode("bvNoise", asTexture=True, name="noiseNode")
-cmds.setAttr(nz + ".coord_scale", 8, 8, 8, type="double3")
+cmds.setAttr(nz + ".coord_scale_global", 20)  # big blobs (the default is fine grain)
 cmds.connectAttr(nz + ".outColor", m6 + ".emission_color")
 
 cmds.setAttr("bvRenderGlobals.progressiveRenderingNumPasses", 64)

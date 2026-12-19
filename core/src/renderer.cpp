@@ -1,4 +1,5 @@
 #include "bv/renderer.h"
+#include <bv/distance_tree.h>
 
 #include "launch_params.h"
 #include "microfacet.h"
@@ -8,6 +9,7 @@
 #include <mutex>
 #include "oidn_denoise.h"
 #include "shader_compiler.h"
+#include "mnode_load.h"
 #include "textures.h"
 #include "volumes.h"
 
@@ -305,6 +307,7 @@ GpuMaterial toGpu(const Material& m, TextureManager& textures, ShaderCompiler& g
         }
     } tex{textures, graphs};
     GpuMaterial g = {};
+    g.networkBump = g.networkOpacity = g.networkDisplace = 0xff;
     g.baseColor = clampColor(m.baseColor);
     g.baseWeight = clampf(m.baseWeight, 0, 1);
     g.diffuseRoughness = clampf(m.diffuseRoughness, -1, 1);
@@ -991,7 +994,19 @@ struct Renderer::Impl
     int device = 0;
     cudaStream_t stream = nullptr;
     OptixDeviceContext context = nullptr;
-    OptixModule module = nullptr;
+    OptixModule module = nullptr, mnodeModule = nullptr;
+    OptixProgramGroup mnodeGroup = nullptr;
+    // SBT slots 0 and 1 are the graph and VM. Identical programs share a
+    // callable, but each reads its own live numbers and pictures.
+    std::vector<std::string> specialKeys;
+    std::vector<OptixModule> specialModules;
+    std::vector<OptixProgramGroup> specialGroups;
+    void selectCallable(MNodeInstance& network) const
+    {
+        const auto it = std::find(specialKeys.begin(), specialKeys.end(), network.instructions());
+        network.setCallable(it == specialKeys.end() ? 1u : 2u + unsigned(it - specialKeys.begin()));
+    }
+    std::vector<std::unique_ptr<MNodeInstance>> networks;
     OptixModule sphereModule = nullptr;
     OptixModule curveModule = nullptr; // built-in round Catmull-Rom curves (hair)
     OptixProgramGroup hitCurvesGroup = nullptr, hitCurvesGraphsGroup = nullptr;
@@ -1036,7 +1051,7 @@ struct Renderer::Impl
     // Some material needs shading only the full programs have (rough diffuse, Ashikhmin-Shirley...).
     bool anyFullShading = false;
     std::vector<std::string> customAovNames; // the scene's custom passes (AovCustom0 + i)
-    bool fullPrograms() const { return anyHair || anyFullShading || photonMap || volumes.count() > 0; }
+    bool fullPrograms() const { return anyHair || anyFullShading || photonMap || volumes.count() > 0 || clipActive; }
     OptixProgramGroup hairGroup = nullptr, aovHairGroup = nullptr;
     DeviceBuffer hairRecord, aovHairRecord;
     // Photon caustics: per uploaded light, its photons per frame and their intensity; the world sphere around
@@ -1051,6 +1066,10 @@ struct Renderer::Impl
     uint32_t photonsStored = 0;
     bool buildPhotonMap(LaunchParams& lp, const RenderSettings& settings);
     DeviceBuffer displaceRecord, instanceFlags, instanceMatteAlpha;
+    // Render-time Clip Geo (LaunchParams::clipInfo / clipTable / clipTrees); receivers run any-hit programs.
+    DeviceBuffer clipInfo, clipTable, clipTrees, clipReceiverTrees;
+    std::vector<uint8_t> clipReceiverInst;
+    bool clipActive = false;
     OptixStackSizes stackSizes = {}, stackSizesGraphs = {};
     bool graphStack = false;
 
@@ -1112,8 +1131,11 @@ struct Renderer::Impl
             if (inst.sbtOffset >= hostHitRecords.size())
                 continue;
             const uint32_t mat = hostHitRecords[inst.sbtOffset].data.materialId;
-            const unsigned int flags = mat < materialSolid.size() && materialSolid[mat] ? OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT
-                                                                                       : OPTIX_INSTANCE_FLAG_NONE;
+            // (Clip Geo receivers: their any-hit program leaves out what the cutters cut away.)
+            const bool clipped = inst.instanceId < clipReceiverInst.size() && clipReceiverInst[inst.instanceId];
+            const unsigned int flags = mat < materialSolid.size() && materialSolid[mat] && !clipped
+                                           ? OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT
+                                           : OPTIX_INSTANCE_FLAG_NONE;
             changed = changed || inst.flags != flags;
             inst.flags = flags;
         }
@@ -1427,11 +1449,11 @@ Renderer::Renderer(const std::string& programDir, int cudaDevice) : impl_(std::m
     BV_OPTIX(optixInit());
     OptixDeviceContextOptions options = {};
     options.logCallbackFunction = &optixLog;
-    options.logCallbackLevel = 3; // fatal, errors, warnings
+    options.logCallbackLevel = std::getenv("BV_OPTIX_STATS") ? 4 : 3; // fatal, errors, warnings
     BV_OPTIX(optixDeviceContextCreate(nullptr, &options, &impl_->context));
 
     impl_->programDir = programDir;
-    impl_->createPipeline(programDir);
+    // Link the pipeline once the scene has supplied its material programs.
 
     const std::vector<float> ggx = buildGgxAlbedoTable();
     const std::vector<float> sheen = buildSheenAlbedoTable();
@@ -1451,6 +1473,7 @@ Renderer::~Renderer()
     // and only then close OptiX and the stream.
     if (m.stream)
         cudaStreamSynchronize(m.stream);
+    m.networks.clear();
     m.textures.releaseAll();
     if (m.denoiser)
         optixDenoiserDestroy(m.denoiser);
@@ -1512,7 +1535,7 @@ void Renderer::Impl::destroyPipeline()
 {
     if (pipeline)
         optixPipelineDestroy(pipeline);
-    for (OptixProgramGroup* g : {&raygenGroup, &resolveGroup, &aovRaygenGroup, &graphGroup, &hitTrianglesGraphsGroup,
+    for (OptixProgramGroup* g : {&raygenGroup, &resolveGroup, &aovRaygenGroup, &graphGroup, &mnodeGroup, &hitTrianglesGraphsGroup,
                                  &hitSpheresGraphsGroup, &displaceGroup, &missRadianceGroup, &missShadowGroup,
                                  &hitTrianglesGroup, &hitSpheresGroup, &beckGroup, &aovBeckGroup, &guidesGroup,
                                  &guidesBeckGroup, &nestedGroup, &aovNestedGroup, &hitCurvesGroup, &hitCurvesGraphsGroup,
@@ -1524,7 +1547,13 @@ void Renderer::Impl::destroyPipeline()
             *g = nullptr;
         }
     pipeline = nullptr;
-    for (OptixModule* compiled : {&module, &sphereModule, &curveModule})
+    for (auto group : specialGroups)
+        if (group) optixProgramGroupDestroy(group);
+    specialGroups.clear();
+    for (auto compiled : specialModules)
+        if (compiled) optixModuleDestroy(compiled);
+    specialModules.clear();
+    for (OptixModule* compiled : {&module, &mnodeModule, &sphereModule, &curveModule})
     {
         if (*compiled)
             optixModuleDestroy(*compiled);
@@ -1562,6 +1591,10 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     size_t logSize = sizeof(log);
     BV_OPTIX(optixModuleCreate(context, &moduleOptions, &pipelineOptions, ir.data(), ir.size(), log, &logSize, &module));
 
+    const auto mn = readFile(programDir + "/mnode.optixir");
+    logSize = sizeof(log);
+    BV_OPTIX(optixModuleCreate(context, &moduleOptions, &pipelineOptions, mn.data(), mn.size(), log, &logSize, &mnodeModule));
+
     OptixBuiltinISOptions sphereOptions = {};
     sphereOptions.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
     sphereOptions.usesMotionBlur = motion ? 1 : 0;
@@ -1574,7 +1607,9 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     curveOptions.curveEndcapFlags = OPTIX_CURVE_ENDCAP_DEFAULT;
     BV_OPTIX(optixBuiltinISModuleGet(context, &moduleOptions, &pipelineOptions, &curveOptions, &curveModule));
 
-    OptixProgramGroupDesc desc[26] = {};
+    constexpr unsigned fixedGroups = 27;
+    const unsigned kGroups = fixedGroups + unsigned(specialKeys.size());
+    std::vector<OptixProgramGroupDesc> desc(kGroups);
     desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
     desc[0].raygen.module = module;
     desc[0].raygen.entryFunctionName = "__raygen__render";
@@ -1661,11 +1696,26 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     desc[25] = desc[18];
     desc[25].hitgroup.entryFunctionNameCH = "__closesthit__curvesStores";
 
-    constexpr unsigned kGroups = 26;
-    OptixProgramGroup groups[kGroups] = {};
+    desc[26].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
+    desc[26].callables.moduleDC = mnodeModule;
+    desc[26].callables.entryFunctionNameDC = "__direct_callable__mnode";
+    specialModules.resize(specialKeys.size());
+    specialGroups.resize(specialKeys.size());
+    for (size_t i = 0; i < specialKeys.size(); ++i)
+    {
+        const auto ptx = compileMNode(specialKeys[i]);
+        logSize = sizeof(log);
+        BV_OPTIX(optixModuleCreate(context, &moduleOptions, &pipelineOptions, ptx.data(), ptx.size(),
+                                   log, &logSize, &specialModules[i]));
+        auto& entry = desc[fixedGroups + i];
+        entry.kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
+        entry.callables.moduleDC = specialModules[i];
+        entry.callables.entryFunctionNameDC = "__direct_callable__special";
+    }
+    std::vector<OptixProgramGroup> groups(kGroups);
     OptixProgramGroupOptions groupOptions = {};
     logSize = sizeof(log);
-    BV_OPTIX(optixProgramGroupCreate(context, desc, kGroups, &groupOptions, log, &logSize, groups));
+    BV_OPTIX(optixProgramGroupCreate(context, desc.data(), kGroups, &groupOptions, log, &logSize, groups.data()));
     raygenGroup = groups[0];
     missRadianceGroup = groups[1];
     missShadowGroup = groups[2];
@@ -1674,6 +1724,8 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     resolveGroup = groups[5];
     aovRaygenGroup = groups[6];
     graphGroup = groups[7];
+    mnodeGroup = groups[26];
+    std::copy(groups.begin() + fixedGroups, groups.end(), specialGroups.begin());
     hitTrianglesGraphsGroup = groups[8];
     hitSpheresGraphsGroup = groups[9];
     displaceGroup = groups[10];
@@ -1698,13 +1750,19 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     // shader nodes that need rays (ambient occlusion, curvature).
     linkOptions.maxTraceDepth = 2;
     logSize = sizeof(log);
-    BV_OPTIX(optixPipelineCreate(context, &pipelineOptions, &linkOptions, groups, kGroups, log, &logSize, &pipeline));
+    BV_OPTIX(optixPipelineCreate(context, &pipelineOptions, &linkOptions, groups.data(), kGroups, log, &logSize, &pipeline));
 
     // Stack sizes: without and with the node-graph programs (the graph closest hits trace a second
     // level and need far more stack; sizing every render for them cost ~4%).
     for (unsigned i = 0; i < kGroups; ++i)
     {
-        const bool graphs = groups[i] == graphGroup || groups[i] == hitTrianglesGraphsGroup ||
+        if (std::getenv("BV_OPTIX_STATS") && (i == 8 || i == 9 || i >= 26))
+        {
+            OptixStackSizes stack{};
+            BV_OPTIX(optixProgramGroupGetStackSize(groups[i], &stack, pipeline));
+            std::fprintf(stderr, "OptiX group %u cssCH=%u dssDC=%u\n", i, stack.cssCH, stack.dssDC);
+        }
+        const bool graphs = i >= fixedGroups || groups[i] == mnodeGroup || groups[i] == graphGroup || groups[i] == hitTrianglesGraphsGroup ||
                             groups[i] == hitSpheresGraphsGroup || groups[i] == displaceGroup ||
                             groups[i] == hitCurvesGraphsGroup || groups[i] == hitTrianglesStoresGroup ||
                             groups[i] == hitSpheresStoresGroup || groups[i] == hitCurvesStoresGroup;
@@ -1767,9 +1825,12 @@ void Renderer::Impl::createPipeline(const std::string& programDir, bool motion)
     BV_OPTIX(optixSbtRecordPackHeader(displaceGroup, &dr));
     displaceRecord.upload(&dr, 1);
 
-    SbtRecord<EmptyData> dc = {};
-    BV_OPTIX(optixSbtRecordPackHeader(graphGroup, &dc));
-    callableRecords.upload(&dc, 1);
+    std::vector<SbtRecord<EmptyData>> dc(2 + specialGroups.size());
+    BV_OPTIX(optixSbtRecordPackHeader(graphGroup, &dc[0]));
+    BV_OPTIX(optixSbtRecordPackHeader(mnodeGroup, &dc[1]));
+    for (size_t i = 0; i < specialGroups.size(); ++i)
+        BV_OPTIX(optixSbtRecordPackHeader(specialGroups[i], &dc[i + 2]));
+    callableRecords.upload(dc.data(), dc.size());
 
     SbtRecord<EmptyData> ms[2] = {};
     BV_OPTIX(optixSbtRecordPackHeader(missRadianceGroup, &ms[0]));
@@ -1837,19 +1898,6 @@ void Renderer::setScene(const Scene& scene)
     if (scene.instances.empty() && scene.volumes.empty())
         throw std::runtime_error("The scene has nothing in it to render.");
 
-    if (!m.pipeline || scene.motionBlur != m.pipelineMotion)
-    {
-        m.destroyPipeline();
-        try
-        {
-            m.createPipeline(m.programDir, scene.motionBlur);
-        }
-        catch (...)
-        {
-            m.destroyPipeline();
-            throw;
-        }
-    }
     m.motionBlur = scene.motionBlur;
     m.motionKeySpan = scene.motionKeySpan > 0.0f ? scene.motionKeySpan : 1.0f;
     m.geometryData.clear();
@@ -1874,6 +1922,33 @@ void Renderer::setScene(const Scene& scene)
     };
     auto tStage = std::chrono::steady_clock::now();
     m.uploadMaterials(scene);
+    std::vector<std::string> keys;
+    for (const auto& network : m.networks)
+    {
+        if (!network) continue;
+        auto key = network->instructions();
+        if (!key.empty() && std::find(keys.begin(), keys.end(), key) == keys.end())
+            keys.push_back(std::move(key));
+    }
+    if (!m.pipeline || scene.motionBlur != m.pipelineMotion || keys != m.specialKeys)
+    {
+        m.destroyPipeline();
+        m.specialKeys = std::move(keys);
+        try
+        {
+            m.createPipeline(m.programDir, scene.motionBlur);
+        }
+        catch (const std::exception& e)
+        {
+            m.destroyPipeline();
+            if (m.specialKeys.empty()) throw;
+            std::fprintf(stderr, "MNode specialization failed, using VM: %s\n", e.what());
+            m.specialKeys.clear();
+            m.createPipeline(m.programDir, scene.motionBlur);
+        }
+        for (auto& network : m.networks)
+            if (network) m.selectCallable(*network);
+    }
     const uint32_t materialCount = m.materialCount;
     {
         // Room the textures must leave for the rest of the scene: ~200 bytes a triangle for geometry and its
@@ -1911,8 +1986,10 @@ void Renderer::setScene(const Scene& scene)
         if (sourceMesh.indices.empty() || sourceMesh.indices.size() % 3 != 0)
             throw std::runtime_error("A mesh has no triangles or a broken index list.");
         meshPtrs[i] = &sourceMesh;
-        if (sourceMesh.displace && sourceMesh.materialId < materialCount && !sourceMesh.normals.empty() &&
-            (scene.materials[sourceMesh.materialId].displacement.connected()))
+        if (sourceMesh.displace && sourceMesh.materialId < scene.materials.size() && !sourceMesh.normals.empty() &&
+            (scene.materials[sourceMesh.materialId].displacement.connected() ||
+             (!scene.materials[sourceMesh.materialId].mnodeFile.empty() && m.networks[sourceMesh.materialId] &&
+              (m.networks[sourceMesh.materialId]->parts() & (1u << mnode::Sculpt)))))
         {
             const auto t = std::chrono::steady_clock::now();
             displacedMeshes[i] = m.displaceMesh(sourceMesh);
@@ -2346,6 +2423,13 @@ void Renderer::setScene(const Scene& scene)
         inst.traversableHandle = motionHandles[i] ? motionHandles[i] : gasHandles[src.geometry];
         instances.push_back(inst);
     }
+    m.clipReceiverInst.assign(scene.instances.size(), 0);
+    m.clipActive = false;
+    for (size_t i = 0; i < scene.instances.size(); ++i)
+    {
+        m.clipReceiverInst[i] = scene.instances[i].clipCutBy != 0 || scene.instances[i].clipCutter != 0;
+        m.clipActive = m.clipActive || scene.instances[i].clipCutBy != 0;
+    }
     m.applySolidFlags(instances);
     m.instanceBuffer.upload(instances.data(), instances.size());
     m.instancesHost = instances;
@@ -2395,6 +2479,57 @@ void Renderer::setScene(const Scene& scene)
             m.instanceMatteAlpha.upload(alpha.data(), alpha.size());
         }
     }
+    // Render-time Clip Geo.
+    m.clipInfo.release();
+    m.clipTable.release();
+    m.clipTrees.release();
+    m.clipReceiverTrees.release();
+    if (m.clipActive && !scene.clipTable.empty() && !scene.clipTrees.empty())
+    {
+        // Each receiver's shape as rendered (subdivided, displaced: meshPtrs), in world space, as one tree per
+        // receiver bit after the cutters' trees: what "is this cut face inside its receiver?" is tested against.
+        std::vector<float> table = scene.clipTable;
+        std::vector<uint2> receiverTrees(32, make_uint2(0, 0));
+        for (uint32_t bit = 0; bit < 32; ++bit)
+        {
+            std::vector<bvtree::DistanceTriangle> tris;
+            for (const Instance& in : scene.instances)
+            {
+                if (in.clipReceiver != (1u << bit) || in.geometry >= meshPtrs.size() || !meshPtrs[in.geometry])
+                    continue;
+                const Mesh& mesh = *meshPtrs[in.geometry];
+                const Transform& t = in.transform;
+                auto world = [&](uint32_t v) {
+                    const Vec3& q = mesh.positions[v];
+                    return std::array<float, 3>{t[0] * q.x + t[1] * q.y + t[2] * q.z + t[3],
+                                                t[4] * q.x + t[5] * q.y + t[6] * q.z + t[7],
+                                                t[8] * q.x + t[9] * q.y + t[10] * q.z + t[11]};
+                };
+                for (size_t k = 0; k + 2 < mesh.indices.size(); k += 3)
+                    tris.push_back({{world(mesh.indices[k]), world(mesh.indices[k + 1]), world(mesh.indices[k + 2])}, bit});
+            }
+            if (tris.empty())
+                continue;
+            const size_t start = table.size();
+            bvtree::packDistanceTree(tris.begin(), tris.end(), table, start);
+            receiverTrees[bit] = make_uint2(uint32_t(start), uint32_t(table.size() - start));
+        }
+        std::vector<uint4> info(scene.instances.size());
+        for (size_t i = 0; i < scene.instances.size(); ++i)
+        {
+            const Instance& in = scene.instances[i];
+            info[i] = make_uint4(in.clipReceiver, in.clipCutBy, in.clipCaps, in.clipCutter);
+        }
+        std::vector<uint2> trees;
+        for (const auto& t : scene.clipTrees)
+            trees.push_back(make_uint2(t[0], t[1]));
+        m.clipInfo.upload(info.data(), info.size());
+        m.clipTable.upload(table.data(), table.size());
+        m.clipReceiverTrees.upload(receiverTrees.data(), receiverTrees.size());
+        m.clipTrees.upload(trees.data(), trees.size());
+    }
+    else
+        m.clipActive = false;
     m.casterSphere = causticCasterSphere(scene);
     m.cameraMotion = scene.cameraMotion;
     m.cameraStart = scene.cameraStart;
@@ -2458,8 +2593,163 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
     std::vector<GpuMaterial> materials;
     CompiledShaders compiled;
     ShaderCompiler graphs(scene.shaderNodes, textures, scene.textureFolder, compiled, warnings);
+    networks.resize(scene.materials.size());
     for (const Material& mat : scene.materials)
-        materials.push_back(toGpu(mat, textures, graphs, scene.textureFolder, compiled.ops));
+    {
+        auto& instance = networks[materials.size()];
+        auto& g = materials.emplace_back(toGpu(mat, textures, graphs, scene.textureFolder, compiled.ops));
+        // Which network, and where each of its channels goes. bvrender --mnode: the whole surface in fixed places.
+        // Maya's bvMNode: each material input wired to one of the node's outputs.
+        static_assert(mnode::Channels == 11, "GpuMaterial::networkSlots has one entry per mnode channel");
+        std::string file;
+        const std::vector<std::string>* settings = nullptr;
+        uint16_t slots[mnode::Channels] = {};
+        uint8_t bump = 0xff, opacity = 0xff, displace = 0xff;
+        float displaceLow = -1.0f, displaceHigh = 1.0f; // --mnode: (2h - 1) x scale
+        if (!mat.mnodeFile.empty())
+        {
+            file = mat.mnodeFile;
+            settings = &mat.mnodeSettings;
+            // Same order as MaterialInput in pathtracer.cu.
+            constexpr int fixed[mnode::Channels] = {0, 1, 3, -1, 13, 12, -1, 7, 8, -1, -1};
+            for (unsigned k = 0; k < mnode::Channels; ++k)
+                if (fixed[k] >= 0)
+                    slots[k] = uint16_t(1u << fixed[k]);
+            bump = mnode::Height;
+            opacity = mnode::Opacity;
+            displace = mnode::Sculpt;
+        }
+        else
+        {
+            // In MaterialInput order (the thin-film slot carries the SSS radius map: not from a network).
+            const TextureRef* inputs[] = {&mat.baseColorTexture, &mat.metalnessTexture, &mat.specularColorTexture,
+                                          &mat.specularRoughnessTexture, &mat.specularAnisotropyTexture,
+                                          &mat.thinFilmThicknessTexture, &mat.transmissionColorTexture,
+                                          &mat.subsurfaceWeightTexture, &mat.subsurfaceColorTexture,
+                                          &mat.sheenColorTexture, &mat.coatWeightTexture, &mat.coatRoughnessTexture,
+                                          &mat.emissionColorTexture, &mat.opacityTexture, &mat.normalMap, &mat.bumpMap,
+                                          &mat.displacement};
+            int source = -1;
+            auto take = [&](const TextureRef& ref) {
+                if (ref.mnode < 0 || size_t(ref.mnode) >= scene.mnodes.size() || ref.mnodeChannel >= mnode::Channels)
+                    return false;
+                if (source >= 0 && source != ref.mnode)
+                {
+                    warnings.push_back("Material '" + mat.name + "': inputs come from two MNode files; only '" +
+                                       scene.mnodes[source].file + "' is used.");
+                    return false;
+                }
+                source = ref.mnode;
+                return true;
+            };
+            for (unsigned slot = 0; slot < sizeof(inputs) / sizeof(inputs[0]); ++slot)
+            {
+                const TextureRef& ref = *inputs[slot];
+                if (!take(ref))
+                    continue;
+                const uint8_t k = uint8_t(ref.mnodeChannel);
+                if (slot == 14)
+                    warnings.push_back("Material '" + mat.name + "': an MNode output as a normal map isn't read; plug "
+                                       "its Height into a Bump node instead.");
+                else if (slot == 15)
+                    bump = k;
+                else if (slot == 16)
+                    displace = k;
+                else
+                {
+                    slots[k] |= uint16_t(1u << slot);
+                    if (slot == 13)
+                        opacity = k;
+                }
+            }
+            if (source >= 0)
+            {
+                file = scene.mnodes[source].file;
+                settings = &scene.mnodes[source].settings; // (a displacement node's ranges apply as for a texture)
+            }
+        }
+        if (file.empty())
+        {
+            instance.reset();
+            continue;
+        }
+        if (!instance || !instance->current(file))
+        {
+            try
+            {
+                instance = std::make_unique<MNodeInstance>(file);
+            }
+            catch (const std::exception& e)
+            {
+                if (!mat.mnodeFile.empty())
+                    throw; // (bvrender --mnode: the file is the whole point)
+                warnings.push_back("PROBLEM: material '" + mat.name + "': can't read '" + file + "': " + e.what() + ".");
+                instance.reset();
+                continue;
+            }
+        }
+        try
+        {
+            instance->apply(*settings);
+        }
+        catch (const std::exception& e)
+        {
+            // (A wrong setting leaves the file's own values; the render goes on.)
+            warnings.push_back("Material '" + mat.name + "', '" + file + "': " + e.what() + ".");
+            instance->apply({});
+        }
+        selectCallable(*instance);
+        const uint32_t has = instance->parts();
+        g.network = instance->device();
+        // Only channels the file has: a missing one leaves the input as it was.
+        for (unsigned k = 0; k < mnode::Channels; ++k)
+        {
+            if (!(has & (1u << k)))
+            {
+                if (mat.mnodeFile.empty() && (slots[k] || bump == k || displace == k))
+                    warnings.push_back("Material '" + mat.name + "': '" + file + "' has no " + mnode::names[k] +
+                                       " channel; that input keeps its own value.");
+                slots[k] = 0;
+                continue;
+            }
+            g.networkSlots[k] = slots[k];
+            g.networkInputs |= slots[k];
+            if (slots[k])
+                g.networkParts |= 1u << k;
+        }
+        auto keep = [&](uint8_t k) { return k < mnode::Channels && (has & (1u << k)) ? k : uint8_t(0xff); };
+        g.networkBump = keep(bump);
+        g.networkOpacity = keep(opacity);
+        g.networkDisplace = keep(displace);
+        g.networkSurface = uint16_t(g.networkParts);
+        if (g.networkBump != 0xff)
+        {
+            g.networkParts |= 1u << g.networkBump;
+            g.networkSurface |= uint16_t(1u << g.networkBump);
+        }
+        if (g.networkDisplace != 0xff)
+        {
+            g.networkParts |= 1u << g.networkDisplace;
+            if (!mat.mnodeFile.empty())
+            {
+                g.displacementOldMin = 0.0f;
+                g.displacementOldMax = 1.0f;
+                g.displacementNewMin = displaceLow;
+                g.displacementNewMax = displaceHigh;
+            }
+        }
+        if (!g.networkParts)
+        {
+            g.network = nullptr;
+            continue;
+        }
+        // Glow wired from the network: on even if the material's emission weight was left at 0.
+        if (((g.networkInputs >> 12) & 1u) && g.emissionWeight <= 0.0f)
+            g.emissionWeight = 1;
+        if (!mat.mnodeFile.empty() && g.networkDisplace != 0xff)
+            std::fprintf(stderr, "MNode Sculpt: displacement on enabled meshes, scale %g cm, midlevel 0.5\n",
+                         g.displacementScale);
+    }
     if (materials.empty())
         materials.push_back(toGpu(Material{}, textures, graphs, scene.textureFolder, compiled.ops));
     // Mesh lights: their objects' materials become the light's surface (only emission).
@@ -2521,6 +2811,9 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
             est = est * (1.0f - x.metalness) + x.metalness * base;
             est = est * (1.0f - x.transmissionWeight) + x.transmissionWeight * 0.8f;
             est += 0.08f * x.specularWeight + 0.05f * x.coatWeight + (x.emissionWeight > 0.0f ? 1.0f : 0.0f);
+            // Mostly see-through (an Add Shader's see-through part): what shows through counts as fairly bright.
+            if (!x.opacityTexture.connected())
+                est = est * x.opacity + (1.0f - x.opacity) * 0.8f;
             if (x.subsurfaceWeightTexture.connected() || x.metalnessTexture.connected())
                 est = std::max(est, 0.5f);
             return std::sqrt(std::clamp(est, 0.04f, 1.0f));
@@ -2553,6 +2846,13 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
             g.blendPick[g.blendCount] = pickOf(scene.materials[layer]);
             g.blendMaterial[g.blendCount++] = int32_t(layer);
         }
+        if (mat.blendShadowOpacity >= 0.0f) // an Add Shader: shadows see the sum's see-through parts
+        {
+            g.opacity = std::clamp(mat.blendShadowOpacity, 0.0f, 1.0f);
+            g.opacityTex = GpuTexRef{};
+            g.opacityTex.texture = -1;
+            g.opacityTex.program = -1;
+        }
         materials[i] = g;
     }
     materialBuffer.upload(materials.data(), materials.size());
@@ -2563,11 +2863,13 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
         compiled.table.push_back(0.0f);
     materialSolid.assign(materials.size(), false);
     for (size_t i = 0; i < materials.size(); ++i)
-        materialSolid[i] = materials[i].opacity >= 1.0f && materials[i].opacityTex.texture < 0 &&
+        materialSolid[i] = materials[i].networkOpacity == 0xff &&
+                           materials[i].opacity >= 1.0f && materials[i].opacityTex.texture < 0 &&
                            materials[i].opacityTex.program < 0 && !(materials[i].transmissionWeight > 0.0f);
     {
         auto cutout = [](const GpuMaterial& g) {
-            return g.opacity < 1.0f || g.opacityTex.texture >= 0 || g.opacityTex.program >= 0;
+            return g.networkOpacity != 0xff || g.opacity < 1.0f ||
+                   g.opacityTex.texture >= 0 || g.opacityTex.program >= 0;
         };
         bool any = false, inBlender = false;
         for (const GpuMaterial& g : materials)
@@ -2590,12 +2892,21 @@ void Renderer::Impl::uploadMaterials(const Scene& scene)
     for (size_t i = 0; i < scene.materials.size() && i < materials.size(); ++i)
         materialVectorDisplacement[i] = scene.materials[i].displacementVector;
     for (size_t i = 0; i < materials.size(); ++i)
-        materialGraphs[i] = materials[i].graphInputs || materials[i].normalMapTex.program >= 0 ||
+        materialGraphs[i] = materials[i].network || materials[i].graphInputs || materials[i].normalMapTex.program >= 0 ||
                             materials[i].bumpMapTex.program >= 0 || materials[i].blendCount > 0 ||
                             materials[i].aovStoreCount > 0; // (custom passes are written by the graph hit program)
+    // The "Stores" closest hits also run Michelangelo networks (mnode): that code inside the ordinary graph programs
+    // made every node-graph render 6% slower (measured), so only materials with a network (or a blender with one
+    // among its layers) use them.
     materialStores.assign(materials.size(), false);
     for (size_t i = 0; i < materials.size(); ++i)
-        materialStores[i] = materials[i].aovStoreCount > 0;
+    {
+        bool network = materials[i].network != nullptr;
+        for (uint32_t k = 0; k < materials[i].blendCount; ++k)
+            network = network || (size_t(materials[i].blendMaterial[k]) < materials.size() &&
+                                  materials[materials[i].blendMaterial[k]].network != nullptr);
+        materialStores[i] = materials[i].aovStoreCount > 0 || network;
+    }
     graphsTrace = false;
     for (const GpuShaderOp& op : compiled.ops)
         graphsTrace = graphsTrace || op.op == OpOcclusion || op.op == OpCurvature || op.op == OpRoundCorners || op.op == OpFauxVolume;
@@ -3401,6 +3712,10 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
     lp.instanceMotion = m.instanceMotion.size() ? m.instanceMotion.as<float4>() : nullptr;
     lp.instanceFlags = m.instanceFlags.size() ? m.instanceFlags.as<uint32_t>() : nullptr;
     lp.instanceMatteAlpha = m.instanceMatteAlpha.size() ? m.instanceMatteAlpha.as<float>() : nullptr;
+    lp.clipInfo = m.clipActive ? m.clipInfo.as<uint4>() : nullptr;
+    lp.clipTable = m.clipActive ? m.clipTable.as<float>() : nullptr;
+    lp.clipTrees = m.clipActive ? m.clipTrees.as<uint2>() : nullptr;
+    lp.clipReceiverTrees = m.clipActive ? m.clipReceiverTrees.as<uint2>() : nullptr;
     lp.aoBright = toF3(settings.aoBright);
     lp.aoDark = toF3(settings.aoDark);
     lp.aoSpread = settings.aoSpread;
@@ -3530,6 +3845,25 @@ RenderResult Renderer::render(const RenderSettings& settings, const std::functio
 
     const auto start = std::chrono::steady_clock::now();
     const uint32_t perLaunch = settings.samplesPerLaunch ? settings.samplesPerLaunch : 1;
+    DeviceBuffer networkSamples;
+    // Subpixel reuse is approximate. Keep it opt-in and reserve at least
+    // half of free device memory for the rest of the frame.
+    if (const char* grid = std::getenv("BV_MNODE_CACHE"); grid && !m.networks.empty() &&
+        !lp.motionBlur && !lp.camera.lensRadius && !std::getenv("BV_MNODE_FILTER"))
+    {
+        const unsigned side = std::clamp(std::atoi(grid), 0, 16);
+        const size_t bytes = size_t(pixels) * side * side * sizeof(NetworkSample);
+        size_t available, total;
+        BV_CUDA(cudaMemGetInfo(&available, &total));
+        if (side && settings.samples > side * side && bytes <= available / 2)
+        {
+            networkSamples.alloc(bytes);
+            BV_CUDA(cudaMemset(networkSamples.as<void>(), 0, bytes));
+            lp.networkSamples = networkSamples.as<NetworkSample>();
+            lp.networkGrid = side;
+            lp.networkOneTap = std::getenv("BV_MNODE_ONE_TAP") != nullptr;
+        }
+    }
     m.denoiseEngine = settings.denoiseEngine;
     m.oidnQuality = settings.oidnQuality;
     m.nlm.lumaStrength = settings.nlmLumaStrength;
@@ -3888,7 +4222,7 @@ OptixShaderBindingTable Renderer::Impl::sbt(Raygen raygen) const
     t.hitgroupRecordCount = hitRecordCount;
     t.callablesRecordBase = callableRecords.d();
     t.callablesRecordStrideInBytes = sizeof(SbtRecord<EmptyData>);
-    t.callablesRecordCount = 1;
+    t.callablesRecordCount = 2 + unsigned(specialGroups.size());
     return t;
 }
 

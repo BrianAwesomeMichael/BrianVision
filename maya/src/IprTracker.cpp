@@ -1,3 +1,5 @@
+#include <vector>
+#include <unordered_set>
 #include "IprTracker.h"
 
 #include <string_view>
@@ -146,6 +148,18 @@ void onDirty(MObject& node, MPlug& plug, void* data)
     (void)node;
 }
 
+// A value being set (Attribute Editor, setAttr, a slider). Needed besides the dirty callback: Maya reports a plug
+// going dirty only once until something reads the node's output again, and nothing reads a utility node's output
+// while it only feeds a render, so the second and later edits of a node went unnoticed (found 2026-12-17: Round
+// Corners' radius / Min Edge Angle changed live did nothing after the first change).
+void onAttributeSet(MNodeMessage::AttributeMessage message, MPlug& plug, MPlug&, void* data)
+{
+    if (!(message & MNodeMessage::kAttributeSet))
+        return;
+    MObject node = plug.node();
+    onDirty(node, plug, data);
+}
+
 void onNodeAdded(MObject& node, void*)
 {
     const MString type = MFnDependencyNode(node).typeName();
@@ -266,21 +280,31 @@ void watchAll()
     {
         MObject sg = sgs.thisNode();
         classify(sg, Geometry);
-        MStatus s;
-        MItDependencyGraph up(sg, MFn::kInvalid, MItDependencyGraph::kUpstream, MItDependencyGraph::kDepthFirst,
-                              MItDependencyGraph::kNodeLevel, &s);
-        if (!s)
-            continue;
-        for (up.next(); !up.isDone(); up.next()) // skip the shading group itself
+        // Every node feeding it, through ANY connected input. (Not MItDependencyGraph: it only follows inputs
+        // a node declares as affecting its outputs, and a material's bump input doesn't affect its outColor, so
+        // Round Corners, bump maps, normal maps and bump blenders were never watched: their live edits were
+        // only noticed by chance. Found 2026-12-17.)
+        std::vector<MObject> stack{sg};
+        std::unordered_set<unsigned> seen{MObjectHandle(sg).hashCode()};
+        while (!stack.empty())
         {
-            MObject n = up.currentItem();
-            if (n.hasFn(MFn::kDagNode) || n.hasFn(MFn::kTime))
+            const MObject at = stack.back();
+            stack.pop_back();
+            MPlugArray plugs;
+            MFnDependencyNode(at).getConnections(plugs);
+            for (unsigned k = 0; k < plugs.length(); ++k)
             {
-                up.prune();
-                continue;
+                const MPlug source = plugs[k].source();
+                if (source.isNull())
+                    continue;
+                MObject n = source.node();
+                if (n.hasFn(MFn::kDagNode) || n.hasFn(MFn::kTime) || !seen.insert(MObjectHandle(n).hashCode()).second)
+                    continue;
+                // (A volume shader's settings live with its grids on the GPU: read again in full.)
+                const MString type = MFnDependencyNode(n).typeName();
+                classify(n, (type == "RedshiftVolume" || type == "bvVolume") ? Geometry : Shading);
+                stack.push_back(n);
             }
-            // (A volume shader's settings live with its grids on the GPU: read again in full.)
-            classify(n, (MFnDependencyNode(n).typeName() == "RedshiftVolume" || MFnDependencyNode(n).typeName() == "bvVolume") ? Geometry : Shading);
         }
     }
 
@@ -353,6 +377,9 @@ void watchAll()
         const MCallbackId id = MNodeMessage::addNodeDirtyPlugCallback(n, onDirty, categoryData(found->second), &s);
         if (s)
             g_nodeCallbacks.append(id);
+        const MCallbackId setId = MNodeMessage::addAttributeChangedCallback(n, onAttributeSet, categoryData(found->second), &s);
+        if (s)
+            g_nodeCallbacks.append(setId);
     }
 }
 

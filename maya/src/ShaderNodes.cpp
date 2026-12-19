@@ -10,7 +10,10 @@
 
 #include <maya/MDataBlock.h>
 #include <maya/MDataHandle.h>
+#include <maya/MFloatArray.h>
 #include <maya/MFloatVector.h>
+#include <maya/MFnDependencyNode.h>
+#include <maya/MIntArray.h>
 #include <maya/MFnNumericAttribute.h>
 #include <maya/MPxNode.h>
 #include <maya/MTypeId.h>
@@ -32,6 +35,12 @@ const AttrDef kDistance[] = {
     {"colorFar", "Far Color", K::Color, 1, 1, 1},
     {"useGradient", "Use Gradient", K::Bool, 0},
     {"gradient", "Gradient", K::ColorRamp},
+    // Falloff: how much there is (1 solid .. 0 empty) from Distance Near (left) to Distance Far (right).
+    {"falloff", "Falloff", K::Curve, 1, 0},
+    {"breakupMode", "Noise Breakup", K::Enum, 0, 0, 0, 0, 1, "None:Falloff Only:All"},
+    {"breakupNoise", "Breakup Noise", K::Color, 0.5f, 0.5f, 0.5f},
+    {"breakupAmount", "Breakup Amount", K::Float, 1, 0, 0, 0, 1},
+    {"breakupSoftness", "Breakup Softness", K::Float, 0.1f, 0, 0, 0, 1},
 };
 
 const AttrDef kClipGeo[] = {
@@ -39,6 +48,9 @@ const AttrDef kClipGeo[] = {
     {"receivers", "Receivers", K::Message},
     {"cutters", "Cutters", K::Message},
     {"edgeRadius", "Edge Radius (cm)", K::Float, 0.1f, 0, 0, 0, 5},
+    {"minEdgeAngle", "Min Edge Angle", K::Float, 0.0f, 0, 0, 0, 120},
+    {"capMaterial", "Cut Faces", K::Enum, 0, 0, 0, 0, 2, "Cutter's Material:Receiver's Material:None (Open Hole)"},
+    {"clipMode", "Clip Mode", K::Enum, 0, 0, 0, 0, 1, "Render Time:Cut the Mesh"},
 };
 
 // --- attribute tables (Redshift's names and defaults) ----------------------------------------
@@ -67,29 +79,6 @@ const AttrDef kFresnel[] = {
     {"fresnel_type", "Fresnel Type", K::Enum, 0, 0, 0, 0, 1, "Dielectric:Conductor"},
     {"extinction_coeff", "Extinction Coefficient", K::Float, 0.0f, 0, 0, 0, 10},
     {"correct_intensity", "Correct Intensity", K::Bool, 1},
-};
-
-const AttrDef kNoise[] = {
-    {"color1", "Color 1", K::Color, 0, 0, 0},
-    {"color2", "Color 2", K::Color, 1, 1, 1},
-    {"color_invert", "Invert Colors", K::Bool, 0},
-    {"range_min", "Range Min", K::Float, 0.0f, 0, 0, 0, 1},
-    {"range_max", "Range Max", K::Float, 1.0f, 0, 0, 0, 1},
-    {"range_bias", "Range Bias", K::Float, 0.5f, 0, 0, 0, 1},
-    {"noise_type", "Noise Type", K::Enum, 2, 0, 0, 0, 1, "Cell:Fractal=2:Turbulence"},
-    {"noise_complexity", "Complexity", K::Int, 3, 0, 0, 1, 10},
-    {"noise_gain", "Gain", K::Float, 2.0f, 0, 0, 1, 4},
-    {"noise_scale", "Scale", K::Float, 2.0f, 0, 0, 0, 10},
-    {"distort", "Distort", K::Float, 0.0f, 0, 0, 0, 2},
-    {"distort_scale", "Distort Scale", K::Float, 0.0f, 0, 0, 0, 10},
-    {"time_source", "Time Source", K::Enum, 0, 0, 0, 0, 1, "None:Constant:User"},
-    {"time_constant", "Time Constant", K::Float, 1.0f, 0, 0, 0, 10},
-    {"time", "Time", K::Float, 0.0f, 0, 0, 0, 100},
-    {"coord_source", "Coordinates", K::Enum, 0, 0, 0, 0, 1, "Object Position:Vertex Attribute"},
-    {"vertexSet", "Vertex Set", K::String},
-    {"coord_scale_global", "Scale (Global)", K::Float, 10.0f, 0, 0, 0.01f, 100},
-    {"coord_scale", "Scale", K::Vector, 4, 4, 4},
-    {"coord_offset", "Offset", K::Vector, 0, 0, 0},
 };
 
 const AttrDef kColorCorrection[] = {
@@ -206,6 +195,7 @@ const AttrDef kTriPlanar[] = {
     {"offset", "Offset", K::Vector, 0, 0, 0},
     {"rotation", "Rotation", K::Vector, 0, 0, 0},
     {"projSpaceType", "Projection Space", K::Enum, 1, 0, 0, 0, 1, "World:Object:Reference"},
+    {"placementMatrix", "Placement Matrix", K::Matrix}, // a bvPlacement (or place3dTexture) worldInverseMatrix
 };
 
 
@@ -214,6 +204,14 @@ const AttrDef kRoundCorners[] = {
     {"radius", "Radius", K::Float, 0.5f, 0, 0, 0, 5},
     {"numSamples", "Num Samples", K::Int, 6, 0, 0, 1, 64},
     {"sameObjectOnly", "Same Object Only", K::Bool, 0},
+    {"minEdgeAngle", "Min Edge Angle", K::Float, 0.0f, 0, 0, 0, 120}, // (BrianVision's own; 0 = Redshift)
+};
+
+// BrianVision's own: a Michelangelo node network (.mnode file). Each output is one of its channels; plug them into a
+// material's inputs (Height through a Bump or Displacement node). The network runs on the GPU as it is.
+const AttrDef kMNode[] = {
+    {"file", "MNode File", K::Filename},
+    {"settings", "Settings", K::String},
 };
 
 // BrianVision's own: a fake glowing volume inside the object (plug into a material's emission colour).
@@ -229,6 +227,188 @@ const AttrDef kFauxVolume[] = {
     {"noiseSeed", "Noise Seed", K::Int, 0, 0, 0, 0, 1000},
     {"maxDistance", "Max Distance", K::Float, 100.0f, 0, 0, 0, 1000},
     {"sameObjectOnly", "Ignore Other Objects Inside", K::Bool, 1},
+    {"inside", "Inside", K::Enum, 1, 0, 0, 0, 1, "Up to the First Way Out:Solid (Fill Hollows)"},
+    {"blurInside", "Blur Inside", K::Float, 0.0f, 0, 0, 0, 1},
+};
+
+// BrianVision's own procedurals (core/device/procedural.h). Noise Lab: the user's After Effects NoiseLab kinds plus
+// escape-time fractals.
+const AttrDef kNoiseLab[] = {
+    {"color1", "Color 1", K::Color, 0, 0, 0},
+    {"color2", "Color 2", K::Color, 1, 1, 1},
+    {"invert", "Invert", K::Bool, 0},
+    {"labType", "Type", K::Enum, 0, 0, 0, 0, 24,
+     "Perlin:Simplex:Value:Blocky:Cells (F1):Cells (F2):Crackle:Voronoi:Waves:Marble:Wood:Mandelbrot=20:Julia:Burning Ship:Tricorn:Multibrot"},
+    {"fractal", "Fractal", K::Enum, 2, 0, 0, 1, 5, "Basic=1:FBM:Turbulence:Ridged:Hybrid"},
+    {"octaves", "Octaves", K::Float, 6, 0, 0, 1, 12},
+    {"lacunarity", "Lacunarity", K::Float, 2, 0, 0, 1, 4},
+    {"gain", "Gain", K::Float, 0.5f, 0, 0, 0, 1},
+    {"octaveTurn", "Octave Turn (deg)", K::Float, 0, 0, 0, 0, 90},
+    {"jitter", "Cell Jitter", K::Float, 1, 0, 0, 0, 1},
+    {"metric", "Cell Distance", K::Enum, 1, 0, 0, 1, 3, "Euclidean=1:Manhattan:Chebyshev"},
+    {"warp", "Warp", K::Float, 0, 0, 0, 0, 2},
+    {"warpScale", "Warp Size", K::Float, 1, 0, 0, 0.1f, 4},
+    {"shape", "Shape", K::Enum, 1, 0, 0, 1, 4, "None=1:Bands:Sine:Steps"},
+    {"bands", "Bands", K::Float, 4, 0, 0, 1, 20},
+    {"contrast", "Contrast", K::Float, 1, 0, 0, 0, 4},
+    {"brightness", "Brightness", K::Float, 0, 0, 0, -1, 1},
+    {"seed", "Seed", K::Int, 0, 0, 0, 0, 1000},
+    {"evolution", "Evolution", K::Float, 0, 0, 0, 0, 10},
+    {"iterations", "Iterations", K::Int, 100, 0, 0, 10, 1000},
+    {"zoom", "Zoom", K::Float, 1, 0, 0, 0.1f, 100},
+    {"centerX", "Centre X", K::Float, -0.5f, 0, 0, -2, 2},
+    {"centerY", "Centre Y", K::Float, 0, 0, 0, -2, 2},
+    {"juliaX", "Julia X", K::Float, -0.8f, 0, 0, -2, 2},
+    {"juliaY", "Julia Y", K::Float, 0.156f, 0, 0, -2, 2},
+    {"power", "Power", K::Float, 3, 0, 0, 2, 8},
+    {"insideValue", "Inside Value", K::Float, 0, 0, 0, 0, 1},
+    {"growth", "Growth", K::Float, 1, 0, 0, 0, 1},
+    {"fractalSize", "Fractal Size (cm)", K::Float, 20, 0, 0, 0.1f, 200},
+    {"coordSource", "Coordinates", K::Enum, 1, 0, 0, 0, 2, "UV:Object:World"},
+    {"size", "Size (cm)", K::Float, 1.0f, 0, 0, 0.01f, 20},
+    {"uvRepeat", "UV Repeat", K::Float, 4.0f, 0, 0, 0.1f, 50},
+    {"coordScale", "Scale", K::Float3, 1, 1, 1},
+    {"coordOffset", "Offset", K::Float3, 0, 0, 0},
+    {"coordRotation", "Rotation", K::Float3, 0, 0, 0},
+};
+
+// Michelangelo's anatomy patterns (its NodeKindsShared.h, imported by tools/import_michelangelo_kinds.py).
+const AttrDef kTissue[] = {
+    {"color1", "Color 1", K::Color, 0, 0, 0},
+    {"color2", "Color 2", K::Color, 1, 1, 1},
+    {"invert", "Invert", K::Bool, 0},
+    {"tissueType", "Type", K::Enum, 0, 0, 0, 0, 8, "Muscle:Muscle Ends:Tendon:Fat:Fascia:Vessels:Bone:Suture:Fibres"},
+    {"angle", "Angle (deg)", K::Float, 0, 0, 0, 0, 360},
+    {"tilt", "Tilt (deg)", K::Float, 0, 0, 0, -90, 90},
+    {"seed", "Seed", K::Int, 1, 0, 0, 0, 1000},
+    {"muscleBundle", "Bundle Size", K::Float, 0.4f, 0, 0, 0.01f, 2},
+    {"muscleLong", "Bundle Length", K::Float, 20, 0, 0, 1, 60},
+    {"muscleFibres", "Fibres", K::Float, 0.7f, 0, 0, 0, 1},
+    {"muscleGap", "Gap", K::Float, 0.04f, 0, 0, 0, 0.3f},
+    {"muscleTwist", "Twist", K::Float, 0, 0, 0, -1, 1},
+    {"muscleGives", "Gives", K::Enum, 0, 0, 0, 0, 4, "Height:Each Bundle:Between Bundles:Fibre Lines:Cut Ends"},
+    {"endsBundles", "Bundles", K::Color, 0, 0, 0},
+    {"endsMiddle", "Middle", K::Float, 0, 0, 0, -5, 5},
+    {"endsLength", "Length", K::Float, 3, 0, 0, 0.1f, 10},
+    {"endsRagged", "Ragged", K::Float, 0.6f, 0, 0, 0, 1},
+    {"endsFinger", "Fingers", K::Float, 0.3f, 0, 0, 0, 1},
+    {"endsSoft", "Softness", K::Float, 0.1f, 0, 0, 0, 1},
+    {"endsWhich", "Which", K::Enum, 0, 0, 0, 0, 2, "Both Ends:Top End:Bottom End"},
+    {"tendonSize", "Fibre Size", K::Float, 0.06f, 0, 0, 0.005f, 0.5f},
+    {"tendonCrimp", "Crimp", K::Float, 0.5f, 0, 0, 0, 1},
+    {"tendonCrimpLength", "Crimp Length", K::Float, 0.08f, 0, 0, 0.01f, 0.5f},
+    {"tendonStreaks", "Streaks", K::Float, 0.5f, 0, 0, 0, 1},
+    {"tendonRandom", "Random", K::Float, 0.3f, 0, 0, 0, 1},
+    {"tendonGives", "Gives", K::Enum, 0, 0, 0, 0, 2, "Height:Streaks:Crimp Bands"},
+    {"fatSize", "Lobule Size", K::Float, 0.18f, 0, 0, 0.01f, 1},
+    {"fatCoverage", "Coverage", K::Float, 0.5f, 0, 0, 0, 1},
+    {"fatCluster", "Cluster Size", K::Float, 1.5f, 0, 0, 0.1f, 5},
+    {"fatSoft", "Softness", K::Float, 0.45f, 0, 0, 0, 1},
+    {"fatRandomSize", "Random Size", K::Float, 0.5f, 0, 0, 0, 1},
+    {"fatSquash", "Squash", K::Float, 0, 0, 0, -1, 1},
+    {"fatGives", "Gives", K::Enum, 0, 0, 0, 0, 2, "Height:Where the Fat Is:Each Lobule"},
+    {"fasciaSize", "Size", K::Float, 0.3f, 0, 0, 0.01f, 2},
+    {"fasciaLong", "Stretch", K::Float, 6, 0, 0, 1, 20},
+    {"fasciaAmount", "Amount", K::Float, 0.5f, 0, 0, 0, 1},
+    {"fasciaDetail", "Detail", K::Int, 3, 0, 0, 1, 6},
+    {"fasciaSharp", "Sharpness", K::Float, 0.5f, 0, 0, 0, 1},
+    {"vesselSize", "Size", K::Float, 1.5f, 0, 0, 0.1f, 10},
+    {"vesselThickness", "Thickness", K::Float, 0.3f, 0, 0, 0.01f, 1},
+    {"vesselBranches", "Branch Levels", K::Int, 3, 0, 0, 1, 5},
+    {"vesselWander", "Wander", K::Float, 0.6f, 0, 0, 0, 1},
+    {"vesselAmount", "Amount", K::Float, 0.7f, 0, 0, 0, 1},
+    {"vesselTaper", "Taper", K::Float, 0.5f, 0, 0, 0, 1},
+    {"vesselTrunkWidth", "Trunk Width", K::Float, 1, 0, 0, 0.1f, 3},
+    {"vesselBranchWidth", "Branch Width", K::Float, 1, 0, 0, 0.1f, 3},
+    {"vesselBranchLength", "Branch Length", K::Float, 1, 0, 0, 0.1f, 3},
+    {"vesselGives", "Gives", K::Enum, 0, 0, 0, 0, 2, "Vessels:Thickness:Height"},
+    {"boneKind", "Kind", K::Enum, 0, 0, 0, 0, 5, "Spongy:Pores:Grain:Bumps:Joint Surface:Strands"},
+    {"boneSize", "Size", K::Float, 0.25f, 0, 0, 0.01f, 2},
+    {"bonePorous", "Porous", K::Float, 0.6f, 0, 0, 0, 1},
+    {"boneStretch", "Stretch", K::Float, 1, 0, 0, 0.2f, 5},
+    {"boneGives", "Gives", K::Enum, 0, 0, 0, 0, 1, "Height:Holes"},
+    {"sutureWidth", "Width", K::Float, 0.04f, 0, 0, 0.005f, 0.3f},
+    {"sutureWiggle", "Wiggle", K::Float, 1.6f, 0, 0, 0, 4},
+    {"sutureSize", "Wiggle Size", K::Float, 0.3f, 0, 0, 0.01f, 2},
+    {"sutureDetail", "Detail", K::Float, 0.6f, 0, 0, 0, 1},
+    {"sutureOffset", "Offset", K::Float, 0, 0, 0, -5, 5},
+    {"sutureGives", "Gives", K::Enum, 0, 0, 0, 0, 2, "Groove:Line:Side"},
+    {"fibreThickness", "Thickness", K::Float, 0.08f, 0, 0, 0.005f, 0.5f},
+    {"fibreLength", "Length", K::Float, 30, 0, 0, 1, 100},
+    {"fibreWave", "Wave", K::Float, 0.4f, 0, 0, 0, 1},
+    {"coordSource", "Coordinates", K::Enum, 1, 0, 0, 0, 2, "UV:Object:World"},
+    {"size", "Size (cm)", K::Float, 1.0f, 0, 0, 0.01f, 20},
+    {"uvRepeat", "UV Repeat", K::Float, 10.0f, 0, 0, 0.1f, 50},
+    {"coordScale", "Scale", K::Float3, 1, 1, 1},
+    {"coordOffset", "Offset", K::Float3, 0, 0, 0},
+    {"coordRotation", "Rotation", K::Float3, 0, 0, 0},
+};
+
+// Michelangelo's surface patterns (fabric, scales, stripes, tiles...).
+const AttrDef kSurfacePattern[] = {
+    {"color1", "Color 1", K::Color, 0, 0, 0},
+    {"color2", "Color 2", K::Color, 1, 1, 1},
+    {"invert", "Invert", K::Bool, 0},
+    {"patternType", "Type", K::Enum, 0, 0, 0, 0, 7, "Weave:Knit:Scales:Stripes:Tiles:Shape:Scratches:Swirl"},
+    {"turn", "Turn (deg)", K::Float, 0, 0, 0, 0, 360},
+    {"seed", "Seed", K::Int, 0, 0, 0, 0, 1000},
+    {"weaveKind", "Weave", K::Enum, 0, 0, 0, 0, 4, "Plain:Twill:Herringbone:Basket:Satin"},
+    {"weaveSize", "Thread Size", K::Float, 0.1f, 0, 0, 0.005f, 1},
+    {"weaveThread", "Thread Width", K::Float, 0.85f, 0, 0, 0.1f, 1},
+    {"weaveRound", "Roundness", K::Float, 1, 0, 0, 0, 1},
+    {"weaveStrands", "Strands", K::Float, 0.3f, 0, 0, 0, 1},
+    {"weaveBands", "Bands", K::Int, 4, 0, 0, 1, 16},
+    {"weaveGives", "Gives", K::Enum, 0, 0, 0, 0, 3, "Height:Warp or Weft:Each Thread:Bands"},
+    {"knitStitch", "Stitch", K::Enum, 0, 0, 0, 0, 2, "Stocking:Rib:Purl"},
+    {"knitSize", "Stitch Size", K::Float, 0.2f, 0, 0, 0.01f, 2},
+    {"knitTall", "Tall", K::Float, 0.8f, 0, 0, 0.2f, 2},
+    {"knitYarn", "Yarn Width", K::Float, 0.7f, 0, 0, 0.1f, 1},
+    {"knitRib", "Rib", K::Int, 2, 0, 0, 1, 8},
+    {"knitTwist", "Twist", K::Float, 0.5f, 0, 0, 0, 1},
+    {"knitIrregular", "Irregular", K::Float, 0.3f, 0, 0, 0, 1},
+    {"scaleShape", "Scale Shape", K::Enum, 0, 0, 0, 0, 3, "Round:Pointed:Shield:Square"},
+    {"scaleSize", "Size", K::Float, 0.5f, 0, 0, 0.01f, 5},
+    {"scaleLong", "Length", K::Float, 1.2f, 0, 0, 0.3f, 3},
+    {"scaleOverlap", "Overlap", K::Float, 0.5f, 0, 0, 0, 1},
+    {"scaleBevel", "Bevel", K::Float, 0.4f, 0, 0, 0, 1},
+    {"scaleRandom", "Random", K::Float, 0.3f, 0, 0, 0, 1},
+    {"scaleGives", "Gives", K::Enum, 0, 0, 0, 0, 5, "Height:Each Scale:Root to Tip:Around the Fan:From the Edge:From the Base"},
+    {"stripeShape", "Stripes", K::Enum, 0, 0, 0, 0, 5, "Lines:Rings:Rays:Spiral:Zigzag:Waves"},
+    {"stripeSize", "Size", K::Float, 0.3f, 0, 0, 0.01f, 5},
+    {"stripeCount", "Count", K::Int, 12, 0, 0, 1, 64},
+    {"stripeProfile", "Profile", K::Enum, 0, 0, 0, 0, 3, "Soft:Round:Saw:Hard"},
+    {"stripeWidth", "Width", K::Float, 1, 0, 0, 0, 2},
+    {"stripeBend", "Bend", K::Float, 1, 0, 0, 0, 4},
+    {"stripeRandom", "Random", K::Float, 0, 0, 0, 0, 1},
+    {"stripeAlong", "Along", K::Color, 0, 0, 0},
+    {"tileShape", "Tiles", K::Enum, 2, 0, 0, 0, 5, "Squares:Circles:Hexagons:Triangles:Bricks:Diamonds"},
+    {"tileSize", "Size", K::Float, 1, 0, 0, 0.01f, 10},
+    {"tileFill", "Fill", K::Float, 0.85f, 0, 0, 0, 1},
+    {"tileBevel", "Bevel", K::Float, 0.3f, 0, 0, 0, 1},
+    {"tileRandom", "Random", K::Float, 0, 0, 0, 0, 1},
+    {"tileShiftRows", "Shift Rows", K::Float, 0, 0, 0, 0, 1},
+    {"shapeKind", "Shape", K::Enum, 0, 0, 0, 0, 4, "Disc:Ring:Square:Polygon:Star"},
+    {"shapeSize", "Size", K::Float, 1, 0, 0, 0.01f, 5},
+    {"shapeStretch", "Stretch", K::Float, 1, 0, 0, 0.1f, 5},
+    {"shapeSoft", "Softness", K::Float, 0.1f, 0, 0, 0, 1},
+    {"shapeSides", "Sides", K::Int, 5, 0, 0, 3, 16},
+    {"shapeInner", "Inner", K::Float, 0.4f, 0, 0, 0, 1},
+    {"scratchLength", "Length", K::Float, 2.5f, 0, 0, 0.1f, 10},
+    {"scratchWidth", "Width", K::Float, 0.012f, 0, 0, 0.001f, 0.1f},
+    {"scratchCount", "Count", K::Int, 3, 0, 0, 1, 20},
+    {"scratchSpread", "Spread (deg)", K::Float, 20, 0, 0, 0, 180},
+    {"scratchCrossed", "Crossed", K::Bool, 0},
+    {"swirlSize", "Size", K::Float, 1.2f, 0, 0, 0.1f, 10},
+    {"swirlRings", "Rings", K::Float, 60, 0, 0, 1, 200},
+    {"swirlCover", "Cover", K::Float, 1, 0, 0, 0, 1},
+    {"swirlOneSpin", "One Direction", K::Bool, 0},
+    {"swirlArcs", "Arcs", K::Float, 0.4f, 0, 0, 0, 1},
+    {"coordSource", "Coordinates", K::Enum, 0, 0, 0, 0, 2, "UV:Object:World"},
+    {"size", "Size (cm)", K::Float, 1.0f, 0, 0, 0.01f, 20},
+    {"uvRepeat", "UV Repeat", K::Float, 10.0f, 0, 0, 0.1f, 50},
+    {"coordScale", "Scale", K::Float3, 1, 1, 1},
+    {"coordOffset", "Offset", K::Float3, 0, 0, 0},
+    {"coordRotation", "Rotation", K::Float3, 0, 0, 0},
 };
 
 const AttrDef kNormalMap[] = {
@@ -245,6 +425,22 @@ const AttrDef kNormalMap[] = {
     {"wrapV", "Wrap V", K::Bool, 1},
     {"min_uv", "Min UV", K::Float2, 0, 0},
     {"max_uv", "Max UV", K::Float2, 1, 1},
+};
+
+// Redshift's Bump Map (same names and defaults, read from Redshift 2027.0.4): plugged into a material's Bump Input.
+const AttrDef kBumpMap[] = {
+    {"inuse", "Enabled", K::Bool, 1},
+    {"inputType", "Input Map Type", K::Enum, 0, 0, 0, 0, 2, "Height Field:Tangent-Space Normal:Object-Space Normal"},
+    {"input", "Input", K::Color, 0, 0, 0},
+    {"scale", "Height Scale", K::Float, 0.01f, 0, 0, -2, 2},
+    {"factorInObjScale", "Affected By Object Scale", K::Bool, 1},
+    {"oldrange_min", "Old Range Min", K::Float, 0.0f, 0, 0, -2, 2},
+    {"oldrange_max", "Old Range Max", K::Float, 1.0f, 0, 0, -2, 2},
+    {"newrange_min", "New Range Min", K::Float, 0.0f, 0, 0, -2, 2},
+    {"newrange_max", "New Range Max", K::Float, 1.0f, 0, 0, -2, 2},
+    {"unbiasedNormalMap", "Unbiased Normals", K::Bool, 0},
+    {"flipY", "Flip Normal Y", K::Bool, 0},
+    {"legacyNormalMap", "Legacy Normal Map Technique", K::Bool, 0},
 };
 
 const AttrDef kBumpBlender[] = {
@@ -308,6 +504,18 @@ const AttrDef kMatCap[] = {
     {"scalingU", "Scaling U", K::Float, 1.0f, 0, 0, 0, 2},
     {"scalingV", "Scaling V", K::Float, 1.0f, 0, 0, 0, 2},
     {"rotation", "Rotation", K::Float, 0.0f, 0, 0, -180, 180},
+};
+
+// Add Shader (Cycles'): two materials added, plus how much of what is behind shows through on top.
+const AttrDef kAddShader[] = {
+    {"shader1", "Shader 1", K::Color, 0, 0, 0},
+    {"shader2", "Shader 2", K::Color, 0, 0, 0},
+    {"seeThrough", "See-Through", K::Float, 1.0f, 0, 0, 0, 1},
+};
+
+// Particle Info: no settings; its outputs are read per particle at render time.
+const AttrDef kParticleInfo[] = {
+    {"lifetimeFallback", "Lifetime When Missing", K::Float, 0.0f, 0, 0, 0, 10},
 };
 
 const AttrDef kState[] = {
@@ -422,6 +630,9 @@ const AttrDef kDisplacement[] = {
     {"oldrange_max", "Old Range Max", K::Float, 1.0f, 0, 0, 0, 1},
     {"newrange_min", "New Range Min", K::Float, 0.0f, 0, 0, -1, 1},
     {"newrange_max", "New Range Max", K::Float, 1.0f, 0, 0, -1, 1},
+    // BrianVision's own: the map value that doesn't move the surface (grey 0.5 = darker goes in, lighter comes out).
+    {"bv_center_enable", "Use Center", K::Bool, 0.0f},
+    {"bv_center", "Center (No Move)", K::Float, 0.5f, 0, 0, 0, 1},
 };
 
 // Store Color / Scalar / Integer To AOV: a material passed through (beauty_input) and up to 8 values written to
@@ -497,36 +708,37 @@ struct NodeType
     const char* classification;
     const AttrDef* attrs;
     size_t count;
-    Output outputs[6];
+    Output outputs[12];
     int outputCount;
 };
 
 #define BV_TEXTURE "rendernode/brianvision/texture:texture/other:swatch/bvSwatch"
 #define BV_UTILITY "rendernode/brianvision/utility:utility/general:swatch/bvSwatch"
-#define BV_MATERIAL "rendernode/brianvision/shader/surface:shader/surface:swatch/bvSwatch"
+#define BV_VIEW ":drawdb/shader/texture/2d/bvTextureView"
+#define BV_MATERIAL "rendernode/brianvision/shader/surface:shader/surface:drawdb/shader/surface/bvMaterialView:swatch/bvSwatch"
 #define BV_N(a) a, sizeof(a) / sizeof(a[0])
 
 std::vector<AttrDef> g_colorLayer;
 
 NodeType g_types[] = {
-    {"bvAmbientOcclusion", 0x001434E6, BV_TEXTURE, BV_N(kAmbientOcclusion), {{"outColor", true}, {"outAlpha", false}}, 2},
-    {"bvFresnel", 0x001434E7, BV_UTILITY, BV_N(kFresnel), {{"outColor", true}, {"outAlpha", false}}, 2},
-    {"bvNoise", 0x001434E8, BV_TEXTURE, BV_N(kNoise), {{"outColor", true}, {"outAlpha", false}}, 2},
-    {"bvColorCorrection", 0x001434E9, BV_UTILITY, BV_N(kColorCorrection), {{"outColor", true}, {"outAlpha", false}}, 2},
-    {"bvColorLayer", 0x001434EA, BV_TEXTURE, nullptr, 0, {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvAmbientOcclusion", 0x001434E6, BV_TEXTURE BV_VIEW, BV_N(kAmbientOcclusion), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvFresnel", 0x001434E7, BV_UTILITY BV_VIEW, BV_N(kFresnel), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvColorCorrection", 0x001434E9, BV_UTILITY BV_VIEW, BV_N(kColorCorrection), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvColorLayer", 0x001434EA, BV_TEXTURE BV_VIEW, nullptr, 0, {{"outColor", true}, {"outAlpha", false}}, 2},
     {"bvUserDataColor", 0x001434EB, BV_UTILITY, BV_N(kUserDataColor), {{"out", true}, {"", false}}, 1},
     {"bvUserDataScalar", 0x001434EC, BV_UTILITY, BV_N(kUserDataScalar), {{"out", false}, {"", false}}, 1},
-    {"bvVertexColor", 0x001434ED, BV_UTILITY, BV_N(kVertexColor), {{"outColor", true}, {"outAlpha", false}}, 2},
-    {"bvJitter", 0x001434EE, BV_UTILITY, BV_N(kJitter), {{"outColor", true}, {"outFloat", false}}, 2},
+    {"bvVertexColor", 0x001434ED, BV_UTILITY BV_VIEW, BV_N(kVertexColor), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvJitter", 0x001434EE, BV_UTILITY BV_VIEW, BV_N(kJitter), {{"outColor", true}, {"outFloat", false}}, 2},
     {"bvCurvature", 0x001434EF, BV_TEXTURE, BV_N(kCurvature), {{"out", false}, {"", false}}, 1},
-    {"bvTriPlanar", 0x001434F0, BV_TEXTURE, BV_N(kTriPlanar), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvTriPlanar", 0x001434F0, BV_TEXTURE BV_VIEW, BV_N(kTriPlanar), {{"outColor", true}, {"outAlpha", false}}, 2},
     {"bvNormalMap", 0x001434F1, BV_UTILITY, BV_N(kNormalMap), {{"outDisplacementVector", true}}, 1},
     {"bvBumpBlender", 0x001434F2, BV_UTILITY, BV_N(kBumpBlender), {{"outColor", true}}, 1},
-    {"bvAttributeLookup", 0x001434F3, BV_UTILITY, BV_N(kAttributeLookup), {{"outColor", true}, {"outScalar", false}}, 2},
-    {"bvCameraMap", 0x001434F4, BV_TEXTURE, BV_N(kCameraMap), {{"outColor", true}}, 1},
-    {"bvRaySwitch", 0x001434F5, BV_UTILITY, BV_N(kRaySwitch), {{"outColor", true}}, 1},
+    {"bvBumpMap", 0x0014351E, BV_UTILITY, BV_N(kBumpMap), {{"out", true}}, 1},
+    {"bvAttributeLookup", 0x001434F3, BV_UTILITY BV_VIEW, BV_N(kAttributeLookup), {{"outColor", true}, {"outScalar", false}}, 2},
+    {"bvCameraMap", 0x001434F4, BV_TEXTURE BV_VIEW, BV_N(kCameraMap), {{"outColor", true}}, 1},
+    {"bvRaySwitch", 0x001434F5, BV_UTILITY BV_VIEW, BV_N(kRaySwitch), {{"outColor", true}}, 1},
     {"bvIORToMetalTints", 0x001434F6, BV_UTILITY, BV_N(kIORToMetalTints), {{"facing", true}, {"edgeTint", true}}, 2},
-    {"bvMatCap", 0x001434F7, BV_UTILITY, BV_N(kMatCap), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvMatCap", 0x001434F7, BV_UTILITY BV_VIEW, BV_N(kMatCap), {{"outColor", true}, {"outAlpha", false}}, 2},
     {"bvState", 0x001434F8, BV_UTILITY, BV_N(kState),
      {{"outNormal", true}, {"outUVCoord", true}, {"outRayPosition", true}, {"outRayDirection", true}, {"outRayLength", false},
       {"outFacingRatio", false}},
@@ -537,7 +749,7 @@ NodeType g_types[] = {
     {"bvDisplacement", 0x001434FD, BV_UTILITY ":shader/displacement", BV_N(kDisplacement), {{"out", true}}, 1},
     {"bvRoundCorners", 0x001434FE, BV_UTILITY, BV_N(kRoundCorners), {{"out", true}}, 1},
     {"bvHairMaterial", 0x001434FF, BV_MATERIAL, BV_N(kHairMaterial), {{"outColor", true}}, 1},
-    {"bvFauxVolume", 0x00143505, BV_TEXTURE, BV_N(kFauxVolume), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvFauxVolume", 0x00143505, BV_TEXTURE BV_VIEW, BV_N(kFauxVolume), {{"outColor", true}, {"outAlpha", false}}, 2},
     {"bvVolume", 0x00143501, "rendernode/brianvision/shader/volume:shader/volume", BV_N(kVolume), {{"outColor", true}}, 1},
     // Twins of Redshift nodes (attribute tables made from Redshift: tools/make_redshift_twin_tables.py)
     {"bvSkin", 0x00143507, BV_MATERIAL, BV_N(bvtwins::kSkin), {{"outColor", true}}, 1},
@@ -549,11 +761,26 @@ NodeType g_types[] = {
     {"bvStoreColorToAOV", 0x0014350D, BV_MATERIAL, nullptr, 0, {{"outColor", true}}, 1},
     {"bvStoreScalarToAOV", 0x0014350E, BV_MATERIAL, nullptr, 0, {{"outColor", true}}, 1},
     {"bvStoreIntegerToAOV", 0x0014350F, BV_MATERIAL, nullptr, 0, {{"outColor", true}}, 1},
-    {"bvUVProjection", 0x00143510, BV_TEXTURE, BV_N(bvtwins::kUVProjection), {{"outColor", true}, {"outAlpha", false}}, 2},
-    {"bvFlakes", 0x00143511, BV_TEXTURE, BV_N(bvtwins::kFlakes), {{"outColor", true}}, 1},
+    {"bvUVProjection", 0x00143510, BV_TEXTURE BV_VIEW, BV_N(bvtwins::kUVProjection), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvFlakes", 0x00143511, BV_TEXTURE BV_VIEW, BV_N(bvtwins::kFlakes), {{"outColor", true}}, 1},
     {"bvShaderSwitch", 0x00143512, BV_MATERIAL, BV_N(bvtwins::kShaderSwitch), {{"outColor", true}}, 1},
-    {"bvDistance", 0x00143513, BV_TEXTURE, BV_N(kDistance), {{"outColor", true}, {"outDistance", false}}, 2},
+    {"bvDistance", 0x00143513, BV_TEXTURE BV_VIEW, BV_N(kDistance), {{"outColor", true}, {"outDistance", false}, {"outAlpha", false}}, 3},
     {"bvClipGeo", 0x00143514, BV_UTILITY, BV_N(kClipGeo), {}, 0},
+    {"bvAddShader", 0x00143515, BV_MATERIAL, BV_N(kAddShader), {{"outColor", true}}, 1},
+    {"bvParticleInfo", 0x00143516, BV_UTILITY, BV_N(kParticleInfo),
+     {{"outIndex", false}, {"outRandom", false}, {"outAge", false}, {"outLifetime", false}, {"outAgeNormalized", false},
+      {"outSize", false}, {"outVelocity", true}, {"outSpeed", false}, {"outColor", true}, {"outOpacity", false},
+      {"outPosition", true}},
+     11},
+    {"bvNoise", 0x00143517, BV_TEXTURE BV_VIEW, BV_N(bvtwins::kMaxonNoise), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvNoiseLab", 0x00143518, BV_TEXTURE BV_VIEW, BV_N(kNoiseLab), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvTissue", 0x00143519, BV_TEXTURE BV_VIEW, BV_N(kTissue), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvSurfacePattern", 0x0014351A, BV_TEXTURE BV_VIEW, BV_N(kSurfacePattern), {{"outColor", true}, {"outAlpha", false}}, 2},
+    {"bvMNode", 0x0014351D, BV_TEXTURE BV_VIEW, BV_N(kMNode),
+     {{"outColor", true}, {"outMetal", false}, {"outRoughness", false}, {"outAO", false}, {"outOpacity", false},
+      {"outEmission", true}, {"outHeight", false}, {"outSSS", false}, {"outSSSColor", true}, {"outMask", false},
+      {"outSculpt", false}},
+     11},
 };
 constexpr int kTypeCount = int(sizeof(g_types) / sizeof(g_types[0]));
 MString g_classifications[kTypeCount];
@@ -592,6 +819,36 @@ public:
                 attributeAffects(in, a);
         }
         return MS::kSuccess;
+    }
+
+    // A new node's value curves start as a straight line from x (left) to y (right). (A curve with no
+    // keys draws as nothing in the Attribute Editor.) Saved scenes overwrite these keys when they load.
+    void postConstructor() override
+    {
+        const NodeType& t = g_types[I];
+        for (size_t k = 0; k < t.count; ++k)
+        {
+            const AttrDef& d = t.attrs[k];
+            if (d.kind != AttrKind::Curve)
+                continue;
+            MStatus s;
+            const MObject attr = MFnDependencyNode(thisMObject()).attribute(d.name, &s);
+            if (!s)
+                continue;
+            MRampAttribute ramp(thisMObject(), attr, &s);
+            // (Maya gives a new curve one flat key at 0; anything more was set on purpose.)
+            if (!s || ramp.getNumEntries() > 1)
+                continue;
+            MFloatArray positions, values;
+            MIntArray interps;
+            positions.append(0.0f);
+            positions.append(1.0f);
+            values.append(d.x);
+            values.append(d.y);
+            interps.append(MRampAttribute::kLinear);
+            interps.append(MRampAttribute::kLinear);
+            ramp.setRamp(values, positions, interps);
+        }
     }
 
     // Maya's viewport and software renderer only: a flat colour (the node's first colour input,
@@ -635,12 +892,12 @@ private:
     }
     static MObject* outs()
     {
-        static MObject o[6];
+        static MObject o[12];
         return o;
     }
     static bool* outColour()
     {
-        static bool c[6] = {};
+        static bool c[12] = {};
         return c;
     }
 };

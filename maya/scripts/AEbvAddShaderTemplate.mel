@@ -1,0 +1,16 @@
+// Attribute Editor layout for bvAddShader (Cycles' Add Shader).
+
+global proc AEbvAddShaderTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Adds two materials together (not a mix: both at full strength), as Cycles' Add Shader. See-Through adds that much of what is behind on top. Glowing, see-through particles: plug an emission-only material into Shader 1 and set See-Through to 1. Plug a material's Out Color into each Shader. Shadows: what is see-through in the parts lets light through.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Add" -collapse false;
+        bvAEAdd("shader1 shader2 seeThrough");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

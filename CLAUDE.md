@@ -1921,7 +1921,7 @@ adds it to objects below, UDIM / texture maps, match Redshift's fur). Nothing co
 scratchpad scene1/ (s1_look.py, s1_bv.py render a scene headless, s1_fix.py), geofur/ (calibration scenes + measuring scripts).
 - **This PC's build was from 11-29** (sessions 15-18 were built on MAYA-08 only); the user's open Maya ran it. Rebuilt here.
   Maya loads C:/build/BrianVision/maya directly on this PC (no dev.env); restart Maya after a build (the .mll is renamed aside).
-- **Redshift renders here on the GPU**: Render.exe -r redshift with MAYA_MODULE_PATH=%LOCALAPPDATA%\FarmerJoe\maya\mods\2026 (else
+- **Redshift renders here on the GPU**: Render.exe -r redshift with MAYA_MODULE_PATH=%LOCALAPPDATA%\FarmerJoe\maya\mods\2026 (MAYA-08: C:\ProgramData\FarmerJoe\maya\mods\2026) (else
   "Cannot open renderer description file"). DWAA EXRs / IFFs: Arnold's oiiotool (C:\Program Files\Autodesk\Arnold\Maya2026\bin).
   Gotchas: Maya scenes already have cameras front/side/top: a new camera named so becomes front1 (use the name cmds.camera
   returns); Redshift draws curves as camera-facing strips (a hair pointing at the lens is invisible); a mayapy script named like a
@@ -1950,3 +1950,279 @@ scratchpad scene1/ (s1_look.py, s1_bv.py render a scene headless, s1_fix.py), ge
   (RedshiftPrincipledHair xgenHair, under |Scene) and bvFur on pSphere1 with the spec test maps (project sourceimages/bvFur).
   All three render in BV; shapes match Redshift; colours don't: Principled Hair ours red-brown vs Redshift olive-gold, classic Hair
   ours grey vs orange. Asked on 008 whether to queue matching. HQ is delegate-only (Codex / Gemini) until 2026-12-10 22:00.
+
+2026-12-14, session 20 (MAYA-08; user: pulled Codex's merges, rebuilt; questions on Clip Geo and bvDistance; feature asks). GUI not seen by
+the user. Scratch: scratchpad new_features_check.py (mayapy; all 10 checks pass). maya_clip_geo_test.py and maya_distance_test.py pass.
+- **Clip Geo cut faces now take the CUTTER's material** (bvClipGeo.capMaterial "Cut Faces Use": 0 Cutter's Material (default), 1
+  Receiver's Material, which was the only behaviour before). Nearest cutter's own per-face shading group (ClipGeometry.cpp
+  transferCutMaterials). Cut faces get their own material COPIES (slots appended to sgs from Result::capSlotStart), so they are
+  separate instances. Arnold aiClipGeo rules keep the receiver's material. Cut faces' UVs: what Maya's boolean carries, else planar.
+- **Edge Radius rounds only the cut edge** now (it rounded every hard edge of the receiver, shading only): OpRoundCorners mode i1 = 2,
+  f2..f4 = the cut object's instance range, cut-face pieces last; a hit is rounded only if a ray within the radius found a piece from
+  the other side of the cut (cut face vs original surface). Falls back to the old whole-object rounding when the pieces aren't in one
+  run (default material created later, instancer copies). Relies on instance index = OptiX instanceId (renderer.cpp).
+- **Edge Radius works with normal maps** (was skipped on any material with one): new op OpNormalTilt lays the material's tangent-space
+  map (strength, flip Y) over the rounded world normal along dpdu / dpdv. Height bumps were already kept. NOT solved: displacement
+  and subdivision on cut objects (cut meshes are read at subdivision level 0 and cut before displacement; the cut faces don't share
+  the receiver's displacement, so displacing would crack the rim). Shading-only rounding (silhouette stays sharp).
+- **bvDistance**: outAlpha (own graph node per output, f6 = 2); Falloff curve (new AttrKind::Curve, value 1 solid .. 0 empty across
+  Near .. Far; colours / gradient follow it; postConstructor replaces Maya's one flat default key with a 1 -> 0 line); Noise Breakup
+  (None / Falloff Only / All) + Breakup Noise (colour input, .x used) / Amount / Softness, on outAlpha only: Falloff Only erodes by
+  threshold (amount - n (1 - s)) / s (solid stays solid, empty stays empty); All also cuts holes where noise < amount / 2. Colours
+  are NOT broken up. Target sets made from the AE are bvDistanceSet#; demo scene renamed (bvDistance1, bvDistanceSet1).
+  Any material can use the node (no special receiving shader).
+- Particles: a material assigned straight to a Maya particle / nParticle shape renders (checked, no set needed); Alembic points take no
+  shading group, so they need the set's Particle Material. Object Settings AE: Particle Material / Curve Material moved to the top of
+  their sections; labels shortened (Default Radius (cm), Ring Thickness) because the AE cut them off. Maya smoke test 184 OK.
+- **Render-time Clip Geo** (user: "do the render-time clipping so displacement works", as an option, default on; then "make cut
+  faces cast shadows too and fix the light leak"). bvClipGeo.clipMode "Render Time" (default, also for scenes saved before) /
+  "Cut the Mesh" (Maya's boolean, as before; Arnold aiClipGeo rules stay mesh cut). Render time: receivers render whole
+  (subdivision, displacement, bump as usual); cutters are read last (finishClip) as ordinary objects (their own visibility
+  settings, their displacement off). Everything is decided in __anyhit__shadow for EVERY kind of ray (camera, bounce, shadow, AO,
+  node-graph, SSS probes, photons), behind one `if (params.clipInfo)` -> __noinline__ clipAnyHit: a receiver hit inside one of
+  its cutters is ignored; a cutter hit is kept only inside a receiver it cuts (the cut face) and not inside another cutter of that
+  receiver. "Inside" = odd count of a software ray (clipInside) against a stackless triangle tree (bv/distance_tree.h, moved from
+  maya/src): cutters' trees built by the translator from the mesh as rendered (smoothed too), receivers' trees built by the
+  renderer from the meshes AFTER displacement (meshPtrs in setScene; world space, one tree per receiver bit). LaunchParams
+  clipInfo (per instance: receiver bit, cutters cutting it / for a cutter the other cutters, receivers it caps, cutter index + 1),
+  clipTable, clipTrees, clipReceiverTrees. Receivers and cutters lose the solid flag; traceInto / traceClosest / traceBlocked turn
+  any-hit on when clipInfo is set. SSS: sameBody() lets a walk leave through its receiver's cut faces (and any cut face of that
+  receiver). Cut faces: the cutter's material or the receiver's (a cutter copy per receiver). Edge Radius: OpRoundCorners i1 = 3.
+  Max 32 cutters / receivers. Limits: cutters' motion blur ignored; a non-closed receiver warns; each cut-face hit walks the
+  receiver's whole tree (cost grows with receiver size; not measured on a big mesh).
+  Checks: scratchpad clip_rt_check.py 15 OK (hollow shows the cutter / receiver material, render time vs mesh cut 0.003 apart,
+  light reaches the floor through a hole, hole stays cut on a subdivided + displaced plate, displacement raises the top; two
+  pockets with a thin wall and a low light: render time = mesh cut, near-wall floor 0.035 vs 0.46 lit; control with the cut faces'
+  shadows off: 0.387 = the leak); clip_sss_check.py: SSS block with two pockets vs ONE modelled mesh (polyCBoolOp, one material):
+  1.000 / 0.999 / 1.000. ("Cut the Mesh" mode is not a fair SSS reference: its cut faces are separate pieces and a walk only
+  exits through its own piece, so it leaks / differs: 0.64-0.87 there.) tools/maya_clip_geo_test.py passes in render-time mode.
+  renders/clip-geo-render-time-vs-mesh-cut_2026-12-14.png, renders/clip-geo-cut-face-shadows_2026-12-14.png (render time / mesh
+  cut / control). Speed, back to back against the committed build, order alternated (5080 with ~10 GB held by other apps):
+  basic 7.53 / 7.56 s, materials 8.17 / 8.10, lights 10.44 / 10.14, cells 9.60 / 9.54 (base / new); pictures equal to 3e-4.
+  Lesson: the clip code written inline in __anyhit__shadow made materials 5% slower; one __noinline__ call behind
+  `if (params.clipInfo)` costs nothing. Maya smoke test 184 OK. GUI not seen by the user.
+- **Add Shader + Particle Info** (user: additive, a bit see-through glowing particle dots "pop"; Cycles-style nodes). IDs claimed
+  2026-12-14: bvAddShader 0x00143515, bvParticleInfo 0x00143516. Also recorded bvDistance 0x00143513 / bvClipGeo 0x00143514 in
+  NODE_IDS.csv: in code since the Codex merge (498d514) but still listed Free there.
+  * bvAddShader (Shader 1, Shader 2 = materials' outColor; See-Through 0..1 = that much of what is behind added on top): drawn as an
+    additive material blender (+ a made opacity-0 material for See-Through). Shadows: Material::blendShadowOpacity = 1 - the parts'
+    see-through amounts (shadow rays otherwise see the blender's base). Glow dots: Shader 1 = emission-only material, See-Through 1.
+  * **Fix (all Material Blenders)**: throughput x blendScale now BEFORE the opacity pass-through in the path loop (the photon loop
+    already had it): samples that passed a see-through pick weren't weighted, so what showed through came out too dark.
+    blendPick counts an untextured see-through material as fairly bright (0.8).
+  * bvParticleInfo outputs: outIndex (id), outRandom (hash of the id: stays with the particle), outAge, outLifetime,
+    outAgeNormalized (Lifetime When Missing for particles without one), outSize (cm, world), outVelocity (cm/s world, alpha =
+    speed), outSpeed, outColor (rgbPP / Cd / color), outOpacity (opacityPP...), outPosition (world; children R/G/B). OpParticleInfo
+    reads four packed records (BV_PARTICLE_INFO_A/V/C/P in shader_ops.h) like OpAttribute (4 of the 8 attribute slots), filled
+    only when the scene has a bvParticleInfo (particleInfo_): Maya particles / nParticles (particleIds, age, lifespanPP /
+    finalLifespanPP), Alembic points in a Particle Instancing set (sphere / point / sprite modes, and Instanced Objects copies),
+    Maya instancer copies (inputPoints: the particle shape itself when that is the source, else the array data, e.g. MASH).
+    Not a particle: index 0, random per object, colour white.
+  * Checks (scratchpad addpi_check.py, 16 OK): add over an emissive floor = floor x see-through + emission (1 / 0.5 / 0), two
+    shaders + see-through, shadows pass at see-through 1 and block at 0; on Maya particles colour = rgbPP, index = id, size =
+    radiusPP, random per particle and stable, world position; instancer copies get the rgbPP. NOT tested: age / lifetime on a
+    running sim, MASH, Alembic points (AbcImport not on MAYA-08). Speed of the moved multiply not measured.
+- **Object Settings material slots fixed** (user: Particle Material "lets me type a string but never connects"): Maya draws a
+  message attribute as a dead text box. Particle Material / Curve Material now a slot control (bvAEMaterialSlotNew in
+  bvAEHelpers.mel: what is plugged in, Use Selected = the selected material, its shading group's or an object's, > go, x unplug;
+  brianvision/ae.py material_from_selection), Instance Objects a list in objectIndex order (Set from Selection / Add Selected /
+  Clear). Checked in mayapy (scratchpad slot_check.py); layout not seen.
+- **Edge Radius in Render Time mode was nearly invisible** (user: "can't see round corners"): the probe summed the cutter's own
+  outward normal for cut faces (pointing into the receiver's material), which cancelled the receiver's: rim 0.018 before. Now a
+  cutter hit's normal is turned round in mode 3, and far sides of thin walls (normal against the surface's, dot < -0.5) are left
+  out (they smudged the block's front face under the bowl at 1 cm). Seen on renders/bv-clip/Clip Geo.ma: 0.21 cm (its setting, on a
+  6 cm block) = a thin highlight on the cut rim; 1 cm = a clear roll. Shading only: the silhouette stays sharp.
+- **A texture / utility plugged straight into a shading group** (noise -> SG.surfaceShader) now glows its colour like a Surface
+  Shader, no warning (isMaterialType: classification shader/surface|volume|displacement; else graphNode of outColor / out...).
+  Before: "UNSUPPORTED ... doesn't know this material". Maya noise's own "similar, not identical" note stays.
+- Asked next by the user: as many of Redshift Maxon Noise's types as possible (its AE list: Box, Blistered Turbulence, Buya, Cell,
+  Cranal, Dents, Displaced Turbulence, FBM, Hama, Luka, Mod, Naki, Noise, Nutous, Ober, Pezo, Poxo, Sema, Stupl, Turbulence, VL,
+  Wavy Turbulence, Cell / Displaced Voronoi, Sparse Convolution, Voronoi 1-3, Zada, Fire, Electric, Gaseous, Ridged Multifractal)
+  plus Mandelbrot and others. The user's AE NoiseLab (E:\Dropbox\Art_Misc\scripts\AfterEffects\DEV\Plugins\BriansEffects\effects\
+  NoiseLab\NoiseCore.h: perlin, simplex, value, blocky, cell F1/F2, crackle, voronoi, waves; fbm / turbulence / ridged / hybrid)
+  is a source. Built: see "Procedural noise nodes" below.
+- Build gotcha seen today: after the Z: clock-skew re-run, an orphaned cl.exe (parent MSBuild gone) sat idle for 30 min; kill it
+  and build again.
+- **Particles from C4D Alembic + Object Settings slots** (user: Particle Info colour didn't reach the particles; slot should take
+  the shading group): point attribute names are matched case-insensitively (C4D writes "Color", "Age", "Lifetime"). The
+  Particle / Curve Material slots now hold a SHADING GROUP: Use Selected or dropping a material plugs in its SG (made if
+  missing); a shading group or an object gives its SG (ae.py shading_group_of / connect_shading_group, bvAEHelpers.mel
+  bvAESlotDrop). Drag-drop not tried in the GUI. Add Shader See-Through default now 1. The user's IonParticles looked grey
+  because in a fresh headless Maya 99% of its rgbPP values are black (no sim run-up): read and uploaded correctly.
+- **Procedural noise nodes** (IDs claimed 2026-12-14: bvMaxonNoise 0x00143517 (renamed bvNoise 2026-12-15), bvNoiseLab 0x00143518, bvTissue 0x00143519,
+  bvSurfacePattern 0x0014351A). GPU code in core/device/procedural.h (included by shader_graph.h); two new ops: OpCoord (the
+  point: object / uv / world, pre-offset f9-11, scale, rotation in turns, offset) and OpPattern (i0 = PatternKind, colour 1 ..
+  colour 2 by the value; shader_ops.h lists each kind's settings order). OpNoise can take its point from an input
+  (NoiseFromInput) and Maxon types (NoiseMaxon + Redshift's number).
+  * bvMaxonNoise = twin of Redshift Maxon Noise (table from make_redshift_twin_tables.py; converter maps it). Both read by one
+    translator branch (kind "MaxonNoise"): all 33 types. Box / Noise / FBM / Turbulence / Ridged keep the looks fitted to
+    Redshift before; the rest are BrianVision lookalikes written from the type names (cells, voronoi, sparse convolution, fire,
+    electric, gaseous, wavy / displaced turbulence...): NOT compared with Redshift renders.
+  * bvNoiseLab: the user's AE NoiseLab kinds (Perlin, Simplex, Value, Blocky, Cells F1/F2, Crackle, Voronoi, Waves) + Marble,
+    Wood, fractal layering (Basic / FBM / Turbulence / Ridged / Hybrid), warp, bands / sine / steps shaping; escape-time
+    fractals Mandelbrot, Julia, Burning Ship, Tricorn, Multibrot (smooth escape count; in UV one tile = -1.5..1.5, Zoom / Centre).
+  * bvTissue / bvSurfacePattern: Michelangelo's pattern kinds. `python -I tools/import_michelangelo_kinds.py` copies its
+    NodeKindsShared.h (E:/Dropbox/Art_Misc/scripts/Programs/SculptPainterNodeNetwork/core/scene) into
+    core/device/michelangelo_kinds.h (namespace mk, generated: re-run after Michelangelo changes them). Tissue: muscle, muscle
+    ends, tendon, fat, fascia, vessels, bone, suture, fibres (fibres run along object Y; on a flat XZ plane Muscle Ends is
+    all "inside"). Surface: weave, knit, scales, stripes, tiles, shape, scratches, swirl. Each type's settings are attributes
+    named <kind>Name; the AE greys the other types' (bvAEDimPatternKinds).
+  * Checked: scratchpad noise/noise_sheet.py renders every type of all four nodes (66 renders, all show a pattern; sheets
+    noise/sheet_*.png). Look of each against Michelangelo itself NOT compared.
+    Redshift's Maxon Noise and bvMaxonNoise render identically (types 1, 5, 13). Speed A/B against the same build without
+    the new GPU code (5080, 720p, 1024 spp, two rounds): basic 7.47 / 7.48 s, materials 8.38 / 8.39 s, nodes 22.1 / 21.9 s.
+    Maya smoke test 184 OK, addpi_check 16 OK, clip_rt_check 15 OK, slot_check 10 OK (now expects the shading group).
+
+2026-12-15, session 21 (MAYA-08; user: rename, Node Editor clean-up, Material Viewer look for every material, noises "empty").
+GUI not seen by the user.
+- **bvMaxonNoise is now bvNoise** (same ID 0x00143517, so .mb files saved with it still load; .ma files name the old type).
+  The old bvNoise (Redshift Noise twin, 0x001434E8) is removed and its ID marked Retired in NODE_IDS.csv (never reuse it).
+  Translator: stripPrefix maps bvNoise to kind "MaxonNoise"; Redshift's own RedshiftNoise is still read (kind "Noise") but the
+  converter no longer converts it (no twin now). Icon: the old wavy-lines glyph.
+- **Texture swatches were always a plain grey ball** (every BrianVision texture / utility node, since session 4): the swatch
+  read what FEEDS the node's output instead of the node itself. Translator::outputTexture; a texture's swatch now glows its
+  colours on the ball (like a texture plugged straight into a shading group). That was the user's "Cell / Buya noise renders
+  empty": the noises themselves render (all 33 Maxon types, plain renders and IPR updates, scratchpad iprnoise/ipr.py).
+- **Node Editor layouts** (maya/scripts/NETemplates/NE<node>Template.xml, 48 nodes; `mayapy tools/make_node_editor_templates.py`
+  regenerates them after attribute changes): outputs, then the inputs one plugs into (colours, alpha / opacity, weights,
+  roughness, bump, shader slots) in the Attribute Editor's order, plus whatever Redshift's own NE layout lists for a twin.
+  Shown in the Node Editor's Custom view (key 4 on a node). The .mod files (CMake + publish_module.py) add
+  `MAYA_CUSTOM_TEMPLATE_PATH +:= scripts/NETemplates` (Maya reads NE layouts only from there and its own folder).
+- **Viewport / Material Viewer (Hardware) look of every material** (maya/src/ViewportLook.cpp, MaterialViewOverride; replaces
+  StandardMaterialOverride): Maya's mayaOpenPBRSurface fragment, values read per material type (Standard, classic Redshift
+  Material, Architectural, Car Paint, Skin, SSS, Toon, Shadow Catcher, Incandescent, Hair; blender = base mixed with layers by
+  mask value (texture-driven mask = 0.5), Shader Switch = picked slot, Store To AOV / Sprite = their input, Add Shader = sum).
+  Colours that map one to one stay real connections (kDirect: Maya file textures show); BrianVision's own textures show their
+  plain colour. Materials carry drawdb/shader/surface/bvMaterialView (bvStandardMaterial keeps its own drawdb). **Bug fixed:**
+  the viewport shader divides emission luminance by 1000, so bvStandardMaterial's glow never showed in the viewport (now
+  emission_weight x 1000). Nothing here runs during renders. NOT checked at all: VP2 doesn't run in mayapy.
+- Redshift "Rendering time ... 2 device(s)" lines when the user opens BrianTest_Particles.mb: every Redshift node and
+  redshiftOptions setting is identical to the backup from before we worked on it (scratchpad rsdiff/dump.py); only the saved
+  window layout differs. So those are Redshift's own swatch / Material Viewer renders for panels that open with the scene.
+- 2026-12-15 (later; user: our shaders straight into an SG turn green in the viewport, bvNoise empty in the Material Viewer,
+  IPR froze on an SG drag-drop, fractals look tiny, Faux Volume shows the insides). Maya smoke test 184 OK. GUI not seen.
+  * **Textures / utilities in the viewport** (TextureViewOverride in ViewportLook.cpp, drawdb/shader/texture/2d/bvTextureView on
+    the 19 table nodes with outColor): Maya's own colorConstant fragment (bin/ShadeFragment, loaded if missing) with one flat
+    colour: average of color1 / color2 (followed through upstream bv nodes), Faux Volume 0.6 x colour, else the node's main
+    colour. Not run: VP2 doesn't run in mayapy.
+  * **IPR**: -update does nothing while the render thread is still uploading the last full update (the changes wait), so a
+    drag-drop's several changes no longer freeze Maya behind the upload. The kept-mesh key now holds which slots share a
+    material, not which materials: a new material / shading group on an object reuses its read + smoothed geometry. Not timed.
+  * **Fractals** (bvNoiseLab): Growth (f10; set grows from its centre, iterations x sqrt(growth)), Fractal Size (cm; the whole
+    set's width in object / world space, default 20: it was 3 cm), and in object / world space the fractal lies across the axis
+    the surface faces most (f11; it read x, y only, so on a floor it was stripes). Checked by renders (scratchpad frac/).
+  * **Faux Volume**: Inside = Solid (Fill Hollows) (default; f6: length to the LAST way out along the ray, up to 16 rays, kept
+    in the op's output register) or Up to the First Way Out (as before); Blur Inside (f5: way in tipped within a cone per
+    sample). bvrender fauxvolume: BV_FAUX_SOLID / BV_FAUX_BLUR; overlapping parts no longer show (0.84 -> 0.96 s, 960x540 128).
+- 2026-12-15 (evening; user: open-hole Clip Geo, see bvNoise in the Material Viewer, a nicer placement manipulator for UV
+  Projection / Tri-Planar, a noise in an SG renders nothing without lights). Maya smoke test 184 OK, clip_rt_check 15 OK,
+  scratchpad place/check.py 17 OK. GUI not seen by the user; Material Viewer, manipulator and placement drawing NOT run (GUI only).
+  * **Noise into an SG with no lights**: NOT reproduced (batch, Render View start and IPR, Post FX on or off, swapping into the SG
+    during IPR: all show the noise; scratchpad nolight/). Ask the user for the scene / Script Editor output.
+  * **Material Viewer renderer** (maya/src/MaterialViewer.cpp, MPxRenderer registered as "BrianVision" in interactive Maya only;
+    its own bv::Renderer, released at exit): Maya's preview meshes (one vertex per triangle corner), camera, lights, the IBL
+    image (any image path sent by setProperty; the property names are undocumented), materials through translateMaterial
+    (textures glow as in swatches); progressive 512 samples, image sent every 100 ms (float RGBA, rows flipped). Nothing lights
+    the preview -> a soft grey sky. BV_MATVIEW_LOG=1 prints every call Maya makes (to learn the property names).
+  * **Clip Geo Cut Faces "None (Open Hole)"** (capMaterial 2): render time = the cutter instance gets clipCaps 0 (never kept);
+    Cut the Mesh = cut faces keep slot kClipOpenFace (ClipGeometry.h) and the mesh reader skips them (deleteFace scrambled the
+    per-face materials: tried, dropped).
+  * **bvPlacement** (0x0014351B) + **bvPlacementManip** (0x0014351C), maya/src/PlacementNode.cpp: locator under a transform;
+    Extent -X..+Z (cm from the pivot, per side); placementMatrix = world -> box -1..1 (like place3dTexture.worldInverseMatrix),
+    boxMatrix; parentWorldMatrix <- transform.worldMatrix[0]. VP2: box, dashed face centre lines, axis-coloured side dots, pivot
+    cross, U / V arrows on +Z. Manip (T): six distance handles on the extents; on release the pivot moves to the box middle
+    (move + setAttr in one undo chunk, executeCommandOnIdle). brianvision/placement.py: create / connect / fit / fit_to_users /
+    auto; the Hypershade Create panel's post command runs auto() (UV Projection / Tri-Planar get one); AE "Placement" section
+    (Create / Select / Fit to Objects / Remove). bvUVProjection / bvTriPlanar have a new placementMatrix input (AttrKind::Matrix;
+    make_redshift_twin_tables.py OURS keeps it): ShaderNode::table holds the 12 floats; OpSetUv / OpTriPlanar i3 = offset + 1
+    (planar: the box holds one image, U along X, V along Y; mode 5: box -1..1 -> the unit projection; tri-planar weights in the
+    box's axes). Works with Maya / Arnold nodes that take placementMatrix; Redshift's UV Projection / Tri-Planar have no matrix
+    input. Speed of the graph change not measured.
+- 2026-12-15 (later; user: placement should look like the projection, a centre for displacement). Maya smoke test 184 OK,
+  scratchpad place/check2.py 13 OK. Drawing / manipulator still NOT seen (VP2 doesn't run in mayapy).
+  * bvPlacement.shape (0 Auto, 1 Plane, 2 Sphere, 3 Cylinder, 4 Ball, 5 Box = UV Projection's proj_type numbers; Cubic /
+    Tri-Planar / 3D textures draw as Box). Auto reads the first node fed by placementMatrix (proj_type, Maya projType,
+    *TriPlanar) at every draw (the draw override is always dirty), so changing the projection's type redraws. Drawing only:
+    the matrix is the same box. Sphere / Cylinder: rings, seam at -Z, U from the front towards +X, V up; Ball: front = image
+    middle, back point = image edge; Plane: rectangle at the box's middle depth, Z handles hidden (setVisible, decided when
+    the manipulator connects). Checked through the box: spherical / cylindrical / ball / cubic U and V as expected.
+  * bvDisplacement bv_center_enable / bv_center ("Center (No Move)", default 0.5): the new range is shifted by the
+    remapped centre (displacementCenterShift), Displacement Blender too. Measured on a sphere's silhouette: grey + centre
+    0.5 = no move, black = in by scale / 2, white with centre 1 = no move.
+- 2026-12-16 (user: Clip Geo did nothing in BSC293_Faraflex_Procedure_Animation_BrianTest.mb, layer rs_Clipping_Beauty_03,
+  frame 1345, camera FaraflexProcedure_Camera01Shape1; never save over it). **Bug fixed (render-time Clip Geo, all scenes with
+  more than 32 meshes):** the "at most 32 receivers" count counted every mesh asked about, not only cut ones, so a receiver read
+  after the 32nd mesh was refused ("more than 32 objects are cut... is not cut"). Now counts receivers only. The scene's atrium
+  now shows the hole (scratchpad bsc293/cmp.png). Its receiver has 60 open border edges (warned: cut faces may show wrongly).
+  maya_clip_geo_test.py now waits for IPR's first upload before asking for an update (it failed since updates wait during it).
+  Clip test PASS x3, clip_rt_check 15 OK.
+- 2026-12-16 (user: Edge Radius / Round Corners should bevel any hard edge however thin, "more angle than size", and join
+  objects that meet). **Round Corners rebuilt after Redshift measurements** (scratchpad rcal/: slabs 0.35 mm - 2 cm thick,
+  radius 0.5 / 1 cm, wall on a floor, wall pushed into a floor; Redshift GPU via Render.exe with MAYA_MODULE_PATH=
+  C:\ProgramData\FarmerJoe\maya\mods\2026; GI off, light at exposure -2). Found: Redshift clamps samples at ~21 (the first
+  "26 degree" fit was clipped data: keep test lights dim). Redshift's rule: rays along the surface 0.1 x radius below it (and
+  above it for inward corners); a surface found with another normal is the other side of an edge; the normal turns towards it by
+  half the angle between them x (1 - s)^1.92, s = distance to that surface's plane / radius. Independent of thickness; walls
+  thinner than 0.1 x radius aren't found (Redshift: nothing at all). OpRoundCorners now does exactly that (the old area-average
+  couldn't round more than half a wall's thickness). Against Redshift: every slab within ~1%, wall pushed into a floor within
+  ~1% on both faces. Open: a wall whose bottom face lies exactly on a floor's top face: Redshift darkens the wall slightly near
+  the floor, ours brightens it slightly (coincident faces). Clip Geo Edge Radius uses the same op (cut edge only): on
+  BSC293 the cut rim now rounds (that camera: 0.1 cm ~ 150 px). Cost there: 1.9 s -> 7.4 s at 0.1 cm (960x540, 128 spp).
+  Clip test PASS x3, clip_rt_check 15 OK, Maya smoke 184 OK.
+- 2026-12-17: **Min Edge Angle** (bvRoundCorners.minEdgeAngle and bvClipGeo.minEdgeAngle, degrees, default 0 = every edge as
+  Redshift; OpRoundCorners f5; 5 degree soft ramp; Clip Geo uses the smallest over its nodes): only edges whose faces turn by at
+  least that much round. Checked on an octagonal prism (scratchpad rcal/angle.py): at 75 the 45-degree side edges stay sharp,
+  the 90-degree rim rounds; at 0 both round. Radius still sets the bevel's width.
+- 2026-12-17: **MNode (Michelangelo node networks)**. Codex's branch codex/brianvision-mnode (renderer side: core/src/mnode_load.*,
+  mnode_jit.cpp, core/device/mnode.cu, core/shared/mnode_gpu.h; the MNode library from E:/Dropbox/Art_Misc/scripts/Programs/MNode,
+  CMake BV_MNODE_DIR, set in CMakeUserPresets.json) merged into the working tree (backup of the state before:
+  refs/backup/before-mnode-2026-12-17). The network runs on the GPU as it is (no baking): VM, or compiled by NVRTC (CUDA 13.0's
+  nvrtc64_130_0.dll + nvrtc-builtins64_130.dll, copied by CMake into an `nvrtc` folder next to bvrender.exe / BrianVision.mll;
+  missing = the slower VM, "MNode specialization failed, using VM"). On MAYA-08 NVRTC 13.0.88 lives in C:/build/deps/cuda-13.0.
+  Codex's mnodeFile attribute on bvStandardMaterial was REMOVED (user: wants its own node). **bvMNode** (0x0014351D, claimed in
+  NODE_IDS.csv; ShaderNodes.cpp kMNode: file, settings "Label=value" per line or ';'): one output per channel (outColor,
+  outMetal, outRoughness, outAO, outOpacity, outEmission, outHeight, outSSS, outSSSColor, outMask, outSculpt). Translator
+  mnodeOutput(): a material input wired to an output -> TextureRef::mnode (index into Scene::mnodes) + mnodeChannel; Height /
+  Sculpt through bump2d / Bump Map (bump) or a displacement node (displacement, with its ranges); one MNode file per material;
+  into any other node: warned, left out. Renderer: GpuMaterial::networkSlots[channel] = the MaterialInput bits it feeds,
+  networkBump / networkOpacity / networkDisplace = the channel for those (0xff none); emission weight 0 becomes 1 when glow is
+  wired from a network. bvrender --mnode keeps the whole-surface fixed routing (Material::mnodeFile), except AO no longer darkens
+  the colour. Test files: tests/mnode/*.mnode, exported by Michelangelo built from current source into C:/build/mich_mnode
+  (Michaelangelo.exe --graph-file <preset .mgraph> --mnode-export out.mnode; presets in SculptPainterNodeNetwork/presets/graphs).
+  Test: `mayapy tools/maya_mnode_test.py <folder>` (10 OK). A single output into a colour's R, G and B = that value as a colour;
+  outputs into other nodes are left out (warned). Swatch / Material Viewer carry Scene::mnodes. A bad Settings line or an
+  unreadable file = a warning, the render goes on.
+  **Speed lesson (measured A/B against the pre-merge build, C:/build/bv_base, 5080, 720p 1024 spp):** the network block in
+  runHitGraphs made every node-graph render 6% slower (nodes 20.6 -> 21.8 s) just by being there; __noinline__ made it
+  worse (22.4 s). Now networks run only in the "Stores" closest hits (materialStores = stores OR a network, also through a
+  blender's layers): nodes 20.6 / 20.7 s, basic 7.17 -> 6.72 s, materials 7.97 -> 7.48 s (faster than before the merge; why
+  not found); pictures identical (max diff 8e-6). The any-hit opacity calls go through __noinline__ networkOpacity (free).
+  Smoke test 184 OK, clip test PASS x3, furnace unchanged after the merge. Substance (.sbs): deferred by the user. tools/import_michelangelo_kinds.py
+  no longer matches Michelangelo's NodeKindsShared.h (now a shim for mnode/kinds.h).
+- 2026-12-17 (later; user: Edge Radius shows nothing on BSC293; wants a Bump Map node like Redshift's). Smoke test 184 OK,
+  scratchpad rc/bump_test.py 11 OK. GUI not seen by the user.
+  * **Clip Geo Edge Radius on BSC293: applied but invisible** (measured, radius 0.01-1): normals turn up to 17-19 degrees
+    (half the ~35-degree edge angle there: Redshift's rule caps the turn at half the edge angle, a bigger radius only widens
+    the band), but the beauty changes under 4% (9% with a test headlight): the layer's only light is a plain white dome and the
+    cut material is matte. My 12-16 "the cut rim now rounds" was judged from the Normals pass. Offered: side light / HDRI +
+    reflection, a rim tint on Clip Geo (brighten / darken the band along the cut edge; shows in any light), or real geometry.
+    User's answer pending.
+  * **bvBumpMap** (0x0014351E, claimed in NODE_IDS.csv; ShaderNodes.cpp kBumpMap = Redshift Bump Map's names and defaults:
+    inuse, inputType, input, scale 0.01, factorInObjScale, old / new range, unbiasedNormalMap, flipY, legacyNormalMap; output
+    `out`). Read by the same translator branch as RedshiftBumpMap (kind "BumpMap"); new for both: Enabled off = no bump,
+    Change Range (heights) = scale x new span / old span (by the names, not measured against Redshift). Greyed: Affected By
+    Object Scale, Unbiased Normals, Legacy. Object-space normals still warned. Converter: RedshiftBumpMap -> bvBumpMap.
+    Checked: height 0.5 = bump2d depth 5 = RedshiftBumpMap 0.5 (identical files), through a Bump Blender too.
+  * **Bump slots on every material are Maya's ordinary input control now** (bvAEBumpInputNew: attrNavigationControlGrp; the
+    checker button runs ae.create_bump_map = new bvBumpMap plugged in; arrow = go to it; right-click Break Connection). The
+    Height / Normal / > / x buttons and the bump2d + file maker are gone. The control itself is NOT run (no UI in mayapy).
+  * **IPR bug fixed (all sessions since IPR existed): nodes in a material's bump slot were never watched** (user: Round
+    Corners "nothing is happening" while trying values live). watchAll walked upstream with MItDependencyGraph, which only
+    follows inputs a node declares as affecting its outputs; bump_input doesn't affect outColor, so Round Corners, bump maps,
+    normal maps and bump blenders got no callbacks: their edits were noticed once (the shading group going dirty), then
+    not again. Now an own walk over every connected input, plus MNodeMessage::addAttributeChangedCallback (kAttributeSet)
+    beside the dirty callback on every watched node (Maya reports "dirty" once until something reads the output). Checked
+    (scratchpad rc/rc_dbg.py, rc_ipr.py): radius and Min Edge Angle edits each give an update, plugged in before or during
+    IPR; smoke 184 OK, clip test PASS x3. Round Corners itself works in batch, Render button and IPR (cubes 10-100 cm,
+    scaled transforms). Min Edge Angle above the edge's own angle = no rounding (a cube's edges are 90). A soft-edged
+    (smoothed-normal) cube gets no rounding (measured: 0 pixels change): not looked into.

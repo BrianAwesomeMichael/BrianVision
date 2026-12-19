@@ -28,6 +28,9 @@ global proc AEbvFlakesTemplate(string $nodeName)
             editorTemplate -label "Blend Maximum" -addControl "inFlakesMaximum" "bvAEUpdateDims";
         editorTemplate -endLayout;
     editorTemplate -endLayout;
+    editorTemplate -beginLayout "Other" -collapse true;
+        bvAEAdd("uv_context");
+    editorTemplate -endLayout;
     editorTemplate -addExtraControls;
     editorTemplate -endScrollLayout;
 }

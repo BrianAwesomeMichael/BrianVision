@@ -58,7 +58,12 @@ global proc AEbvClipGeoTemplate(string $nodeName)
     editorTemplate -beginScrollLayout;
     editorTemplate -beginLayout "Clip Geometry" -collapse false;
         editorTemplate -addControl "enabled";
+        // Render Time: holes cut while rendering (displacement, subdivision and bump on the receivers
+        // work). Cut the Mesh: Maya's boolean before rendering (older way; no subdivision / displacement).
+        editorTemplate -addControl "clipMode";
         editorTemplate -addControl "edgeRadius";
+        editorTemplate -addControl "minEdgeAngle";
+        editorTemplate -addControl "capMaterial";
     editorTemplate -endLayout;
     editorTemplate -beginLayout "Receivers" -collapse false;
         editorTemplate -callCustom "bvClipGeoReceiverNew" "bvClipGeoReceiverReplace" "receivers";

@@ -33,8 +33,6 @@ global proc string[] bvNotBuilt(string $nodeType)
             "viewportResolution", "viewportExposure", "alphaReplaceEnable", "alphaReplaceValue", "tex1_gamma"});
     else if ($nodeType == "bvAmbientOcclusion")
         $list = stringToStringArray("reflective sameObjectOnly outputMode", " ");
-    else if ($nodeType == "bvNoise")
-        $list = stringToStringArray("noise_scale vertexSet", " ");
     else if ($nodeType == "bvColorLayer")
         $list = stringToStringArray("advanced_mode base_color_premult layer1_color_premult layer2_color_premult layer3_color_premult layer4_color_premult layer5_color_premult layer6_color_premult layer7_color_premult", " ");
     else if ($nodeType == "bvJitter")
@@ -45,6 +43,8 @@ global proc string[] bvNotBuilt(string $nodeType)
         $list = stringToStringArray("uvSet unbiasedNormalMap eccmax alt_x alt_y wrapU wrapV min_uv max_uv", " ");
     else if ($nodeType == "bvBumpBlender")
         $list = stringToStringArray("additive", " ");
+    else if ($nodeType == "bvBumpMap")
+        $list = stringToStringArray("factorInObjScale unbiasedNormalMap legacyNormalMap", " ");
     else if ($nodeType == "bvCameraMap")
         $list = stringToStringArray("exposure0 hue0 saturation0 gamma0 per_pixel_match offscreen_is_environment reflection_is_environment", " ");
     else if ($nodeType == "bvRaySwitch")
@@ -106,6 +106,55 @@ global proc bvAEUpdateDims(string $node)
         bvDim($node, "temperature", $colorMode == 0);
         bvDim($node, "decayType", $lightType == 3);
     }
+    if ($type == "bvBumpMap")
+    {
+        // As Redshift's: the range belongs to height maps, Flip Y to normal maps.
+        int $height = (`getAttr ($node + ".inputType")` == 0);
+        string $heightOnly[] = {"oldrange_min", "oldrange_max", "newrange_min", "newrange_max"};
+        for ($a in $heightOnly)
+            bvDim($node, $a, !$height);
+        bvDim($node, "flipY", $height);
+    }
+    if ($type == "bvTissue" || $type == "bvSurfacePattern" || $type == "bvNoiseLab")
+        bvAEDimPatternKinds($node, $type);
+}
+
+// bvTissue / bvSurfacePattern: grey out every kind's settings but the chosen type's (attributes named <prefix>Name).
+// bvNoiseLab: fractal settings against noise settings.
+global proc bvAEDimPatternKinds(string $node, string $type)
+{
+    string $prefixes[];
+    int $t;
+    if ($type == "bvTissue")
+    {
+        $prefixes = {"muscle", "ends", "tendon", "fat", "fascia", "vessel", "bone", "suture", "fibre"};
+        $t = `getAttr ($node + ".tissueType")`;
+    }
+    else if ($type == "bvSurfacePattern")
+    {
+        $prefixes = {"weave", "knit", "scale", "stripe", "tile", "shape", "scratch", "swirl"};
+        $t = `getAttr ($node + ".patternType")`;
+    }
+    else
+    {
+        int $fractal = `getAttr ($node + ".labType")` >= 20;
+        string $noiseOnly[] = {"fractal", "octaves", "lacunarity", "gain", "octaveTurn", "jitter", "metric", "warp",
+                               "warpScale", "shape", "bands", "contrast", "brightness", "seed", "evolution"};
+        string $fractalOnly[] = {"iterations", "zoom", "centerX", "centerY", "juliaX", "juliaY", "power", "insideValue", "growth", "fractalSize"};
+        for ($a in $noiseOnly)
+            bvDim($node, $a, $fractal);
+        for ($a in $fractalOnly)
+            bvDim($node, $a, !$fractal);
+        bvDim($node, "size", $fractal);
+        return;
+    }
+    string $all[] = `listAttr $node`;
+    for ($a in $all)
+        for ($i = 0; $i < size($prefixes); ++$i)
+            if (startsWith($a, $prefixes[$i]) && size($a) > size($prefixes[$i]) &&
+                toupper(substring($a, size($prefixes[$i]) + 1, size($prefixes[$i]) + 1)) ==
+                    substring($a, size($prefixes[$i]) + 1, size($prefixes[$i]) + 1))
+                bvDim($node, $a, $i != $t);
 }
 
 // A short explanation at the top of a node's Attribute Editor.
@@ -134,12 +183,19 @@ global proc bvAEAdd(string $attrs)
     }
 }
 
-// --- bump inputs: what's plugged in, and buttons to make a bump or normal map for it --------
+// --- bump inputs: an ordinary input slot (Maya's own control: the checker button makes a new Bump Map node and
+// plugs it in, the arrow goes to what is plugged in, right-click > Break Connection unplugs). Takes a Bump Map,
+// Normal Map, Round Corners, Bump Blender or Maya's bump2d.
 
-proc string bvAEBumpName(string $plug, string $what)
+proc string bvAEBumpName(string $plug)
 {
     string $attr = `match "[^.]*$" $plug`;
-    return ("bvAEBump_" + $attr + "_" + $what);
+    return ("bvAEBump_" + $attr);
+}
+
+proc string bvAEBumpCreateCommand(string $plug)
+{
+    return ("python(\"import brianvision.ae as ae; ae.create_bump_map('" + $plug + "')\")");
 }
 
 global proc bvAEBumpInputNew(string $plug)
@@ -147,28 +203,15 @@ global proc bvAEBumpInputNew(string $plug)
     string $attr = `match "[^.]*$" $plug`;
     string $label = ($attr == "coat_bump_input") ? "Coat Bump Map" : "Bump Map";
     setUITemplate -pushTemplate attributeEditorTemplate;
-    rowLayout -numberOfColumns 6 -adjustableColumn 2 -columnWidth6 145 120 52 52 28 28;
-        text -label $label;
-        textField -editable false (bvAEBumpName($plug, "field"));
-        button -label "Height" -width 50 -annotation "Plug in a new height (bump) map" (bvAEBumpName($plug, "height"));
-        button -label "Normal" -width 50 -annotation "Plug in a new tangent-space normal map" (bvAEBumpName($plug, "normal"));
-        button -label ">" -width 26 -annotation "Go to the plugged-in node" (bvAEBumpName($plug, "go"));
-        button -label "x" -width 26 -annotation "Unplug" (bvAEBumpName($plug, "break"));
-    setParent ..;
+    attrNavigationControlGrp -label $label -attribute $plug -createNew (bvAEBumpCreateCommand($plug))
+        -annotation "Bump Map, Normal Map, Round Corners or Bump Blender. The checker button makes a new Bump Map."
+        (bvAEBumpName($plug));
     setUITemplate -popTemplate;
-    bvAEBumpInputReplace $plug;
 }
 
 global proc bvAEBumpInputReplace(string $plug)
 {
-    string $src[] = `listConnections -source true -destination false $plug`;
-    textField -edit -text (size($src) ? $src[0] : "(none)") (bvAEBumpName($plug, "field"));
-    string $py = "python(\"import brianvision.ae as ae; ae.";
-    button -edit -command ($py + "create_bump('" + $plug + "', 'height')\")") (bvAEBumpName($plug, "height"));
-    button -edit -command ($py + "create_bump('" + $plug + "', 'normal')\")") (bvAEBumpName($plug, "normal"));
-    button -edit -command ($py + "go_to('" + $plug + "')\")") -enable (size($src) > 0) (bvAEBumpName($plug, "go"));
-    button -edit -command ($py + "disconnect('" + $plug + "')\"); bvAEBumpInputReplace \"" + $plug + "\"")
-        -enable (size($src) > 0) (bvAEBumpName($plug, "break"));
+    attrNavigationControlGrp -edit -attribute $plug -createNew (bvAEBumpCreateCommand($plug)) (bvAEBumpName($plug));
 }
 
 // --- light sections shared by every light (Redshift's order) -------------------------------
@@ -202,4 +245,121 @@ global proc bvAELightCommon(string $node, int $isDome)
         "SAMPLINGOVERRIDES_numShadowSamples"};
     for ($a in $hidden)
         editorTemplate -suppress $a;
+}
+
+// --- material slots (a material's message plugged in: Particle / Curve Material) -------------------
+// Maya draws a message attribute as a text box that connects nothing; this shows what is plugged in.
+
+proc string bvAESlotName(string $plug, string $what)
+{
+    string $attr = `match "[^.]*$" $plug`;
+    return ("bvAESlot_" + $attr + "_" + $what);
+}
+
+global proc bvAEMaterialSlotNew(string $plug)
+{
+    string $node = `match "^[^.]*" $plug`;
+    string $attr = `match "[^.]*$" $plug`;
+    string $label = `attributeQuery -node $node -niceName $attr`;
+    setUITemplate -pushTemplate attributeEditorTemplate;
+    rowLayout -numberOfColumns 5 -adjustableColumn 2 -columnWidth5 145 120 104 28 28;
+        text -label $label;
+        textField -editable false -dropCallback "bvAESlotDrop" -annotation "Drop a material, shading group or object here" (bvAESlotName($plug, "field"));
+        button -label "Use Selected" -width 100 -annotation "Plug in the selected material's shading group (or the selected shading group / an object's)" (bvAESlotName($plug, "pick"));
+        button -label ">" -width 26 -annotation "Go to the plugged-in material" (bvAESlotName($plug, "go"));
+        button -label "x" -width 26 -annotation "Unplug" (bvAESlotName($plug, "break"));
+    setParent ..;
+    setUITemplate -popTemplate;
+    bvAEMaterialSlotReplace $plug;
+}
+
+global proc bvAEMaterialSlotReplace(string $plug)
+{
+    string $src[] = `listConnections -source true -destination false $plug`;
+    textField -edit -text (size($src) ? $src[0] : "(none: the object's own material)") -docTag $plug (bvAESlotName($plug, "field"));
+    string $py = "python(\"import brianvision.ae as ae; ae.";
+    string $again = "; bvAEMaterialSlotReplace \"" + $plug + "\"";
+    button -edit -command ($py + "material_from_selection('" + $plug + "')\")" + $again) (bvAESlotName($plug, "pick"));
+    button -edit -command ($py + "go_to('" + $plug + "')\")") -enable (size($src) > 0) (bvAESlotName($plug, "go"));
+    button -edit -command ($py + "disconnect('" + $plug + "')\")" + $again) -enable (size($src) > 0) (bvAESlotName($plug, "break"));
+}
+
+// Instance Objects (multi message): the list in objectIndex order, set from the selection.
+global proc bvAEInstanceObjectsNew(string $plug)
+{
+    setUITemplate -pushTemplate attributeEditorTemplate;
+    rowLayout -numberOfColumns 2 -adjustableColumn 2 -columnWidth2 145 200;
+        text -label "Instance Objects";
+        textScrollList -height 70 -annotation "objectIndex 0 is the first, 1 the second..." (bvAESlotName($plug, "list"));
+    setParent ..;
+    rowLayout -numberOfColumns 4 -columnWidth4 145 120 100 60;
+        text -label "";
+        button -label "Set from Selection" -width 116 -annotation "Replace the list with the selected objects, in selection order" (bvAESlotName($plug, "set"));
+        button -label "Add Selected" -width 96 (bvAESlotName($plug, "add"));
+        button -label "Clear" -width 56 (bvAESlotName($plug, "clear"));
+    setParent ..;
+    setUITemplate -popTemplate;
+    bvAEInstanceObjectsReplace $plug;
+}
+
+global proc bvAEInstanceObjectsReplace(string $plug)
+{
+    string $list = bvAESlotName($plug, "list");
+    textScrollList -edit -removeAll $list;
+    string $objs[] = python("__import__('brianvision.ae', fromlist=['ae']).instance_objects('" + $plug + "')");
+    for ($i = 0; $i < size($objs); $i++)
+        textScrollList -edit -append ($i + ": " + $objs[$i]) $list;
+    string $py = "python(\"import brianvision.ae as ae; ae.";
+    string $again = "; bvAEInstanceObjectsReplace \"" + $plug + "\"";
+    button -edit -command ($py + "set_instance_objects('" + $plug + "')\")" + $again) (bvAESlotName($plug, "set"));
+    button -edit -command ($py + "set_instance_objects('" + $plug + "', True)\")" + $again) (bvAESlotName($plug, "add"));
+    button -edit -command ($py + "clear_multi('" + $plug + "')\")" + $again) (bvAESlotName($plug, "clear"));
+}
+
+// Something dragged onto a material slot's field (Hypershade, Outliner): its shading group is plugged in.
+global proc bvAESlotDrop(string $dragControl, string $dropControl, string $msgs[], int $x, int $y, int $type)
+{
+    string $plug = `textField -query -docTag $dropControl`;
+    if ($plug == "" || size($msgs) == 0)
+        return;
+    string $list = "";
+    for ($m in $msgs)
+        $list += "'" + $m + "',";
+    python("import brianvision.ae as ae; ae.connect_shading_group('" + $plug + "', [" + $list + "])");
+    bvAEMaterialSlotReplace $plug;
+}
+
+// --- placement box (UV Projection / Tri-Planar): what's plugged into Placement Matrix, and buttons ----------------
+// editorTemplate -callCustom "bvAEPlacementNew" "bvAEPlacementReplace" "placementMatrix";
+
+global proc bvAEPlacementNew(string $plug)
+{
+    setUITemplate -pst attributeEditorTemplate;
+    rowLayout -numberOfColumns 2 -columnWidth2 145 300 -adjustableColumn 2 bvAEPlacementRow;
+        text -label "Placement Box" -align "right";
+        columnLayout -adjustableColumn true;
+            text -label "" -align "left" bvAEPlacementName;
+            rowLayout -numberOfColumns 4;
+                button -label "Create" -width 60 bvAEPlacementCreate;
+                button -label "Select" -width 60 bvAEPlacementSelect;
+                button -label "Fit to Objects" -width 90 bvAEPlacementFit;
+                button -label "Remove" -width 60 bvAEPlacementRemove;
+            setParent ..;
+        setParent ..;
+    setParent ..;
+    setUITemplate -ppt;
+    bvAEPlacementReplace($plug);
+}
+
+global proc bvAEPlacementReplace(string $plug)
+{
+    string $node = plugNode($plug);
+    string $p = python("__import__('brianvision.placement', fromlist=['x']).placement_of('" + $node + "') or ''");
+    string $q = "__import__('brianvision.placement', fromlist=['x'])";
+    text -e -label ($p == "" ? "none: the node's own Scale / Offset / Rotation place it" :
+                               ($p + " (the node's own Scale / Offset / Rotation are not used)")) bvAEPlacementName;
+    button -e -enable ($p == "") -command ("python(\"" + $q + ".create('" + $node + "')\"); refreshAE;") bvAEPlacementCreate;
+    button -e -enable ($p != "") -command ("python(\"" + $q + ".select('" + $node + "')\")") bvAEPlacementSelect;
+    button -e -enable ($p != "") -command ("python(\"" + $q + ".fit_to_users('" + $node + "')\")") bvAEPlacementFit;
+    button -e -enable ($p != "") -command ("python(\"" + $q + ".disconnect('" + $node + "')\"); refreshAE;") bvAEPlacementRemove;
 }

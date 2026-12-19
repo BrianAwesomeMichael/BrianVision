@@ -620,6 +620,11 @@ bool startFull(RenderSession& session)
 // done ("" = nothing changed).
 std::string iprUpdate(RenderSession& session)
 {
+    // While the render thread is still uploading the last full update, leave the changes collected:
+    // handling them now would wait for that upload (Maya frozen) and then read the scene again anyway.
+    // A drag-and-drop of a shading group arrives as several changes in a row; they are now handled together.
+    if (session.preparing())
+        return "";
     unsigned changes = ipr::takeChanges();
     std::vector<MObjectHandle> dirtyMeshes;
     bool otherGeometry = false;

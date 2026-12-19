@@ -1,0 +1,46 @@
+// Attribute Editor layout for bvTissue (BrianVision's own node).
+
+global proc AEbvTissueTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Tissue: anatomy patterns from Michelangelo (muscle bundles and their ends, tendon, fat lobules, fascia, vessels, bone, sutures, fibres). Only the chosen Type's section is used; the others are greyed. Sizes are in cm in Object / World space, or in pattern units across the UV Repeat in UV space. Gives picks what the pattern returns (height for bump, or masks). Muscle, tendon, fibres and muscle ends run along the object's Y axis (Angle and Tilt turn them); Muscle Ends cuts the muscle off along Y, ragged per bundle (plug a Tissue set to Muscle / Each Bundle into Bundles to line the fingers up with real bundles).\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Pattern" -collapse false;
+        bvAEAdd("tissueType color1 color2 invert angle tilt seed");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Muscle" -collapse false;
+        bvAEAdd("muscleBundle muscleLong muscleFibres muscleGap muscleTwist muscleGives");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Muscle Ends" -collapse true;
+        bvAEAdd("endsBundles endsMiddle endsLength endsRagged endsFinger endsSoft endsWhich");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Tendon" -collapse true;
+        bvAEAdd("tendonSize tendonCrimp tendonCrimpLength tendonStreaks tendonRandom tendonGives");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Fat" -collapse true;
+        bvAEAdd("fatSize fatCoverage fatCluster fatSoft fatRandomSize fatSquash fatGives");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Fascia" -collapse true;
+        bvAEAdd("fasciaSize fasciaLong fasciaAmount fasciaDetail fasciaSharp");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Vessels" -collapse true;
+        bvAEAdd("vesselSize vesselThickness vesselBranches vesselWander vesselAmount vesselTaper vesselTrunkWidth vesselBranchWidth vesselBranchLength vesselGives");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Bone" -collapse true;
+        bvAEAdd("boneKind boneSize bonePorous boneStretch boneGives");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Suture" -collapse true;
+        bvAEAdd("sutureWidth sutureWiggle sutureSize sutureDetail sutureOffset sutureGives");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Fibres" -collapse true;
+        bvAEAdd("fibreThickness fibreLength fibreWave");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Placement" -collapse false;
+        bvAEAdd("coordSource size uvRepeat coordScale coordOffset coordRotation");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

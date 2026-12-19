@@ -271,10 +271,27 @@ __device__ float boxNoise(float3 p, uint32_t seed, bool crisp)
                  w);
 }
 
-// A noise value in 0..1 at p.
-__device__ float noiseValue(uint32_t type, float3 p, int octaves, float gain, float lacunarity, uint32_t seed)
+#include "procedural.h"
+
+// A noise value in 0..1 at p. cycles: Maxon Mod Noise's bands.
+__device__ float noiseValue(uint32_t type, float3 p, int octaves, float gain, float lacunarity, uint32_t seed, float cycles = 0.0f)
 {
     octaves = max(1, min(octaves, 12));
+    if (type >= NoiseMaxon)
+    {
+        // Maxon Noise: Box, Noise, Turbulence and Ridged Multi Fractal keep the looks fitted to Redshift before.
+        const int t = int(type - NoiseMaxon);
+        if (t == 1)
+            type = NoiseBox;
+        else if (t == 13 || t == 8)
+            type = NoiseFractal;
+        else if (t == 21)
+            type = NoiseTurbulence;
+        else if (t == 34)
+            type = NoiseRidged;
+        else
+            return maxonValue(t, p, octaves, gain, lacunarity, seed, cycles);
+    }
     if (type == NoiseBox)
     {
         float sum = 0.0f, amp = 1.0f, norm = 0.0f;
@@ -400,11 +417,13 @@ __device__ float3 distanceToSegment(float3 p, float3 a, float3 b)
 }
 
 __device__ float4 distanceShader(const GpuShaderOp& op, const ShadeCtx& ctx,
-                                 float3 nearColor, float3 farColor, float3 insideNear, float3 insideFar)
+                                 float3 nearColor, float3 farColor, float3 insideNear, float3 insideFar, float noise)
 {
     const uint32_t self = params.instanceCrypto && ctx.geom ? __float_as_uint(params.instanceCrypto[ctx.instance].x) : 0u;
     const float* ramp = params.shaderTable ? params.shaderTable + op.i[0] : nullptr;
-    const float* tree = ramp ? ramp + 5 * op.i[1] : nullptr;
+    const int falloffKeys = int(op.f[7]);
+    const float* falloff = ramp ? ramp + 5 * op.i[1] : nullptr;
+    const float* tree = falloff ? falloff + 3 * falloffKeys : nullptr;
     const float far = op.f[1];
     float best = far * far;
     float3 direction = f3(0.0f);
@@ -461,9 +480,30 @@ __device__ float4 distanceShader(const GpuShaderOp& op, const ShadeCtx& ctx,
     }
     const float distance = sqrtf(best);
     const float near = op.f[0];
-    const float t = far > near ? clamp01((distance - near) / (far - near)) : float(distance >= far);
-    if (op.f[6] != 0.0f)
+    float t = far > near ? clamp01((distance - near) / (far - near)) : float(distance >= far);
+    if (op.f[6] == 1.0f)
         return f4(direction, 1.0f);
+    // bvDistance's Falloff curve: how much there is (1 solid .. 0 empty) across near .. far. The colours and the
+    // gradient follow it (a straight line, the default, = as before).
+    const float amount = falloffKeys > 0 ? clamp01(curveValue(falloff, falloffKeys, 1, t).x) : 1.0f - t;
+    if (falloffKeys > 0)
+        t = 1.0f - amount;
+    if (op.f[6] == 2.0f)
+    {
+        // Alpha, broken up by the noise (0..1): an erosion threshold. Falloff Only: what is fully there stays and
+        // what is empty stays empty; only the part fading out is eaten into. All: holes in the solid part too.
+        float alpha = amount;
+        const float mode = op.f[8], strength = op.f[9], soft = op.f[10];
+        if (mode != 0.0f)
+        {
+            const float n = clamp01(noise);
+            const float eroded = clamp01((amount - n * (1.0f - soft)) / soft);
+            alpha = amount + (eroded - amount) * strength;
+            if (mode == 2.0f) // holes where the noise is under half the amount (amount 1: about half of a 0..1 noise)
+                alpha *= 1.0f + (clamp01((n - 0.5f * strength) / soft) - 1.0f) * strength;
+        }
+        return f4(alpha);
+    }
     float3 color;
     if (op.i[1] > 0)
         color = curveValue(ramp, op.i[1], 3, t);
@@ -564,6 +604,15 @@ __device__ bool attributeValue(const ShadeCtx& ctx, int slot, float4& out)
 }
 
 // Rotation by angles (turns) about X, then Y, then Z.
+// A world point in a projection's placement box space (-1..1 inside; 12 floats, row-major 3x4, in the
+// shader table at offset - 1).
+__device__ __forceinline__ float3 placementPoint(int offsetPlus1, float3 p)
+{
+    const float* m = params.shaderTable + (offsetPlus1 - 1);
+    return f3(m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+              m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]);
+}
+
 __device__ float3 rotateXYZ(float3 p, float rx, float ry, float rz)
 {
     if (rx != 0.0f)
@@ -658,7 +707,7 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
         switch (op.op)
         {
         case OpDistance:
-            r = distanceShader(op, ctx, rgb(in(0)), rgb(in(1)), rgb(in(2)), rgb(in(3)));
+            r = distanceShader(op, ctx, rgb(in(0)), rgb(in(1)), rgb(in(2)), rgb(in(3)), in(4).x);
             break;
         case OpFile:
         {
@@ -985,8 +1034,15 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
         }
         case OpNoise:
         {
-            float3 p = op.i[2] == NoiseUv ? f3(ctx.uv.x, ctx.uv.y, 0.0f) : (op.i[2] == NoiseWorld ? ctx.P : ctx.Po);
-            p = mul3(p, f3(op.f[9], op.f[10], op.f[11])) + f3(op.f[12], op.f[13], op.f[14]);
+            const bool fromInput = op.i[2] == NoiseFromInput;
+            float3 p;
+            if (fromInput)
+                p = rgb(in(2));
+            else
+            {
+                p = op.i[2] == NoiseUv ? f3(ctx.uv.x, ctx.uv.y, 0.0f) : (op.i[2] == NoiseWorld ? ctx.P : ctx.Po);
+                p = mul3(p, f3(op.f[9], op.f[10], op.f[11])) + f3(op.f[12], op.f[13], op.f[14]);
+            }
             p = p + f3(0.37f, 0.71f, 0.13f) * op.f[8]; // time
             const uint32_t seed = uint32_t(op.i[3]);
             if (op.f[6] != 0.0f)
@@ -994,7 +1050,13 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
                 const float3 q = p * (op.f[7] != 0.0f ? op.f[7] : 1.0f);
                 p = p + f3(perlin(q, seed + 11u), perlin(q, seed + 23u), perlin(q, seed + 37u)) * op.f[6];
             }
-            float v = noiseValue(uint32_t(op.i[0]), p, op.i[1], op.f[4], op.f[5], seed);
+            float v = noiseValue(uint32_t(op.i[0]), p, op.i[1], op.f[4], op.f[5], seed, fromInput ? op.f[11] : 0.0f);
+            if (fromInput)
+            {
+                if (op.f[9] != 0.0f)
+                    v = fabsf(v * 2.0f - 1.0f);
+                v += op.f[10];
+            }
             if (op.f[15] != 0.0f)
                 v = fminf(fmaxf((v - 0.5f) * (1.0f + op.f[15]) + 0.5f, 0.0f), 1.0f);
             const float span = op.f[2] - op.f[1];
@@ -1010,6 +1072,36 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
             r = f4(lerp3(a, b, v), v);
             break;
         }
+        case OpCoord:
+        {
+            float3 p = op.i[0] == NoiseUv ? f3(ctx.uv.x, ctx.uv.y, 0.0f) : (op.i[0] == NoiseWorld ? ctx.P : ctx.Po);
+            p = mul3(p + f3(op.f[9], op.f[10], op.f[11]), f3(op.f[0], op.f[1], op.f[2]));
+            p = rotateXYZ(p, op.f[6], op.f[7], op.f[8]) + f3(op.f[3], op.f[4], op.f[5]);
+            r = f4(p, 0.0f);
+            break;
+        }
+        case OpPattern:
+        {
+            float3 p = rgb(in(2));
+            if (op.f[11] > 0.0f && op.i[0] >= PatMandelbrot && op.i[0] <= PatMultibrot)
+            {
+                // A fractal is flat (x, y): in object / world space (f11 = 1 / 2) it lies across the axis the
+                // surface faces most, seen the right way round from that side (as Maya's top / front / side views).
+                const float3 n = op.f[11] > 1.5f ? ctx.N : ctx.No;
+                const float ax = fabsf(n.x), ay = fabsf(n.y), az = fabsf(n.z);
+                if (ay >= ax && ay >= az)
+                    p = f3(p.x, -p.z * copysignf(1.0f, n.y), p.y);
+                else if (ax >= az)
+                    p = f3(-p.z * copysignf(1.0f, n.x), p.y, p.x);
+                else
+                    p = f3(p.x * copysignf(1.0f, n.z), p.y, p.z);
+            }
+            float v = fminf(fmaxf(patternValue(op, p, in(3).x), 0.0f), 1.0f);
+            if (op.f[15] != 0.0f)
+                v = 1.0f - v;
+            r = f4(lerp3(rgb(in(0)), rgb(in(1)), v), v);
+            break;
+        }
         case OpAttribute:
         {
             float4 v;
@@ -1021,6 +1113,59 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
             if (op.i[1])
                 v.w = lum(rgb(v));
             r = f4(mul3(rgb(v), rgb(in(1))) + rgb(in(2)), v.w * op.f[0] + op.f[1]);
+            break;
+        }
+        case OpParticleInfo:
+        {
+            float4 v;
+            const bool has = attributeValue(ctx, op.i[0], v);
+            const bool sphere = ctx.geom && ctx.geom->type == GeomType::Spheres;
+            float x = 0.0f;
+            switch (op.i[1])
+            {
+            case ParticleIndex:
+                x = has ? v.x : (sphere ? float(ctx.prim) : 0.0f);
+                break;
+            case ParticleRandom:
+            {
+                // Stays with the particle while others are born and die: from its id, not its place in the list.
+                uint32_t h = has ? __float_as_uint(v.x) * 0x9E3779B1u
+                                 : (ctx.instance + 1u) * 0x85EBCA6Bu ^ (sphere ? ctx.prim * 0x9E3779B1u : 0u);
+                h = sgHash(h ^ 0x2545F491u);
+                x = sgRand(h);
+                break;
+            }
+            case ParticleAge:
+                x = has ? v.y : 0.0f;
+                break;
+            case ParticleLifetime:
+                x = has && v.z > 0.0f ? v.z : op.f[0];
+                break;
+            case ParticleAgeNormalized:
+            {
+                const float life = has && v.z > 0.0f ? v.z : op.f[0];
+                x = has && life > 0.0f ? clamp01(v.y / life) : 0.0f;
+                break;
+            }
+            case ParticleSize:
+                x = has ? v.w : 0.0f;
+                break;
+            case ParticleSpeed:
+                x = has ? v.w : 0.0f;
+                break;
+            case ParticleOpacity:
+                x = has ? v.w : 1.0f;
+                break;
+            case ParticleVelocity:
+            case ParticlePosition:
+                r = has ? f4(rgb(v), op.i[1] == ParticleVelocity ? v.w : 1.0f) : f4(0.0f);
+                break;
+            case ParticleColor:
+                r = has ? v : f4(1.0f);
+                break;
+            }
+            if (op.i[1] != ParticleVelocity && op.i[1] != ParticlePosition && op.i[1] != ParticleColor)
+                r = f4(x);
             break;
         }
         case OpJitter:
@@ -1086,62 +1231,105 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
         }
         case OpRoundCorners:
         {
-            // Rays across a sphere of the radius around the hit, each along one of three axes (the
-            // normal half the time, the two surface directions a quarter each), through a random point
-            // of the disc across that axis. Every surface found within the radius adds its normal,
-            // weighted by 1 / (how likely the three kinds of ray are to find a surface facing that way),
-            // so the sum is the surfaces' normals averaged by area (Cycles' Bevel node does the same).
-            const uint32_t rays = st.canTrace ? (ctx.bounce == 0 ? uint32_t(max(1, op.i[0])) : 1u) : 0u;
+            // Redshift's way (measured 2026-12-16, scratchpad rcal/: slabs 0.35 mm .. 2 cm thick, radius 0.5 / 1 cm,
+            // a wall on a floor; light kept below Redshift's sample clamp): rays run along the surface a tenth of the
+            // radius below it (they leave through outward edges) and above it (they meet inward corners, where
+            // objects join). A surface found whose normal differs is the other side of an edge: the normal turns
+            // towards it by half the angle between them x (1 - s)^1.92, s = distance to that surface's plane /
+            // radius (at the edge: halfway, as a bevel). The same whatever the thickness; walls thinner than the
+            // probe depth aren't found (Redshift too). f5: Min Edge Angle (BrianVision's own).
+            const uint32_t rays = st.canTrace ? (ctx.bounce == 0 ? uint32_t(max(2, op.i[0])) : 2u) : 0u;
             const float radius = fmaxf(op.f[0], 1e-4f);
+            const float depth = 0.095f * radius;
             float3 t, b;
             basis(ctx.N, t, b);
-            // The weighted sum waits in this op's own output register (free until the op ends).
+            // Sum of the turned normals' change (xyz) and the edges found (w), in this op's own output register.
             if (st.ray == 0)
                 reg[op.out] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (st.ray > 0 && st.answer > 0.0f)
             {
-                const float3 d = st.origin - ctx.P;
-                if (dot(d, d) < radius * radius && (op.i[1] == 0 || __float_as_uint(st.tMax) == ctx.instance))
+                const uint32_t hitInstance = __float_as_uint(st.tMax);
+                const bool below = ((st.ray - 1) & 1u) == 0; // (the ray just traced: even = from below)
+                bool counts = op.i[1] == 0 || hitInstance == ctx.instance;
+                float3 n2 = st.dir;
+                if (op.i[1] == 2)
                 {
-                    float3 nh = st.dir;
+                    // Clip Geo (mesh cut): only the other side of the cut (cut face vs original surface) is an edge.
+                    const float h = float(hitInstance);
+                    counts = h >= op.f[2] && h < op.f[4] && ((h >= op.f[3]) != (float(ctx.instance) >= op.f[3]));
                     if (!ctx.front)
-                        nh = nh * -1.0f; // the side the camera ray came from, as ctx.N
-                    const float pdf = 0.5f * fabsf(dot(nh, ctx.N)) + 0.25f * fabsf(dot(nh, t)) + 0.25f * fabsf(dot(nh, b));
-                    // Bell-shaped falloff with distance (f1 = its width as a fraction of the radius; 0 = even).
-                    const float sigma = op.f[1] * radius;
-                    const float fall = sigma > 0.0f ? __expf(-dot(d, d) / (2.0f * sigma * sigma)) : 1.0f;
-                    if (pdf > 1e-4f)
-                    {
-                        const float w = fall / pdf;
-                        reg[op.out] = make_float4(reg[op.out].x + nh.x * w, reg[op.out].y + nh.y * w, reg[op.out].z + nh.z * w, 0.0f);
-                    }
+                        n2 = n2 * -1.0f;
+                }
+                else if (op.i[1] == 3 && params.clipInfo)
+                {
+                    // Render-time Clip Geo: only the partner across the cut (a cutter that caps this receiver / a
+                    // receiver this cutter caps). A cutter's surface is a cut face seen from inside it: its normal
+                    // turns round (it faces out of the receiver's material, as the receiver's own surface does).
+                    const uint4 self = params.clipInfo[ctx.instance], other = params.clipInfo[hitInstance];
+                    counts = (self.x & other.z) || (self.z & other.x);
+                    if (other.w)
+                        n2 = n2 * -1.0f;
+                }
+                else if (!ctx.front)
+                    n2 = n2 * -1.0f; // the side the camera ray came from, as ctx.N
+                const float c = dot(n2, ctx.N);
+                const float3 way = st.origin - ctx.P;
+                const float ahead = dot(way, n2);
+                // From below: an edge is left through (its plane lies ahead along its normal); from above: a corner's
+                // other face is met from its front.
+                const bool sideOk = below ? ahead > 0.0f : ahead < 0.0f;
+                const float s = fabsf(ahead) / radius;
+                // Min Edge Angle (f5, degrees; 0 = every edge, as Redshift): gentler bends aren't edges (5 degree ramp).
+                const float bend = acosf(fmaxf(-1.0f, fminf(1.0f, c)));
+                const float keep = op.f[5] > 0.0f ? fminf(fmaxf((bend * (180.0f / kPi) - op.f[5]) * 0.1f + 0.5f, 0.0f), 1.0f) : 1.0f;
+                if (counts && sideOk && c < 0.95f && c > -0.5f && s < 1.0f && keep > 0.0f)
+                {
+                    const float3 u = normalize(n2 - ctx.N * c);
+                    const float turn = 0.5f * bend * __powf(1.0f - s, 1.92f) * keep;
+                    const float3 d = ctx.N * (cosf(turn) - 1.0f) + u * sinf(turn);
+                    reg[op.out] = make_float4(reg[op.out].x + d.x, reg[op.out].y + d.y, reg[op.out].z + d.z,
+                                              reg[op.out].w + 1.0f);
                 }
             }
             if (st.ray < rays)
             {
                 uint32_t s = sgHash(ctx.seed ^ (k * 7919u) ^ (st.ray * 104729u) ^ 0x2b1d34e5u);
-                const float pick = sgRand(s);
-                const float3 axis = pick < 0.5f ? ctx.N : pick < 0.75f ? t : b;
-                float3 u, v;
-                basis(axis, u, v);
-                const float rr = radius * sqrtf(sgRand(s)), phi = 2.0f * kPi * sgRand(s);
-                const float side = sgRand(s) < 0.5f ? 1.0f : -1.0f;
-                st.origin = ctx.P + (u * cosf(phi) + v * sinf(phi)) * rr + axis * (radius * side);
-                st.dir = axis * -side;
-                st.tMax = 2.0f * radius;
+                const float phi = 2.0f * kPi * sgRand(s);
+                const bool below = (st.ray & 1u) == 0;
+                st.origin = ctx.P + ctx.N * (below ? -depth : depth);
+                st.dir = t * cosf(phi) + b * sinf(phi);
+                st.tMax = radius;
                 ++st.ray;
                 st.needTrace = kTraceSurface;
                 st.pc = k;
                 return;
             }
             float3 nr = ctx.N;
-            const float3 sum = rgb(reg[op.out]);
-            if (dot(sum, sum) > 1e-12f)
-                nr = normalize(sum);
-            if (dot(nr, ctx.N) < 0.0f) // (opposite walls of a thin part can outweigh the surface itself)
-                nr = ctx.N;
+            if (reg[op.out].w > 0.0f)
+                nr = normalize(ctx.N + rgb(reg[op.out]) * (1.0f / reg[op.out].w));
             st.ray = 0;
             r = make_float4(0.5f + 0.5f * nr.x, 0.5f + 0.5f * nr.y, 0.5f + 0.5f * nr.z, 1.0f);
+            break;
+        }
+        case OpNormalTilt:
+        {
+            // The map's tilt (x / z, y / z of its normal) along the surface's u and v directions, around the given
+            // normal (as detailNormal applies a normal map around the shading normal).
+            float3 n = rgb(in(0)) * 2.0f - f3(1.0f);
+            n = dot(n, n) > 1e-12f ? normalize(n) : ctx.N;
+            float3 m = rgb(in(1)) * 2.0f - f3(1.0f);
+            if (op.i[0])
+                m.y = -m.y;
+            float3 tu = ctx.dpdu - n * dot(n, ctx.dpdu);
+            if (dot(tu, tu) > 1e-20f && m.z > 1e-4f)
+            {
+                tu = normalize(tu);
+                float3 tv = cross(n, tu);
+                if (dot(tv, ctx.dpdv) < 0.0f)
+                    tv = tv * -1.0f;
+                n = normalize(n + (tu * (m.x / m.z) + tv * (m.y / m.z)) * op.f[0]);
+            }
+            r = make_float4(0.5f + 0.5f * n.x, 0.5f + 0.5f * n.y, 0.5f + 0.5f * n.z, 1.0f);
             break;
         }
         case OpFlakes:
@@ -1170,18 +1358,47 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
         }
         case OpFauxVolume:
         {
-            const float3 dir = ctx.V * -1.0f;
+            // The way in: straight on from the camera, or (Blur Inside, f5) tipped at random within a cone, the same
+            // tip for every ray of this sample: averaged over a pixel's samples, holes and objects inside go soft.
+            float3 dir = ctx.V * -1.0f;
+            if (op.f[5] > 0.0f)
+            {
+                uint32_t s = sgHash(ctx.seed ^ (k * 6271u) ^ 0x5bd1e995u);
+                const float z = 2.0f * sgRand(s) - 1.0f, phi = 2.0f * kPi * sgRand(s), rxy = sqrtf(fmaxf(1.0f - z * z, 0.0f));
+                dir = normalize(dir + f3(rxy * cosf(phi), rxy * sinf(phi), z) * (op.f[5] * sqrtf(sgRand(s))));
+                const float dn = dot(dir, ctx.N);
+                if (dn > -0.05f)
+                    dir = normalize(dir - ctx.N * (dn + 0.05f) * 2.0f); // keep it going into the object
+            }
+            // f6 = 1 (Solid): hollows inside count as filled: the length runs to the LAST way out found along the
+            // ray (within Max Distance), kept in this op's own output register while the rays are traced.
+            const bool solid = op.f[6] > 0.5f;
             float value = 0.0f;
             if (st.canTrace && ctx.front)
             {
                 const float maxD = fmaxf(op.f[3], 1e-3f);
                 bool again = st.ray == 0, found = false;
                 float length = 0.0f;
+                if (st.ray == 0)
+                    reg[op.out].x = 0.0f;
                 if (st.ray > 0 && st.answer >= 0.0f)
                 {
                     // Another object inside (when asked), or a surface facing us (a fold of the same object): go on.
                     const bool other = op.i[0] != 0 && __float_as_uint(st.tMax) != ctx.instance;
-                    if ((other || dot(st.dir, dir) < 0.0f) && st.ray < 6)
+                    const bool entering = dot(st.dir, dir) < 0.0f;
+                    if (solid)
+                    {
+                        if (!other && !entering)
+                            reg[op.out].x = st.accum + st.answer; // a way out: the last one so far
+                        st.accum += st.answer + 1e-3f;
+                        again = st.accum < maxD && st.ray < 16;
+                        if (!again)
+                        {
+                            length = reg[op.out].x;
+                            found = length > 0.0f;
+                        }
+                    }
+                    else if ((other || entering) && st.ray < 6)
                     {
                         st.accum += st.answer + 1e-3f;
                         again = st.accum < maxD;
@@ -1191,6 +1408,12 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
                         found = true;
                         length = st.accum + st.answer;
                     }
+                }
+                else if (st.ray > 0 && solid)
+                {
+                    // Nothing further along: the last way out found is the far side.
+                    length = reg[op.out].x;
+                    found = length > 0.0f;
                 }
                 if (again)
                 {
@@ -1266,9 +1489,15 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
             if (op.i[0] == 5)
             {
                 // UV Projection: the point moved into the projection's frame (offset, turn, scale), then by kind.
-                float3 p = (op.i[1] == 1 ? ctx.Po : ctx.P) - f3(op.f[3], op.f[4], op.f[5]);
-                p = rotateXYZ(p, -op.f[6], -op.f[7], -op.f[8]);
-                p = mul3(p, f3(op.f[0], op.f[1], op.f[2]));
+                float3 p;
+                if (op.i[3] > 0)
+                    p = 0.5f * placementPoint(op.i[3], ctx.P); // placement box -1..1 -> the unit projection
+                else
+                {
+                    p = (op.i[1] == 1 ? ctx.Po : ctx.P) - f3(op.f[3], op.f[4], op.f[5]);
+                    p = rotateXYZ(p, -op.f[6], -op.f[7], -op.f[8]);
+                    p = mul3(p, f3(op.f[0], op.f[1], op.f[2]));
+                }
                 float2 uv;
                 const int kind = op.i[2];
                 if (kind == 2 || kind == 3 || kind == 4)
@@ -1311,16 +1540,30 @@ extern "C" __device__ void __direct_callable__graph(bv::GraphState* stp)
                 r = f4(0.0f);
                 break;
             }
-            float3 p = op.i[1] == 1 ? ctx.Po : ctx.P;
-            p = rotateXYZ(p, op.f[6], op.f[7], op.f[8]);
-            p = mul3(p, f3(op.f[0], op.f[1], op.f[2])) + f3(op.f[3], op.f[4], op.f[5]);
+            float3 p;
+            if (op.i[3] > 0)
+                p = 0.5f * placementPoint(op.i[3], ctx.P) + f3(0.5f); // the placement box holds one image
+            else
+            {
+                p = op.i[1] == 1 ? ctx.Po : ctx.P;
+                p = rotateXYZ(p, op.f[6], op.f[7], op.f[8]);
+                p = mul3(p, f3(op.f[0], op.f[1], op.f[2])) + f3(op.f[3], op.f[4], op.f[5]);
+            }
             ctx.uv = op.i[0] == 1 ? make_float2(p.z, p.y) : (op.i[0] == 2 ? make_float2(p.x, p.z) : make_float2(p.x, p.y));
             r = f4(0.0f);
             break;
         }
         case OpTriPlanar:
         {
-            const float3 n = op.i[1] == 1 ? ctx.No : (ctx.front ? ctx.N : -ctx.N);
+            float3 n = op.i[1] == 1 ? ctx.No : (ctx.front ? ctx.N : -ctx.N);
+            if (op.i[3] > 0)
+            {
+                // Placement box: the axes are the box's.
+                const float* m = params.shaderTable + (op.i[3] - 1);
+                const float3 wn = ctx.front ? ctx.N : -ctx.N;
+                n = normalize(f3(m[0] * wn.x + m[1] * wn.y + m[2] * wn.z, m[4] * wn.x + m[5] * wn.y + m[6] * wn.z,
+                                 m[8] * wn.x + m[9] * wn.y + m[10] * wn.z));
+            }
             const float sharp = fmaxf(1.0f, fmaxf(op.f[1], 1.0f) / fmaxf(op.f[0], 1e-3f));
             const float wx = powf(fabsf(n.x), sharp), wy = powf(fabsf(n.y), sharp), wz = powf(fabsf(n.z), sharp);
             const float inv = 1.0f / fmaxf(wx + wy + wz, 1e-8f);

@@ -1,0 +1,25 @@
+// Attribute Editor layout for bvNoiseLab (BrianVision's own node).
+
+global proc AEbvNoiseLabTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Noise Lab: the noises of Brian's After Effects NoiseLab effect (Perlin, simplex, cells, crackle, voronoi, waves, marble, wood) with fractal layering, plus escape-time fractals (Mandelbrot, Julia, Burning Ship, Tricorn, Multibrot). Out Alpha = the value, Out Color = Color 1 .. Color 2. Fractals in UV space fill one UV tile; in object / world space the whole set is Fractal Size cm across. Growth (0..1, keyframe it) grows the set out of its centre and builds up its detail; Zoom and Centre move about.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Pattern" -collapse false;
+        bvAEAdd("labType color1 color2 invert");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Noise" -collapse false;
+        bvAEAdd("fractal octaves lacunarity gain octaveTurn - jitter metric - warp warpScale - shape bands contrast brightness - seed evolution");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Fractal" -collapse false;
+        bvAEAdd("growth fractalSize - iterations zoom centerX centerY juliaX juliaY power insideValue");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Placement" -collapse false;
+        bvAEAdd("coordSource size uvRepeat coordScale coordOffset coordRotation");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

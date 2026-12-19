@@ -5,7 +5,7 @@ global proc AEbvFauxVolumeTemplate(string $nodeName)
     AEswatchDisplay $nodeName;
     editorTemplate -beginScrollLayout;
     editorTemplate -beginLayout "About" -collapse true;
-        editorTemplate -callCustom "bvAENote \"Faux Volume: a fake glow from inside the object, built up along the camera ray's way through it (no volume, no VDB). Plug Out Color into a material's Emission Color (and set its Emission Weight). Thick Parts Glow = a jelly-like inner glow; Thin Parts Glow = light in thin walls, rims and folds. Density is per cm.\"" "bvAENoteReplace";
+        editorTemplate -callCustom "bvAENote \"Faux Volume: a fake glow from inside the object, built up along the camera ray's way through it (no volume, no VDB). Plug Out Color into a material's Emission Color (and set its Emission Weight). Thick Parts Glow = a jelly-like inner glow; Thin Parts Glow = light in thin walls, rims and folds. Density is per cm. Inside: Solid fills hollows (chambers, overlapping parts) so the glow stays whole; Up to the First Way Out stops at the first inner wall. Blur Inside softens holes and objects seen inside (costs nothing extra; needs a few samples to smooth).\"" "bvAENoteReplace";
     editorTemplate -endLayout;
     editorTemplate -beginLayout "Glow" -collapse false;
         bvAEAdd("color intensity mode density densityMask");
@@ -14,7 +14,7 @@ global proc AEbvFauxVolumeTemplate(string $nodeName)
         bvAEAdd("noiseAmount noiseScale noiseOctaves noiseSeed");
     editorTemplate -endLayout;
     editorTemplate -beginLayout "Rays" -collapse false;
-        bvAEAdd("maxDistance sameObjectOnly");
+        bvAEAdd("inside blurInside - maxDistance sameObjectOnly");
     editorTemplate -endLayout;
     AEdependNodeTemplate $nodeName;
     editorTemplate -addExtraControls;

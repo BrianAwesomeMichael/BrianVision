@@ -165,7 +165,9 @@ void renderMaterialPreview(const MObject& material, int res, std::vector<float>&
     bv::Material m = translateMaterial(material, scratch);
     if (m.blendBase >= 0 && size_t(m.blendBase) < scratch.scene.materials.size())
         m = scratch.scene.materials[m.blendBase]; // a material blender's swatch shows its base
-    g_swatchRenderer->setScene(swatchScene(m, scratch.scene.shaderNodes));
+    bv::Scene scene = swatchScene(m, scratch.scene.shaderNodes);
+    scene.mnodes = scratch.scene.mnodes; // (bvMNode outputs point into it)
+    g_swatchRenderer->setScene(scene);
     bv::RenderSettings settings;
     settings.width = uint32_t(res);
     settings.height = uint32_t(res);

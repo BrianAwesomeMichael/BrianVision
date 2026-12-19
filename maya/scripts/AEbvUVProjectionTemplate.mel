@@ -10,6 +10,9 @@ global proc AEbvUVProjectionTemplate(string $nodeName)
         editorTemplate -label "Color" -addControl "color" "bvAEUpdateDims";
         editorTemplate -label "Alpha" -addControl "alpha" "bvAEUpdateDims";
     editorTemplate -endLayout;
+    editorTemplate -beginLayout "Placement" -collapse false;
+        editorTemplate -callCustom "bvAEPlacementNew" "bvAEPlacementReplace" "placementMatrix";
+    editorTemplate -endLayout;
     editorTemplate -beginLayout "Coordinates" -collapse false;
         editorTemplate -label "Projection Type" -addControl "proj_type" "bvAEUpdateDims";
         editorTemplate -label "Coord Space" -addControl "coord_space" "bvAEUpdateDims";

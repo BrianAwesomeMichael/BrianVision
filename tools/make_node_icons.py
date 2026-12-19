@@ -25,10 +25,6 @@ GLYPHS = {
     # Fresnel: a ball bright at its rim.
     "bvFresnel": f'''<circle cx="32" cy="32" r="17" fill="#0B4F63"/>
       <circle cx="32" cy="32" r="17" {W} stroke-width="6"/>''',
-    # Noise: wobbly lines.
-    "bvNoise": f'''<path d="M 14 24 q 6 -8 12 0 t 12 0 t 12 0" {W}/>
-      <path d="M 14 34 q 6 -8 12 0 t 12 0 t 12 0" {W} opacity="0.75"/>
-      <path d="M 14 44 q 6 -8 12 0 t 12 0 t 12 0" {W} opacity="0.5"/>''',
     # Colour correction: red, green and blue circles overlapping.
     "bvColorCorrection": '''<circle cx="26" cy="27" r="11" fill="#FF5A5A" opacity="0.9"/>
       <circle cx="38" cy="27" r="11" fill="#5AE07A" opacity="0.9"/>
@@ -68,6 +64,9 @@ GLYPHS = {
       <path d="M 32 14 A 18 18 0 0 1 50 32 L 32 32 Z" fill="#C080FF"/>
       <path d="M 32 50 A 18 18 0 0 1 14 32 L 32 32 Z" fill="#4080C0"/>
       <circle cx="32" cy="32" r="18" fill="none" stroke="#FFFFFF" stroke-width="3"/>''',
+    # Bump map: one bump profile over its base line.
+    "bvBumpMap": f'''<path d="M 10 38 q 7 -18 14 0 t 14 0 t 14 0" {W}/>
+      <path d="M 10 48 L 54 48" {W} stroke-width="3" opacity="0.7"/>''',
     # Bump blender: two bump profiles stacked.
     "bvBumpBlender": f'''<path d="M 12 28 q 5 -9 10 0 t 10 0 t 10 0 t 10 0" {W}/>
       <path d="M 12 42 q 7 -11 14 0 t 14 0 t 14 0" {W} opacity="0.7"/>
@@ -172,6 +171,29 @@ GLYPHS = {
     # Shader switch: three inputs, one picked.
     "bvShaderSwitch": f'''<circle cx="16" cy="20" r="4" {F}/><circle cx="16" cy="32" r="4" {F}/><circle cx="16" cy="44" r="4" {F}/>
       <path d="M 20 32 L 40 32 M 40 32 L 50 32" {W}/><circle cx="48" cy="32" r="5" {F}/>''',
+    # Add shader: two balls joined by a plus.
+    "bvAddShader": f'''<circle cx="16" cy="32" r="9" {F}/><circle cx="48" cy="32" r="9" {F} opacity="0.6"/>
+      <path d="M 32 25 L 32 39 M 25 32 L 39 32" {W}/>''',
+    # Particle info: a spray of dots, one picked out.
+    "bvParticleInfo": f'''<circle cx="18" cy="44" r="4" {F}/><circle cx="28" cy="30" r="5" {F}/><circle cx="40" cy="40" r="3" {F}/>
+      <circle cx="44" cy="20" r="7" fill="none" stroke="#FFFFFF" stroke-width="3"/><circle cx="44" cy="20" r="3" {F}/>''',
+    # Noise: wobbly lines.
+    "bvNoise": f'''<path d="M 14 24 q 6 -8 12 0 t 12 0 t 12 0" {W}/>
+      <path d="M 14 34 q 6 -8 12 0 t 12 0 t 12 0" {W} opacity="0.75"/>
+      <path d="M 14 44 q 6 -8 12 0 t 12 0 t 12 0" {W} opacity="0.5"/>''',
+    # Noise Lab: a Mandelbrot-like outline.
+    "bvNoiseLab": f'''<circle cx="38" cy="32" r="11" {F}/><circle cx="23" cy="32" r="6" {F}/><circle cx="15" cy="32" r="2.5" {F}/>
+      <circle cx="38" cy="18" r="3" {F}/><circle cx="38" cy="46" r="3" {F}/>''',
+    # Tissue: muscle bundles with fibre lines.
+    "bvTissue": f'''<path d="M 12 22 Q 32 14 52 22" {W}/><path d="M 12 32 Q 32 24 52 32" {W}/><path d="M 12 42 Q 32 34 52 42" {W}/>
+      <path d="M 18 48 Q 30 44 46 50" {W} opacity="0.6"/>''',
+    # Surface Pattern: a woven grid.
+    "bvSurfacePattern": f'''<rect x="14" y="16" width="16" height="7" {F}/><rect x="34" y="16" width="16" height="7" {F} opacity="0.6"/>
+      <rect x="14" y="28" width="16" height="7" {F} opacity="0.6"/><rect x="34" y="28" width="16" height="7" {F}/>
+      <rect x="14" y="40" width="16" height="7" {F}/><rect x="34" y="40" width="16" height="7" {F} opacity="0.6"/>''',
+    # MNode: a small node network (three boxes wired into one).
+    "bvMNode": f'''<rect x="10" y="14" width="14" height="10" rx="2" {F}/><rect x="10" y="40" width="14" height="10" rx="2" {F}/>
+      <rect x="40" y="27" width="14" height="10" rx="2" {F}/><path d="M 24 19 Q 32 19 40 32" {W}/><path d="M 24 45 Q 32 45 40 32" {W}/>''',
 }
 
 BADGE = '''<?xml version="1.0" encoding="UTF-8"?>

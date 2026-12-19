@@ -111,6 +111,10 @@ def run(output):
     cmds.currentTime(1)
     cmds.bvRenderView(ipr=True, camera=top, width=200, height=200, samples=16)
     try:
+        # Updates wait while the first upload is still running: let it finish first.
+        deadline = time.monotonic() + 60
+        while json.loads(cmds.bvRenderView(status=True)).get("preparing") and time.monotonic() < deadline:
+            time.sleep(0.1)
         cmds.setAttr(bore + ".translateX", -0.9)
         update = cmds.bvRenderView(update=True)
         assert update == "full", update

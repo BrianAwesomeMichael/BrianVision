@@ -48,7 +48,7 @@ def distance_node(name, targets, far, native=True):
 
     node = cmds.shadingNode("bvDistance" if native else "RedshiftDistance", asTexture=True, name=name)
     if native:
-        group = cmds.sets(targets, name=name + "Targets")
+        group = cmds.sets(targets, name="bvDistanceSet#")
     else:
         cmds.setAttr(node + ".includeMode", 3)
         group = cmds.createNode("RedshiftTraceSet", name=name + "Targets")

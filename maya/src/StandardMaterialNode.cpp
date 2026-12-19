@@ -6,17 +6,13 @@
 #include <maya/MDataHandle.h>
 #include <maya/MFloatVector.h>
 #include <maya/MFnNumericAttribute.h>
-#include <maya/MFragmentManager.h>
-#include <maya/MViewport2Renderer.h>
 
-#include <cstdlib>
 
 const MTypeId StandardMaterialNode::id(0x001434E2);
 const MString StandardMaterialNode::typeName("bvStandardMaterial");
 const MString StandardMaterialNode::drawDbClassification("drawdb/shader/surface/bvStandardMaterial");
 const MString StandardMaterialNode::classification(
     "rendernode/brianvision/shader/surface:shader/surface:drawdb/shader/surface/bvStandardMaterial:swatch/bvSwatch");
-const MString StandardMaterialOverride::registrantId("BrianVisionPlugin");
 
 MObject StandardMaterialNode::aBaseColor;
 MObject StandardMaterialNode::aOutColor;
@@ -168,75 +164,4 @@ MStatus StandardMaterialNode::compute(const MPlug& plug, MDataBlock& data)
     out.asFloatVector() = c;
     out.setClean();
     return MS::kSuccess;
-}
-
-namespace
-{
-const char* kOpenPbrFragment = "mayaOpenPBRSurface";
-
-bool openPbrAvailable()
-{
-#pragma warning(suppress : 4996) // getenv: read-only use, fine
-    const char* forceLambert = std::getenv("BV_VIEWPORT_LAMBERT");
-    if (forceLambert && forceLambert[0] == '1')
-        return false;
-    MHWRender::MRenderer* renderer = MHWRender::MRenderer::theRenderer();
-    const MHWRender::MFragmentManager* fragments = renderer ? renderer->getFragmentManager() : nullptr;
-    return fragments && fragments->hasFragment(kOpenPbrFragment);
-}
-} // namespace
-
-StandardMaterialOverride::StandardMaterialOverride(const MObject& obj)
-    : MPxSurfaceShadingNodeOverride(obj), openPbr_(openPbrAvailable())
-{
-}
-
-MString StandardMaterialOverride::fragmentName() const
-{
-    return openPbr_ ? kOpenPbrFragment : "mayaLambertSurface";
-}
-
-MString StandardMaterialOverride::primaryColorParameter() const
-{
-    return openPbr_ ? "baseColor" : "color";
-}
-
-void StandardMaterialOverride::getCustomMappings(MHWRender::MAttributeParameterMappingList& mappings)
-{
-    auto map = [&](const char* parameter, const char* attribute) {
-        mappings.append(MHWRender::MAttributeParameterMapping(parameter, attribute, true, true));
-    };
-    if (!openPbr_)
-    {
-        // The Lambert's "color" reads our base_color (and a connected texture).
-        map("color", "base_color");
-        return;
-    }
-    // OpenPBR viewport shader inputs <- our (Redshift-style) attributes. Left out: thin film
-    // (the viewport wants micrometres, ours are nanometres), opacity (ours is a colour), bump.
-    map("baseWeight", "base_color_weight");
-    map("baseColor", "base_color");
-    map("baseMetalness", "metalness");
-    map("specularWeight", "refl_weight");
-    map("specularColor", "refl_color");
-    map("specularRoughness", "refl_roughness");
-    map("specularIOR", "refl_ior");
-    map("specularRoughnessAnisotropy", "refl_aniso");
-    map("transmissionWeight", "refr_weight");
-    map("transmissionColor", "refr_color");
-    map("transmissionDepth", "ss_depth");
-    map("subsurfaceWeight", "ms_amount");
-    map("subsurfaceColor", "ms_color");
-    map("subsurfaceRadius", "ms_radius_scale");
-    map("subsurfaceRadiusScale", "ms_radius");
-    map("fuzzWeight", "sheen_weight");
-    map("fuzzColor", "sheen_color");
-    map("fuzzRoughness", "sheen_roughness");
-    map("coatWeight", "coat_weight");
-    map("coatColor", "coat_color");
-    map("coatRoughness", "coat_roughness");
-    map("coatIOR", "coat_ior");
-    map("emissionLuminance", "emission_weight");
-    map("emissionColor", "emission_color");
-    map("geometryThinWalled", "refr_thin_walled");
 }

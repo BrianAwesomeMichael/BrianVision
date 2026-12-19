@@ -25,6 +25,7 @@ __constant__ LaunchParams params;
 #include "standard_material.h"
 #include "textures.h"
 #include "shader_graph.h"
+#include "mnode_gpu.h"
 
 namespace
 {
@@ -80,6 +81,7 @@ struct HitShading
     float4 insideSphere;
     uint32_t insideMaterial, insideInstance;
     uint32_t pixel; // the camera sample's pixel (custom passes are added from the graph hit program)
+    uint32_t stratum;
 };
 
 // Order of the GpuTexRef members of GpuMaterial (they're read as one array).
@@ -217,24 +219,116 @@ __device__ __forceinline__ void traceInto(Hit* out, float3 origin, float3 dir, f
     uint32_t p0, p1, p2 = shade, p3 = seed;
     packPointer(out, p0, p1);
     optixTrace(params.scene, origin, dir, 0.0f, tMax, time, OptixVisibilityMask(mask),
-               params.cutoutAnyHit ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2, p3);
+               (params.cutoutAnyHit || params.clipInfo) ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0,
+               p1, p2, p3);
 }
 
 // shade / seed: see kShade (0 = just find the surface).
 __device__ __forceinline__ Hit traceClosest(float3 origin, float3 dir, float tMax, float time, uint32_t shade = 0,
-                                           uint32_t seed = 0, HitShading* shading = nullptr)
+                                           uint32_t seed = 0, HitShading* shading = nullptr, uint32_t mask = 255u)
 {
     Hit hit;
     hit.found = 0;
     hit.shading = shading;
     uint32_t p0, p1, p2 = shade, p3 = seed;
     packPointer(&hit, p0, p1);
-    optixTrace(params.scene, origin, dir, 0.0f, tMax, time, OptixVisibilityMask(255),
-               OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2, p3);
+    optixTrace(params.scene, origin, dir, 0.0f, tMax, time, OptixVisibilityMask(mask),
+               params.clipInfo ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2, p3);
     return hit;
 }
 
 constexpr uint32_t kShadowProbe = 0x80000000u; // __anyhit__shadow runs for probeMedia (nested glass), not a shadow
+constexpr uint32_t kClipOnly = 0x20000000u;    // ... for traceBlocked: only leaves out clipped-away surface
+
+// Render-time Clip Geo: the direction of the "am I inside?" rays (not along any axis or diagonal, so the ray
+// doesn't run along the edges of boxy models).
+__device__ __forceinline__ float3 clipRayDir() { return f3(0.48017f, 0.59986f, 0.64003f); }
+
+// Is p inside one of the shapes (bits: cutters with clipTrees, receivers with clipReceiverTrees)? Counts the
+// triangles a ray from p crosses (odd = inside), walking each shape's tree (LaunchParams::clipTable) without a stack.
+__device__ __noinline__ bool clipInside(float3 p, uint32_t cutters, const uint2* trees)
+{
+    const float3 dir = clipRayDir();
+    const float3 inv = f3(1.0f / dir.x, 1.0f / dir.y, 1.0f / dir.z);
+    while (cutters)
+    {
+        const int c = __ffs(cutters) - 1;
+        cutters &= cutters - 1;
+        const uint2 tr = trees[c];
+        const float* tree = params.clipTable + tr.x;
+        uint32_t crossings = 0;
+        for (uint32_t offset = 0; offset < tr.y;)
+        {
+            const float* node = tree + offset;
+            const float3 a0 = (f3(node[0], node[1], node[2]) - p) * inv;
+            const float3 a1 = (f3(node[3], node[4], node[5]) - p) * inv;
+            const float tNear = fmaxf(fmaxf(fminf(a0.x, a1.x), fminf(a0.y, a1.y)), fmaxf(fminf(a0.z, a1.z), 0.0f));
+            const float tFar = fminf(fminf(fmaxf(a0.x, a1.x), fmaxf(a0.y, a1.y)), fmaxf(a0.z, a1.z));
+            if (tNear > tFar)
+            {
+                offset = __float_as_uint(node[6]);
+                continue;
+            }
+            const int count = int(node[7]);
+            offset += kDistanceBounds + count * kDistanceTriangle;
+            const float* tri = node + kDistanceBounds;
+            for (int k = 0; k < count; ++k, tri += kDistanceTriangle)
+            {
+                const float3 v0 = f3(tri[0], tri[1], tri[2]);
+                const float3 e1 = f3(tri[3], tri[4], tri[5]) - v0, e2 = f3(tri[6], tri[7], tri[8]) - v0;
+                const float3 q = cross(dir, e2);
+                const float det = dot(e1, q);
+                if (fabsf(det) < 1e-20f)
+                    continue;
+                const float invDet = 1.0f / det;
+                const float3 s0 = p - v0;
+                const float u = dot(s0, q) * invDet;
+                if (u < 0.0f || u > 1.0f)
+                    continue;
+                const float3 r = cross(s0, e1);
+                const float v = dot(dir, r) * invDet;
+                if (v < 0.0f || u + v > 1.0f)
+                    continue;
+                if (dot(e2, r) * invDet > 0.0f)
+                    ++crossings;
+            }
+        }
+        if (crossings & 1u)
+            return true;
+    }
+    return false;
+}
+
+// __anyhit__shadow's part for render-time Clip Geo, for every kind of ray: 1 = ignore this hit (a receiver's
+// surface inside one of its cutters; a cutter's surface outside the receivers it cuts, or inside another of their
+// cutters: so the cut faces are there for shadows, AO and subsurface too), 2 = accept it as it is (camera / bounce
+// rays without cut-outs passed here; traceBlocked), 0 = go on as usual.
+__device__ __noinline__ uint32_t clipAnyHit()
+{
+    const uint4 ci = params.clipInfo[optixGetInstanceId()];
+    if (ci.y | ci.w)
+    {
+        const float3 p = optixGetWorldRayOrigin() + optixGetWorldRayDirection() * optixGetRayTmax();
+        if (ci.y && clipInside(p, ci.y, params.clipTrees))
+            return 1;
+        if (ci.w && !clipInside(p, ci.z, params.clipReceiverTrees))
+            return 1;
+    }
+    if (!(optixGetRayFlags() & OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT))
+        return params.cutoutAnyHit ? 0u : 2u;
+    return (optixGetPayload_3() & kClipOnly) ? 2u : 0u;
+}
+
+// Subsurface: the same body? (A Clip Geo receiver and its cut faces are one: the walk may leave through either.)
+__device__ __forceinline__ bool sameBody(uint32_t a, uint32_t b)
+{
+    if (a == b)
+        return true;
+    if (!params.clipInfo)
+        return false;
+    const uint4 x = params.clipInfo[a], y = params.clipInfo[b];
+    return (x.x & y.z) || (x.z & y.x) || (x.z & y.z) || (x.x && x.x == y.x); // (cut faces of one receiver too)
+}
 
 struct ProbeResult
 {
@@ -481,10 +575,11 @@ constexpr bool kVolumes = true;
 // Anything at all within tMax (ambient occlusion): no hit programs run, the first surface found ends it.
 __device__ bool bv::traceBlocked(float3 origin, float3 dir, float tMax, float time)
 {
-    uint32_t r = 0, g = 0, b = 0, flags = 0;
+    uint32_t r = 0, g = 0, b = 0, flags = kClipOnly;
     optixTrace(params.scene, origin, dir, 0.0f, tMax, time, OptixVisibilityMask(VisAO),
-               OPTIX_RAY_FLAG_DISABLE_ANYHIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1,
-               1, r, g, b, flags);
+               (params.clipInfo ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT) | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT |
+                   OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT,
+               0, 1, 1, r, g, b, flags);
     return !(flags & kShadowReachedLight);
 }
 
@@ -543,7 +638,7 @@ template <bool kFull = false>
 __device__ ResolvedMaterial resolveMaterial(const GpuMaterial& m, const Hit& hit, const ShadeCtx& ctx)
 {
     const GpuTexRef* refs = &m.baseColorTex;
-    const uint32_t fromGraph = m.graphInputs;
+    const uint32_t fromGraph = m.graphInputs | m.networkInputs;
     const HitShading& sh = *hit.shading;
     auto graphValue = [&](uint32_t k) { return sh.graph[k]; };
     auto inputColor = [&](const GpuTexRef& ref, const ShadeCtx& c, float3 value) {
@@ -634,6 +729,25 @@ __device__ __forceinline__ float3 keepReflectionAbove(float3 n, float3 ng, float
 }
 
 // Bump maps made by node graphs: step in uv (with the matching step in space) between heights.
+__device__ __forceinline__ bool hasPart(const GpuMaterial& m, unsigned k)
+{
+    return (m.networkParts & (1u << k)) != 0;
+}
+
+__device__ __forceinline__ mnode::Result evaluateNetwork(const GpuMaterial& m, const ShadeCtx& c, unsigned requested)
+{
+    MNodeCall call;
+    call.program = m.network;
+    call.point.position = {c.Po.x, c.Po.y, c.Po.z};
+    call.point.normal = {c.No.x, c.No.y, c.No.z};
+    call.point.u = c.uv.x;
+    call.point.v = c.uv.y;
+    call.requested = requested;
+    call.footprint = c.uvFootprint;
+    optixDirectCall<void, MNodeCall*>(m.network->callable, &call);
+    return call.result;
+}
+
 constexpr float kGraphBumpStep = 1.0f / 2048.0f;
 
 // Applies normal and bump maps to the (outward) shading normal n.
@@ -655,12 +769,12 @@ __device__ float3 detailNormal(const GpuMaterial& m, const Hit& hit, const Shade
             n = normalize(lerp(n, mapped, m.normalMapStrength));
         }
     }
-    if (m.bumpMapTex.texture >= 0 || m.bumpMapTex.program >= 0)
+    if (m.networkBump != 0xff || m.bumpMapTex.texture >= 0 || m.bumpMapTex.program >= 0)
     {
         // Height differences one texel apart, turned into a tilt of the surface.
         const GpuTexRef& ref = m.bumpMapTex;
         float du = kGraphBumpStep, dv = kGraphBumpStep, h0, hu, hv;
-        if (ref.program >= 0)
+        if (m.networkBump != 0xff || ref.program >= 0)
         {
             const float* h = hit.shading->bumpHeight;
             h0 = h[0];
@@ -1181,7 +1295,7 @@ __device__ bool subsurfaceWalk(const ResolvedMaterial& m, float4 sphere, float3 
             for (int k = 0; k < 8 && hit.found; ++k)
             {
                 const float facing = dot(hit.geomNormal, dir);
-                bool pass = hit.instance != instance && !(anyObject && params.materials[hit.materialId].subsurfaceWeight > 0.0f) && !backAny;
+                bool pass = !sameBody(hit.instance, instance) && !(anyObject && params.materials[hit.materialId].subsurfaceWeight > 0.0f) && !backAny;
                 float jump = 1e-4f;
                 if (backProbe)
                     pass = pass || facing <= 0.0f;
@@ -1200,7 +1314,7 @@ __device__ bool subsurfaceWalk(const ResolvedMaterial& m, float4 sphere, float3 
                 skipped += hit.distance + jump;
                 hit = traceClosest(pos + dir * skipped, dir, t - skipped, time);
             }
-            if (hit.found && (backAny || hit.instance == instance || (anyObject && params.materials[hit.materialId].subsurfaceWeight > 0.0f)))
+            if (hit.found && (backAny || sameBody(hit.instance, instance) || (anyObject && params.materials[hit.materialId].subsurfaceWeight > 0.0f)))
                 hit.distance += skipped;
             else
                 hit.found = 0;
@@ -1930,6 +2044,11 @@ __device__ __forceinline__ void renderPixel()
         HitShading shading; // node-graph results of the current hit
         shading.insideSphere = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         shading.pixel = pixel;
+        if (params.networkSamples)
+        {
+            const unsigned side = params.networkGrid;
+            shading.stratum = min(unsigned(pixelUv.y * side), side - 1) * side + min(unsigned(pixelUv.x * side), side - 1);
+        }
         NestedState nested; // (kNested programs: see NestedState)
         nested.count = 0;
         float3 firstBounceLight = f3(0.0f);
@@ -2208,6 +2327,10 @@ __device__ __forceinline__ void renderPixel()
             setFootprint(ctx, coneWidth, hit.dpdu, hit.dpdv, dir, hit.geomNormal, bounce);
             const ResolvedMaterial mat = resolveMaterial<kHair>(gm, hit, ctx);
 
+            // Material blender: the picked material stands for the whole blend (see pickBlendedMaterial). Before the
+            // opacity test, so what shows through a see-through pick is weighted too (an Add Shader's see-through part).
+            throughput *= hit.blendScale;
+
             // Opacity: pass straight through by chance. Doesn't count as a bounce.
             const float3 ng = front ? hit.geomNormal : -hit.geomNormal;
             // (With LaunchParams::cutoutAnyHit the any-hit program already let the ray through cut-out parts of
@@ -2222,8 +2345,6 @@ __device__ __forceinline__ void renderPixel()
                 --bounce; // unsigned wrap is fine: the loop's ++ brings it back
                 continue;
             }
-            // Material blender with additive layers: the picked material stands for the sum (see pickBlendedMaterial).
-            throughput *= hit.blendScale;
 
             // Nested glass: what is on each side of this surface, from what the path is inside.
             NestedStep nestedStep;
@@ -2641,7 +2762,7 @@ extern "C" __global__ void __raygen__displace()
     ctx.rayLength = 0.0f;
     ctx.front = true;
     const float span = m.displacementOldMax - m.displacementOldMin;
-    if (m.displacementVector)
+    if (m.displacementVector && m.networkDisplace == 0xff)
     {
         // Vector displacement: three directions at once.
         const float3 raw = inputColor<false>(m.displacementTex, ctx, f3(0.0f));
@@ -2664,7 +2785,9 @@ extern "C" __global__ void __raygen__displace()
         job.out[i] = moved;
         return;
     }
-    const float v = inputValue<false>(m.displacementTex, ctx, 0.0f);
+    const float v = m.networkDisplace != 0xff
+                        ? evaluateNetwork(m, ctx, 1u << m.networkDisplace).value[m.networkDisplace].x
+                        : inputValue<false>(m.displacementTex, ctx, 0.0f);
     const float t = span != 0.0f ? (v - m.displacementOldMin) / span : 0.0f;
     const float d = (m.displacementNewMin + t * (m.displacementNewMax - m.displacementNewMin)) * m.displacementScale * job.scale;
     job.out[i] = p + n * d;
@@ -2758,10 +2881,53 @@ __device__ __forceinline__ float2 anyHitUv(const HitGroupData& d)
     return uv;
 }
 
+// Cutout and shadow rays need the same object normal as the material's triplanar projection.
+__device__ __forceinline__ float3 networkNormal(const HitGroupData& d, float3 point);
+
+// A network's opacity channel at an any-hit (cut-outs, shadows). Not inlined: a call into the network written at
+// these places made every node-graph render slower.
+__device__ __noinline__ float networkOpacity(const GpuMaterial& m, const HitGroupData& d, ShadeCtx c)
+{
+    c.No = networkNormal(d, c.Po);
+    return evaluateNetwork(m, c, 1u << m.networkOpacity).value[m.networkOpacity].x;
+}
+
+__device__ __forceinline__ float3 networkNormal(const HitGroupData& d, float3 point)
+{
+    const unsigned index = optixGetPrimitiveIndex();
+    if (d.type == GeomType::Spheres)
+    {
+        const float4 sphere = d.spheres[index];
+        return normalize(point - f3(sphere.x, sphere.y, sphere.z));
+    }
+    if (d.type == GeomType::Triangles)
+    {
+        const uint3 t = d.indices[index];
+        const float2 b = optixGetTriangleBarycentrics();
+        const float3 n = d.normals
+            ? d.normals[t.x] * (1 - b.x - b.y) + d.normals[t.y] * b.x + d.normals[t.z] * b.y
+            : cross(d.positions[t.y] - d.positions[t.x], d.positions[t.z] - d.positions[t.x]);
+        if (dot(n, n) > 1e-20f) return normalize(n);
+    }
+    return normalize(-optixGetObjectRayDirection());
+}
+
 extern "C" __global__ void __anyhit__shadow()
 {
     const HitGroupData& d = *reinterpret_cast<const HitGroupData*>(optixGetSbtDataPointer());
     const GpuMaterial& m = params.materials[d.materialId];
+    // Render-time Clip Geo (one call: scenes without it pay a branch only).
+    if (params.clipInfo)
+    {
+        const uint32_t clip = clipAnyHit();
+        if (clip == 1)
+        {
+            optixIgnoreIntersection();
+            return;
+        }
+        if (clip == 2)
+            return;
+    }
     // (First: these rays' payload 3 is a random seed, not the shadow / probe flags tested below.)
     if (!(optixGetRayFlags() & OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT))
     {
@@ -2769,11 +2935,11 @@ extern "C" __global__ void __anyhit__shadow()
         // (opacity = the chance the surface is there), so a ray through a stack of see-through cards costs one
         // trace instead of a trip through the path loop per card. Accepting = returning.
         if (d.type == GeomType::Spheres ||
-            (m.opacity >= 1.0f && m.opacityTex.texture < 0 && m.opacityTex.program < 0))
+            (m.opacity >= 1.0f && m.opacityTex.texture < 0 && m.opacityTex.program < 0 && m.networkOpacity == 0xff))
             return;
         ShadeCtx c;
         c.uv = anyHitUv(d);
-        if (m.opacityTex.program >= 0)
+        if (m.networkOpacity != 0xff || m.opacityTex.program >= 0)
         {
             c.V = -optixGetWorldRayDirection();
             c.P = optixGetWorldRayOrigin() + optixGetWorldRayDirection() * optixGetRayTmax();
@@ -2808,7 +2974,7 @@ extern "C" __global__ void __anyhit__shadow()
             c.rayLength = optixGetRayTmax();
             c.front = optixIsFrontFaceHit();
         }
-        const float o = clamp01(inputValue<false>(m.opacityTex, c, m.opacity));
+        const float o = clamp01(m.networkOpacity != 0xff ? networkOpacity(m, d, c) : inputValue<false>(m.opacityTex, c, m.opacity));
         if (o >= 1.0f)
             return;
         const uint32_t h = pcgHash(optixGetPayload_3() ^ (optixGetPrimitiveIndex() * 0x9E3779B9u) ^
@@ -2840,7 +3006,7 @@ extern "C" __global__ void __anyhit__shadow()
         optixIgnoreIntersection();
         return;
     }
-    const bool graph = m.opacityTex.program >= 0 || m.transmissionColorTex.program >= 0;
+    const bool graph = m.networkOpacity != 0xff || m.opacityTex.program >= 0 || m.transmissionColorTex.program >= 0;
     const bool textured = m.opacityTex.texture >= 0 || m.transmissionColorTex.texture >= 0 || graph;
     ShadeCtx ctx;
     ctx.uv = textured ? anyHitUv(d) : make_float2(0.0f, 0.0f);
@@ -2863,7 +3029,7 @@ extern "C" __global__ void __anyhit__shadow()
         ctx.rayLength = optixGetRayTmax();
         ctx.front = true;
     }
-    const float opacity = clamp01(inputValue<false>(m.opacityTex, ctx, m.opacity));
+    const float opacity = clamp01(m.networkOpacity != 0xff ? networkOpacity(m, d, ctx) : inputValue<false>(m.opacityTex, ctx, m.opacity));
     // With caustics on, solid glass blocks shadow rays (its light comes through refracted paths);
     // thin-walled glass still lets them through.
     float through = (params.caustics && !m.thinWalled)
@@ -2990,6 +3156,88 @@ __device__ uint32_t pickBlendedMaterial(const GpuMaterial& b, const Hit& hit, co
 // Done here rather than in the ray generation: a call to the graph program inside the path loop
 // slows every render by ~4%, graphs or not.
 // kStores: also write the material's custom passes (Store ... To AOV); only the *Stores closest hits.
+// The material's Michelangelo network (mnode) at a closest hit: its channels into the inputs wired to them, the bump
+// channel's heights.
+__device__ __forceinline__ void runNetwork(const GpuMaterial& m, Hit* hit, HitShading& sh, const ShadeCtx& ctx,
+                                        uint32_t materialId)
+{
+    // Each channel the material uses goes to the inputs wired to it (networkSlots); the bump channel's height
+    // is read at three points one step apart.
+    const unsigned bumpChannel = m.networkBump;
+    const unsigned height = bumpChannel != 0xff ? 1u << bumpChannel : 0u;
+    const bool bump = height && (!ctx.bounce || ctx.lobe || m.network->diffuseDetail);
+    const unsigned surface = m.networkSurface;
+    constexpr unsigned simple = (1u << mnode::Colour) | (1u << mnode::Metal) | (1u << mnode::Rough);
+    // One channel's value into every input it feeds (single values spread over r, g, b).
+    auto route = [&](unsigned k, float3 v) {
+        constexpr unsigned colours = (1u << mnode::Colour) | (1u << mnode::Emission) | (1u << mnode::SSSColour);
+        if (!((colours >> k) & 1u))
+            v = f3(v.x);
+        for (unsigned slots = m.networkSlots[k]; slots; slots &= slots - 1u)
+            sh.graph[__ffs(slots) - 1u] = make_float4(v.x, v.y, v.z, v.x);
+    };
+    NetworkSample* cached = nullptr;
+    bool reuse = false;
+    if (params.networkSamples && !ctx.bounce && bump && !(surface & ~(simple | height)))
+    {
+        cached = params.networkSamples + size_t(sh.pixel) * params.networkGrid * params.networkGrid + sh.stratum;
+        const float3 delta = cached->position - ctx.Po;
+        const float radius = kGraphBumpStep * m.network->vm.span;
+        reuse = cached->instancePlusOne == hit->instance + 1 && cached->material == materialId &&
+                fabsf(cached->uv.x - ctx.uv.x) <= kGraphBumpStep && fabsf(cached->uv.y - ctx.uv.y) <= kGraphBumpStep &&
+                dot(delta, delta) <= radius * radius && dot(cached->normal, ctx.No) > .99999f;
+    }
+    if (reuse && !params.networkOneTap)
+    {
+        route(mnode::Colour, cached->colour);
+        route(mnode::Metal, f3(cached->metal));
+        route(mnode::Rough, f3(cached->rough));
+        for (int i = 0; i < 3; ++i) sh.bumpHeight[i] = cached->height[i];
+    }
+    else
+    {
+        if (!bump)
+            sh.bumpHeight[0] = sh.bumpHeight[1] = sh.bumpHeight[2] = 0;
+#pragma unroll 1
+        for (int i = 0; i < (reuse ? 2 : bump ? 3 : 1); ++i)
+        {
+            ShadeCtx c = ctx;
+            const float du = i == 1 ? kGraphBumpStep : 0, dv = i == 2 ? kGraphBumpStep : 0;
+            c.Po = ctx.Po + ctx.dpduObj * du + ctx.dpdvObj * dv;
+            c.uv = make_float2(ctx.uv.x + du, ctx.uv.y + dv);
+            const unsigned wanted = i ? height : bump ? surface : surface & ~height;
+            if (!wanted)
+                continue;
+            const auto r = evaluateNetwork(m, c, wanted);
+            if (bump)
+                sh.bumpHeight[i] = r.value[bumpChannel].x;
+            if (i) continue;
+            if (cached && !reuse)
+            {
+                cached->instancePlusOne = hit->instance + 1;
+                cached->material = materialId;
+                cached->position = ctx.Po;
+                cached->normal = ctx.No;
+                cached->uv = ctx.uv;
+                const auto v = r.value[mnode::Colour];
+                cached->colour = f3(v.x, v.y, v.z);
+                cached->metal = r.value[mnode::Metal].x;
+                cached->rough = r.value[mnode::Rough].x;
+            }
+#pragma unroll 1
+            for (unsigned parts = m.networkParts; parts; parts &= parts - 1u)
+            {
+                const unsigned k = __ffs(parts) - 1u;
+                route(k, f3(r.value[k].x, r.value[k].y, r.value[k].z));
+            }
+        }
+        if (reuse)
+            sh.bumpHeight[2] = sh.bumpHeight[0] + (cached->height[2] - cached->height[0]);
+        else if (cached)
+            for (int i = 0; i < 3; ++i) cached->height[i] = sh.bumpHeight[i];
+    }
+}
+
 template <bool kStores = false>
 __device__ __forceinline__ void runHitGraphs(Hit* hit, const HitGroupData& d)
 {
@@ -3006,7 +3254,7 @@ __device__ __forceinline__ void runHitGraphs(Hit* hit, const HitGroupData& d)
         materialId = pickBlendedMaterial(params.materials[materialId], *hit, d, dir, hit->blendScale);
     hit->materialId = materialId;
     const GpuMaterial& m = params.materials[materialId];
-    if (!m.graphInputs && m.normalMapTex.program < 0 && m.bumpMapTex.program < 0 && !(kStores && m.aovStoreCount))
+    if (!m.network && !m.graphInputs && m.normalMapTex.program < 0 && m.bumpMapTex.program < 0 && !(kStores && m.aovStoreCount))
         return;
     ShadeCtx ctx;
     ctx.front = dot(hit->geomNormal, dir) < 0.0f;
@@ -3141,6 +3389,9 @@ __device__ __forceinline__ void runHitGraphs(Hit* hit, const HitGroupData& d)
             for (int q = 0; q < 3; ++q)
                 sh.bumpHeight[q] = sh.bumpBlocked[q];
     }
+    if constexpr (kStores) // (networks run only in the Stores closest hits: see materialStores in renderer.cpp)
+        if (m.network)
+            runNetwork(m, hit, sh, ctx, materialId);
     if (m.lobeFlags & LobeNormalWorld)
     {
         // Round Corners gives a world-space normal (facing the ray's side): written in the frame detailNormal

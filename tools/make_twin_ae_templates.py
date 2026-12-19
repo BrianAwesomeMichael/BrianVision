@@ -20,6 +20,7 @@ NODES = {
     "bvSubSurfaceScatter": ("RedshiftSubSurfaceScatter", "kSubSurfaceScatter", "Redshift SubSurfaceScatter's settings."),
     "bvFlakes": ("RedshiftFlakes", "kFlakes", "Paint flakes: a normal map of small tilted flakes (plug into a Normal Map / bump input)."),
     "bvUVProjection": ("RedshiftUVProjection", "kUVProjection", "Projects texture coordinates (planar, spherical, cylindrical, ball, cubic) for the texture plugged into Color."),
+    "bvNoise": ("RedshiftMaxonNoise", "kMaxonNoise", "Redshift Maxon Noise's settings: all of its noise types, drawn with BrianVision's own lookalikes (similar, not identical)."),
     "bvShaderSwitch": ("RedshiftShaderSwitch", "kShaderSwitch", "Picks material N (Selector + Selector Offset, or a per-object user-data number) from the list; Default when out of range."),
 }
 
@@ -42,6 +43,12 @@ for bv, (rs, table, note) in NODES.items():
            '        editorTemplate -callCustom "bvAENote \\"%s\\"" "bvAENoteReplace";' % note.replace('"', "'"),
            "    editorTemplate -endLayout;"]
     used = set()
+    if "placementMatrix" in ours:
+        # Our placement box (bvPlacement) control, above the projection's own settings.
+        out += ['    editorTemplate -beginLayout "Placement" -collapse false;',
+                '        editorTemplate -callCustom "bvAEPlacementNew" "bvAEPlacementReplace" "placementMatrix";',
+                "    editorTemplate -endLayout;"]
+        used.add("placementMatrix")
     depth = 0
     for line in body.splitlines():
         s = line.strip()

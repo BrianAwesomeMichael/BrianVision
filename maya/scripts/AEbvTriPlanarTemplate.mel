@@ -14,6 +14,9 @@ global proc AEbvTriPlanarTemplate(string $nodeName)
     editorTemplate -beginLayout "Blending" -collapse false;
         bvAEAdd("blendAmount blendCurve");
     editorTemplate -endLayout;
+    editorTemplate -beginLayout "Placement" -collapse false;
+        editorTemplate -callCustom "bvAEPlacementNew" "bvAEPlacementReplace" "placementMatrix";
+    editorTemplate -endLayout;
     editorTemplate -beginLayout "Projection" -collapse false;
         bvAEAdd("projSpaceType scale offset rotation");
     editorTemplate -endLayout;

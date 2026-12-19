@@ -56,10 +56,10 @@ const AttrDef kAttrs[] = {
     // the Instance Objects (by each point's objectIndex). Material: the Material slot (shader) below.
     {"instanceOverride", "Override Particle Instancing", K::Bool, 0},
     {"particleInstanceMode", "Particles As", K::Enum, 0, 0, 0, 0, 1, "Spheres:Instanced Objects:Points:Dot:Circle:Circle Filled:Square:Streak"},
-    {"particleRadius", "Radius (cm, when points have no size)", K::Float, 0.1f, 0, 0, 0, 1},
+    {"particleRadius", "Default Radius (cm)", K::Float, 0.1f, 0, 0, 0, 1},
     {"particleRadiusScale", "Radius Scale", K::Float, 1.0f, 0, 0, 0, 10},
     {"particleDotSize", "Dot Diameter (pixels)", K::Float, 4.0f, 0.01f, 0, 1, 64},
-    {"particleRingThickness", "Ring Thickness (fraction of radius)", K::Float, 0.2f, 0.001f, 1, 0.01f, 1},
+    {"particleRingThickness", "Ring Thickness", K::Float, 0.2f, 0.001f, 1, 0.01f, 1},
     {"particleStreakLength", "Streak Length Scale", K::Float, 1.0f, 0, 0, 0, 10},
     {"particleStreakRoundEnds", "Round Streak Ends", K::Bool, 1},
     {"particleShading", "Particle Shading", K::Enum, 0, 0, 0, 0, 1, "Lit:Glow"},

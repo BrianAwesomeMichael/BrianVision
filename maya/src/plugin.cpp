@@ -12,6 +12,9 @@
 #include "RenderSession.h"
 #include "ShaderNodes.h"
 #include "StandardMaterialNode.h"
+#include "ViewportLook.h"
+#include "MaterialViewer.h"
+#include "PlacementNode.h"
 #include "SwatchRender.h"
 #include "VolumeNodes.h"
 
@@ -44,6 +47,7 @@ void releaseRenderer()
     ipr::stop();            // Maya callbacks first
     releaseRenderSession(); // then the Render View window's render thread, which uses g_renderer
     releaseSwatchRenderer();
+    releaseMaterialViewerRenderer();
     delete g_renderer; // waits for GPU work, frees GPU memory, closes OptiX and CUDA objects
     g_renderer = nullptr;
 }
@@ -118,9 +122,14 @@ PLUGIN_EXPORT MStatus initializePlugin(MObject obj)
                                     MPxNode::kDependNode, &StandardMaterialNode::classification);
     if (!s)
         return s;
-    MHWRender::MDrawRegistry::registerSurfaceShadingNodeOverrideCreator(
-        StandardMaterialNode::drawDbClassification, StandardMaterialOverride::registrantId,
-        StandardMaterialOverride::creator);
+    for (const MString* db : {&StandardMaterialNode::drawDbClassification, &MaterialViewOverride::drawDbClassification})
+        MHWRender::MDrawRegistry::registerSurfaceShadingNodeOverrideCreator(*db, MaterialViewOverride::registrantId,
+                                                                            MaterialViewOverride::creator);
+    MHWRender::MDrawRegistry::registerShadingNodeOverrideCreator(TextureViewOverride::drawDbClassification,
+                                                                 MaterialViewOverride::registrantId, TextureViewOverride::creator);
+    // The Hypershade's Material Viewer: BrianVision in its renderer menu.
+    if (MGlobal::mayaState() == MGlobal::kInteractive)
+        plugin.registerRenderer(MaterialViewer::name, MaterialViewer::creator);
 
     s = plugin.registerNode(DomeLightNode::typeName, DomeLightNode::id, DomeLightNode::creator,
                             DomeLightNode::initialize, MPxNode::kLocatorNode, &DomeLightNode::classification);
@@ -139,6 +148,16 @@ PLUGIN_EXPORT MStatus initializePlugin(MObject obj)
         return s;
     MHWRender::MDrawRegistry::registerDrawOverrideCreator(VolumeShapeNode::drawDbClassification, VolumeDrawOverride::registrantId,
                                                           VolumeDrawOverride::creator);
+    s = plugin.registerNode(PlacementNode::typeName, PlacementNode::id, PlacementNode::creator, PlacementNode::initialize,
+                            MPxNode::kLocatorNode, &PlacementNode::classification);
+    if (!s)
+        return s;
+    MHWRender::MDrawRegistry::registerDrawOverrideCreator(PlacementNode::drawDbClassification, PlacementDrawOverride::registrantId,
+                                                          PlacementDrawOverride::creator);
+    s = plugin.registerNode(PlacementManip::typeName, PlacementManip::id, PlacementManip::creator, PlacementManip::initialize,
+                            MPxNode::kManipContainer);
+    if (!s)
+        return s;
     s = plugin.registerNode(FurNode::typeName, FurNode::id, FurNode::creator, FurNode::initialize, MPxNode::kLocatorNode,
                             &FurNode::classification);
     if (!s)
@@ -187,14 +206,22 @@ PLUGIN_EXPORT MStatus uninitializePlugin(MObject obj)
     plugin.deregisterNode(RenderGlobalsNode::id);
     MHWRender::MDrawRegistry::deregisterDrawOverrideCreator(FurNode::drawDbClassification, FurDrawOverride::registrantId);
     plugin.deregisterNode(FurNode::id);
+    plugin.deregisterNode(PlacementManip::id);
+    MHWRender::MDrawRegistry::deregisterDrawOverrideCreator(PlacementNode::drawDbClassification, PlacementDrawOverride::registrantId);
+    plugin.deregisterNode(PlacementNode::id);
     MHWRender::MDrawRegistry::deregisterDrawOverrideCreator(VolumeShapeNode::drawDbClassification, VolumeDrawOverride::registrantId);
     plugin.deregisterNode(VolumeShapeNode::id);
     for (const MString* db : {&DomeLightNode::drawDbClassification, &PhysicalLightNode::drawDbClassification})
         MHWRender::MDrawRegistry::deregisterDrawOverrideCreator(*db, LightDrawOverride::registrantId);
     plugin.deregisterNode(PhysicalLightNode::id);
     plugin.deregisterNode(DomeLightNode::id);
-    MHWRender::MDrawRegistry::deregisterSurfaceShadingNodeOverrideCreator(StandardMaterialNode::drawDbClassification,
-                                                                         StandardMaterialOverride::registrantId);
+    for (const MString* db : {&StandardMaterialNode::drawDbClassification, &MaterialViewOverride::drawDbClassification})
+        MHWRender::MDrawRegistry::deregisterSurfaceShadingNodeOverrideCreator(*db, MaterialViewOverride::registrantId);
+    MHWRender::MDrawRegistry::deregisterShadingNodeOverrideCreator(TextureViewOverride::drawDbClassification,
+                                                                   MaterialViewOverride::registrantId);
+    if (MGlobal::mayaState() == MGlobal::kInteractive)
+        plugin.deregisterRenderer(MaterialViewer::name);
+    releaseMaterialViewerRenderer();
     plugin.deregisterNode(StandardMaterialNode::id);
     return MS::kSuccess;
 }

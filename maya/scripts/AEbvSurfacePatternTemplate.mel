@@ -1,0 +1,43 @@
+// Attribute Editor layout for bvSurfacePattern (BrianVision's own node).
+
+global proc AEbvSurfacePatternTemplate(string $nodeName)
+{
+    AEswatchDisplay $nodeName;
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Surface Pattern: Michelangelo's surface patterns (weave, knit, scales, stripes, tiles, a shape, scratches, swirl). Only the chosen Type's section is used; the others are greyed. Starts in UV space (UV Repeat patterns across a tile).\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Pattern" -collapse false;
+        bvAEAdd("patternType color1 color2 invert turn seed");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Weave" -collapse false;
+        bvAEAdd("weaveKind weaveSize weaveThread weaveRound weaveStrands weaveBands weaveGives");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Knit" -collapse true;
+        bvAEAdd("knitStitch knitSize knitTall knitYarn knitRib knitTwist knitIrregular");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Scales" -collapse true;
+        bvAEAdd("scaleShape scaleSize scaleLong scaleOverlap scaleBevel scaleRandom scaleGives");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Stripes" -collapse true;
+        bvAEAdd("stripeShape stripeSize stripeCount stripeProfile stripeWidth stripeBend stripeRandom stripeAlong");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Tiles" -collapse true;
+        bvAEAdd("tileShape tileSize tileFill tileBevel tileRandom tileShiftRows");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Shape" -collapse true;
+        bvAEAdd("shapeKind shapeSize shapeStretch shapeSoft shapeSides shapeInner");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Scratches" -collapse true;
+        bvAEAdd("scratchLength scratchWidth scratchCount scratchSpread scratchCrossed");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Swirl" -collapse true;
+        bvAEAdd("swirlSize swirlRings swirlCover swirlOneSpin swirlArcs");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Placement" -collapse false;
+        bvAEAdd("coordSource size uvRepeat coordScale coordOffset coordRotation");
+    editorTemplate -endLayout;
+    AEdependNodeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

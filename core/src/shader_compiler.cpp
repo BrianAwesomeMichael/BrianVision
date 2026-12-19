@@ -95,10 +95,15 @@ int ShaderCompiler::visit(int index, int context, int depth)
     case OpDistance:
         v.op.i[0] += tableBase();
         break;
+    case OpTriPlanar:
+        // A placement matrix (12 floats): i3 = its table offset + 1 (0: none), for the axis weights.
+        v.op.i[3] = n.table.size() >= 12 ? tableBase() + 1 : 0;
+        break;
     case OpRemapColor:
         v.op.i[1] += tableBase();
         break;
     case OpAttribute:
+    case OpParticleInfo:
     {
         int slot = -1;
         if (!n.attribute.empty())
@@ -193,6 +198,12 @@ void ShaderCompiler::compile(const TextureRef& ref, bool isColor, GpuTexRef& gpu
                 const UvContext& c = contexts_[v.context - 1];
                 set.i[0] = c.axis;
                 set.i[1] = c.node->i[1];
+                if ((c.axis == 5 || (c.axis >= 1 && c.axis <= 3)) && c.node->table.size() >= 12)
+                {
+                    // Placement matrix: i3 = table offset + 1 (the projection's own scale / offset / rotation unused).
+                    set.i[3] = int(out_.table.size()) + 1;
+                    out_.table.insert(out_.table.end(), c.node->table.begin(), c.node->table.begin() + 12);
+                }
                 if (c.axis == 5)
                 {
                     // UV Projection: all its settings; the projection kind in i2.

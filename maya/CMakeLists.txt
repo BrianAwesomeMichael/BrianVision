@@ -9,6 +9,7 @@ set(BV_MAYA_MODULE "${CMAKE_BINARY_DIR}/maya/BrianVision")
 add_library(BrianVisionMaya SHARED
     src/plugin.cpp
     src/StandardMaterialNode.cpp
+    src/ViewportLook.cpp
     src/LightNodes.cpp
     src/RenderGlobalsNode.cpp
     src/SceneTranslator.cpp
@@ -17,6 +18,8 @@ add_library(BrianVisionMaya SHARED
     src/RenderSession.cpp
     src/IprTracker.cpp
     src/SwatchRender.cpp
+    src/MaterialViewer.cpp
+    src/PlacementNode.cpp
     src/ShaderNodes.cpp
     src/ObjectSettingsNode.cpp
     src/XGenReader.cpp
@@ -69,4 +72,4 @@ add_custom_target(BrianVisionMayaScripts ALL
 add_dependencies(BrianVisionMaya BrianVisionMayaScripts)
 # rendererDesc/: lets Render.exe -r brianvision work.
 file(WRITE "${CMAKE_BINARY_DIR}/maya/BrianVision.mod"
-    "+ MAYAVERSION:2026 BrianVision 0.1 ${BV_MAYA_MODULE}\nMAYA_RENDER_DESC_PATH +:= rendererDesc\n")
+    "+ MAYAVERSION:2026 BrianVision 0.1 ${BV_MAYA_MODULE}\nMAYA_RENDER_DESC_PATH +:= rendererDesc\nMAYA_CUSTOM_TEMPLATE_PATH +:= scripts/NETemplates\n")

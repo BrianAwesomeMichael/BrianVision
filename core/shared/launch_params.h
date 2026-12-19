@@ -63,8 +63,17 @@ struct GpuTexture
 // Custom passes (Store ... To AOV): how many a scene can have (AovCustom0 ...).
 constexpr uint32_t kCustomAovs = 8;
 
+struct MNodeProgram;
 struct GpuMaterial
 {
+    // A Michelangelo network (mnode): networkParts = the channels used, networkInputs = the inputs (MaterialInput bits)
+    // it feeds; networkSlots[channel] = the inputs that channel feeds; networkSurface = channels the closest hit
+    // evaluates (slots + bump); the channel that makes the bump, the cut-out and the displacement (0xff = none).
+    const MNodeProgram* network;
+    uint32_t networkParts, networkInputs;
+    uint16_t networkSlots[11];
+    uint16_t networkSurface;
+    uint8_t networkBump, networkOpacity, networkDisplace, networkPad;
     float3 baseColor;
     float baseWeight;
     float metalness;
@@ -418,8 +427,21 @@ struct GpuVolume
     int32_t blurLo[3], blurCount[3];
 };
 
+// One writer per pixel. Only static primary hits with simple surface outputs
+// participate. Entries live for one render, across its progressive launches.
+struct NetworkSample
+{
+    uint32_t instancePlusOne, material;
+    float3 position, normal;
+    float2 uv;
+    float3 colour;
+    float metal, rough, height[3];
+};
+
 struct LaunchParams
 {
+    NetworkSample* networkSamples;
+    uint32_t networkGrid, networkOneTap;
     // Output: running sums over all samples so far. Divide by sampleCount to read.
     float4* beauty;
     float4* albedo; // first-hit surface colour, for denoising
@@ -531,6 +553,14 @@ struct LaunchParams
     // Per-instance matte / shadow flags (InstanceFlag) and matte alpha; nullptr = none set.
     const uint32_t* instanceFlags;
     const float* instanceMatteAlpha;
+
+    // Render-time Clip Geo (Instance::clip*): per instance (x receiver bit, y cutters cutting it, z receivers this
+    // cutter caps, w cutter index + 1); nullptr = no clipping in the scene. clipTrees[cutter] = (start, length) of
+    // its triangle tree in clipTable.
+    const uint4* clipInfo;
+    const float* clipTable;
+    const uint2* clipTrees;
+    const uint2* clipReceiverTrees; // per receiver bit (32): its shape as rendered (subdivided, displaced)
 
     DisplaceJob displace; // only for the displacement launch
 

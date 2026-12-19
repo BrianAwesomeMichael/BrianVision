@@ -77,7 +77,8 @@ def main():
     # (The version carries the build date: Maya's moduleInfo then shows which build a PC has.)
     with open(os.path.join(dest, "BrianVision.mod"), "w", encoding="utf-8") as f:
         f.write("+ MAYAVERSION:2026 PLATFORM:win64 BrianVision 0.1.%s ./BrianVision\n"
-                "MAYA_RENDER_DESC_PATH +:= rendererDesc\n" % stamp.strftime("%Y%m%d%H%M"))
+                "MAYA_RENDER_DESC_PATH +:= rendererDesc\n"
+                "MAYA_CUSTOM_TEMPLATE_PATH +:= scripts/NETemplates\n" % stamp.strftime("%Y%m%d%H%M"))
     with open(os.path.join(dest, "BUILD.txt"), "w", encoding="utf-8") as f:
         f.write("BrianVision Maya module, plugin built %s on %s\n"
                 "Maya 2026, Windows. NVIDIA RTX 20-series or newer, driver 580 or newer.\n"

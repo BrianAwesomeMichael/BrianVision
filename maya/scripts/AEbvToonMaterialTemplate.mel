@@ -63,6 +63,9 @@ global proc AEbvToonMaterialTemplate(string $nodeName)
         editorTemplate -label "Energy Compensation Mode" -addControl "energy_comp_mode" "bvAEUpdateDims";
         editorTemplate -label "Semi-Transparency Rays Include Self" -addControl "trans_include_self" "bvAEUpdateDims";
     editorTemplate -endLayout;
+    editorTemplate -beginLayout "Other" -collapse true;
+        bvAEAdd("uv_context");
+    editorTemplate -endLayout;
     editorTemplate -addExtraControls;
     editorTemplate -endScrollLayout;
 }

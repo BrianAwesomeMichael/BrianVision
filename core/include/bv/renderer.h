@@ -101,7 +101,7 @@ struct GpuInfo
 class Renderer
 {
 public:
-    // programDir: the folder holding pathtracer.optixir (normally next to the program).
+    // programDir: the folder holding pathtracer.optixir and mnode.optixir (normally next to the program).
     Renderer(const std::string& programDir, int cudaDevice = 0);
     ~Renderer();
     Renderer(const Renderer&) = delete;

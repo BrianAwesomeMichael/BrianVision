@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 
@@ -130,10 +132,81 @@ bool fullyInsideConvex(const MFnMesh& cutter, const MPointArray& points, const M
     return indices.length() != 0;
 }
 
-// Preserve the UVs carried by the mesh operation. Interior faces without UVs receive
-// a planar projection. Every face uses the material of the nearest original exterior.
-bool transferCutMaterials(const MFnMesh& receiver, MFnMesh& result, MIntArray& materials)
+// A cutter that cut the receiver: its mesh moved into the receiver's space (kept alive with its data).
+struct UsedCutter
 {
+    MObject data;
+    MObject mesh;
+    MDagPath path;
+    bool cutterMaterial = true;
+    bool open = false; // no cut faces: an open hole
+};
+
+// Preserve the UVs carried by the mesh operation. Interior faces without UVs receive
+// a planar projection. Faces of the original surface keep the material of the nearest original
+// face; cut faces (caps) take the nearest cutter's material, or the receiver's, in their own slots
+// appended to sgs (so they become their own pieces).
+bool transferCutMaterials(const MFnMesh& receiver, MFnMesh& result, MIntArray& materials, MObjectArray& sgs,
+                          const std::vector<UsedCutter>& cutters)
+{
+    const unsigned firstCapSlot = sgs.length();
+    constexpr int kOpenFace = kClipOpenFace;
+    std::map<int, int> receiverCapSlot;
+    std::vector<std::unique_ptr<MMeshIntersector>> cutterNearest;
+    std::vector<MObjectArray> cutterSgs(cutters.size());
+    std::vector<MIntArray> cutterFaceSgs(cutters.size());
+    for (size_t c = 0; c < cutters.size(); ++c)
+    {
+        auto near = std::make_unique<MMeshIntersector>();
+        MObject cutterMesh = cutters[c].mesh;
+        if (!near->create(cutterMesh))
+            near.reset();
+        cutterNearest.push_back(std::move(near));
+        if (cutters[c].cutterMaterial)
+            MFnMesh(cutters[c].path).getConnectedShaders(cutters[c].path.instanceNumber(), cutterSgs[c], cutterFaceSgs[c]);
+    }
+    auto capSlot = [&](int receiverSlot, const MPoint& center) {
+        int best = -1;
+        double bestDistance = 0.0;
+        int bestFace = -1;
+        for (size_t c = 0; c < cutters.size(); ++c)
+        {
+            MPointOnMesh hit;
+            if (!cutterNearest[c] || !cutterNearest[c]->getClosestPoint(center, hit))
+                continue;
+            const double d = center.distanceTo(MPoint(hit.getPoint()));
+            if (best < 0 || d < bestDistance)
+            {
+                best = int(c);
+                bestDistance = d;
+                bestFace = hit.faceIndex();
+            }
+        }
+        if (best >= 0 && cutters[size_t(best)].open)
+            return kOpenFace; // (deleted below: an open hole)
+        if (best >= 0 && cutters[size_t(best)].cutterMaterial)
+        {
+            const MIntArray& faces = cutterFaceSgs[size_t(best)];
+            const int index = bestFace >= 0 && unsigned(bestFace) < faces.length() ? faces[unsigned(bestFace)] : -1;
+            if (index >= 0 && unsigned(index) < cutterSgs[size_t(best)].length())
+            {
+                const MObject sg = cutterSgs[size_t(best)][unsigned(index)];
+                for (unsigned s = firstCapSlot; s < sgs.length(); ++s)
+                    if (sgs[s] == sg)
+                        return int(s);
+                sgs.append(sg);
+                return int(sgs.length() - 1);
+            }
+        }
+        if (receiverSlot < 0 || unsigned(receiverSlot) >= firstCapSlot)
+            return receiverSlot;
+        const auto found = receiverCapSlot.find(receiverSlot);
+        if (found != receiverCapSlot.end())
+            return found->second;
+        sgs.append(sgs[unsigned(receiverSlot)]);
+        return receiverCapSlot[receiverSlot] = int(sgs.length() - 1);
+    };
+
     MObject original = receiver.object();
     MMeshIntersector closest;
     if (!closest.create(original))
@@ -174,6 +247,8 @@ bool transferCutMaterials(const MFnMesh& receiver, MFnMesh& result, MIntArray& m
                 if (sourceFace >= 0 && unsigned(sourceFace) < materials.length())
                     newMaterials[face] = materials[sourceFace];
                 cap = center.distanceTo(MPoint(hit.getPoint())) > tolerance;
+                if (cap)
+                    newMaterials[face] = capSlot(newMaterials[face], center);
             }
         }
         if (cap && oldUvCount != corners)
@@ -204,6 +279,7 @@ bool transferCutMaterials(const MFnMesh& receiver, MFnMesh& result, MIntArray& m
     }
     if (u.length() && (!result.setUVs(u, v) || !result.assignUVs(resultCounts, resultIds)))
         return false;
+    // Cut faces of an open-hole cutter keep the slot kClipOpenFace: the mesh reader leaves them out (the hole stays open).
     materials = newMaterials;
     return true;
 }
@@ -212,7 +288,8 @@ bool transferCutMaterials(const MFnMesh& receiver, MFnMesh& result, MIntArray& m
 
 void ClipGeometry::read()
 {
-    bool hasArnold = false;
+    bool hasArnold = false, anyAngle = false;
+    minEdgeAngle_ = 0.0f;
     for (MItDependencyNodes nodes; !nodes.isDone(); nodes.next())
     {
         MFnDependencyNode node(nodes.thisNode());
@@ -225,6 +302,20 @@ void ClipGeometry::read()
         if (rule.receivers.empty() || cutters.empty())
             continue;
         rule.radius = std::max(0.0f, node.findPlug("edgeRadius", true).asFloat());
+        {
+            MStatus angleStatus;
+            const MPlug anglePlug = node.findPlug("minEdgeAngle", true, &angleStatus);
+            const float angle = angleStatus ? std::clamp(anglePlug.asFloat(), 0.0f, 179.0f) : 0.0f;
+            minEdgeAngle_ = rules_.empty() && !anyAngle ? angle : std::min(minEdgeAngle_, angle);
+            anyAngle = true;
+        }
+        MStatus capStatus;
+        const MPlug capPlug = node.findPlug("capMaterial", true, &capStatus);
+        rule.cutterMaterial = !capStatus || capPlug.asInt() == 0;
+        rule.open = capStatus && capPlug.asInt() == 2;
+        MStatus modeStatus;
+        const MPlug modePlug = node.findPlug("clipMode", true, &modeStatus);
+        rule.renderTime = !modeStatus || modePlug.asInt() == 0;
         std::set<std::string> seen;
         for (MItDag meshes(MItDag::kDepthFirst, MFn::kMesh); !meshes.isDone(); meshes.next())
         {
@@ -236,8 +327,23 @@ void ClipGeometry::read()
                     seen.insert(paths[i].fullPathName().asChar()).second)
                     rule.cutters.push_back(paths[i]);
         }
-        if (!rule.cutters.empty())
-            rules_.push_back(std::move(rule));
+        if (rule.cutters.empty())
+            continue;
+        if (rule.renderTime)
+            for (const MDagPath& cutter : rule.cutters)
+            {
+                auto found = std::find_if(renderCutters_.begin(), renderCutters_.end(),
+                                          [&](const RenderCutter& c) { return c.path == cutter; });
+                if (found == renderCutters_.end())
+                {
+                    if (renderCutters_.size() >= 32)
+                        continue; // (renderReceiver warns)
+                    renderCutters_.push_back({cutter, 0, rule.cutterMaterial, rule.open, rule.radius});
+                }
+                else
+                    found->radius = std::max(found->radius, rule.radius);
+            }
+        rules_.push_back(std::move(rule));
     }
     if (!hasArnold)
         return;
@@ -259,6 +365,7 @@ void ClipGeometry::read()
             MFnDependencyNode node(shader);
             Rule rule;
             rule.arnold = true;
+            rule.cutterMaterial = false; // (the cutter's material is Arnold's clip shader)
             rule.traceSet = node.findPlug("traceSet", true).asString().asChar();
             rule.inclusive = node.findPlug("inclusive", true).asBool();
             rule.cutters.push_back(path);
@@ -275,15 +382,19 @@ bool ClipGeometry::isCutter(const MDagPath& path) const
     return false;
 }
 
-ClipGeometry::Result ClipGeometry::cut(const MDagPath& path, MIntArray& faceMaterials, std::vector<std::string>& warnings) const
+ClipGeometry::Result ClipGeometry::cut(const MDagPath& path, MObjectArray& sgs, MIntArray& faceMaterials,
+                                       std::vector<std::string>& warnings) const
 {
     Result result;
+    std::vector<UsedCutter> used;
     std::set<std::string> seen;
     const MMatrix toReceiver = path.inclusiveMatrixInverse();
     MFnMesh receiver(path);
     const MBoundingBox bounds = receiver.boundingBox();
     for (const Rule& rule : rules_)
     {
+        if (rule.renderTime)
+            continue;
         const bool receiverMatches = rule.arnold
                                          ? rule.traceSet.empty() || hasArnoldTraceTag(path, rule.traceSet) == rule.inclusive
                                          : contains(rule.receivers, path);
@@ -349,6 +460,7 @@ ClipGeometry::Result ClipGeometry::cut(const MDagPath& path, MIntArray& faceMate
             result.data = newData;
             result.mesh = newMesh;
             result.radius = std::max(result.radius, rule.radius);
+            used.push_back({cutterData, cutterMesh, cutter, rule.cutterMaterial, rule.open});
             if (output.numPolygons() == 0)
             {
                 result.fullyCut = true;
@@ -359,11 +471,65 @@ ClipGeometry::Result ClipGeometry::cut(const MDagPath& path, MIntArray& faceMate
     if (!result.mesh.isNull())
     {
         MFnMesh output(result.mesh);
-        if (!transferCutMaterials(receiver, output, faceMaterials))
+        const unsigned slotsBefore = sgs.length();
+        if (!transferCutMaterials(receiver, output, faceMaterials, sgs, used))
         {
             warnings.push_back("Clip Geo couldn't transfer materials on " + std::string(path.partialPathName().asChar()) + ".");
             return {};
         }
+        if (sgs.length() > slotsBefore)
+            result.capSlotStart = int(slotsBefore);
     }
     return result;
+}
+
+ClipGeometry::RenderReceiver ClipGeometry::renderReceiver(const MDagPath& path, std::vector<std::string>& warnings)
+{
+    const std::string name = path.fullPathName().asChar();
+    if (const auto known = renderReceivers_.find(name); known != renderReceivers_.end())
+        return known->second;
+    RenderReceiver r;
+    for (const Rule& rule : rules_)
+    {
+        if (!rule.renderTime || !contains(rule.receivers, path))
+            continue;
+        for (const MDagPath& cutter : rule.cutters)
+        {
+            if (cutter == path)
+                continue;
+            for (size_t i = 0; i < renderCutters_.size(); ++i)
+                if (renderCutters_[i].path == cutter)
+                {
+                    r.cutBy |= 1u << i;
+                    r.radius = std::max(r.radius, rule.radius);
+                }
+            if (std::none_of(renderCutters_.begin(), renderCutters_.end(), [&](const RenderCutter& c) { return c.path == cutter; }))
+                warnings.push_back("Clip Geo: more than 32 cutters cut while rendering; " +
+                                   std::string(cutter.partialPathName().asChar()) + " is left out.");
+        }
+    }
+    if (r.cutBy)
+    {
+        // Count only objects that are really cut (every mesh of the scene is asked, most aren't receivers).
+        const size_t count = size_t(std::count_if(renderReceivers_.begin(), renderReceivers_.end(),
+                                                  [](const auto& known) { return known.second.bit != 0; }));
+        if (count >= 32)
+        {
+            warnings.push_back("Clip Geo: more than 32 objects are cut while rendering; " +
+                               std::string(path.partialPathName().asChar()) + " is not cut.");
+            r = RenderReceiver{};
+        }
+        else
+        {
+            if (!closedMesh(path))
+                warnings.push_back("Clip Geo: " + std::string(path.partialPathName().asChar()) +
+                                   " isn't a closed mesh: its cut faces may show in the wrong places.");
+            r.bit = 1u << count;
+            for (size_t i = 0; i < renderCutters_.size(); ++i)
+                if (r.cutBy & (1u << i))
+                    renderCutters_[i].caps |= r.bit;
+        }
+    }
+    renderReceivers_[name] = r;
+    return r;
 }

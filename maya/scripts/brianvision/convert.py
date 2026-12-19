@@ -29,7 +29,6 @@ TWINS = {
     "RedshiftStandardMaterial": "bvStandardMaterial",
     "RedshiftAmbientOcclusion": "bvAmbientOcclusion",
     "RedshiftFresnel": "bvFresnel",
-    "RedshiftNoise": "bvNoise",
     "RedshiftColorCorrection": "bvColorCorrection",
     "RedshiftColorLayer": "bvColorLayer",
     "RedshiftUserDataColor": "bvUserDataColor",
@@ -39,6 +38,7 @@ TWINS = {
     "RedshiftTriPlanar": "bvTriPlanar",
     "RedshiftNormalMap": "bvNormalMap",
     "RedshiftBumpBlender": "bvBumpBlender",
+    "RedshiftBumpMap": "bvBumpMap",
     "RedshiftCameraMap": "bvCameraMap",
     "RedshiftRaySwitch": "bvRaySwitch",
     "RedshiftIORToMetalTints": "bvIORToMetalTints",
@@ -59,6 +59,7 @@ TWINS = {
     "RedshiftMatteShadowCatcher": "bvMatteShadowCatcher",
     "RedshiftFlakes": "bvFlakes",
     "RedshiftUVProjection": "bvUVProjection",
+    "RedshiftMaxonNoise": "bvNoise",
     "RedshiftShaderSwitch": "bvShaderSwitch",
 }
 # Store To AOV: Redshift's aov_input_list[i] (.input, .name) -> our aov_input<i> / aov_name<i> (8 slots).

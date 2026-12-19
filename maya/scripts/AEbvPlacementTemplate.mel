@@ -1,0 +1,21 @@
+// Attribute Editor layout for bvPlacement (a placement box for UV Projection / Tri-Planar).
+
+global proc AEbvPlacementTemplate(string $nodeName)
+{
+    editorTemplate -beginScrollLayout;
+    editorTemplate -beginLayout "About" -collapse true;
+        editorTemplate -callCustom "bvAENote \"Placement box for projections. Its Placement Matrix plugs into BrianVision's UV Projection / Tri-Planar (and Maya's projection, 3D textures or Arnold's UV Projection, like a place3dTexture). Move and rotate the transform; drag a side with the Show Manipulator Tool (T) to move just that side (the pivot goes back to the middle when you let go). Shape: Auto draws what the connected projection does (UV Projection's Planar / Spherical / Cylindrical / Ball; Cubic, Tri-Planar and 3D textures as a box) and follows when you change its type; pick one to fix it. Plane: the image fills the rectangle, U along X, V along Y, thrown straight along Z. Sphere / Cylinder: U runs round from the front (+Z) to the seam at the back, V up. Ball: the image's middle at the front, its edge at the back point. The shape is only the drawing: the projection uses the same box either way.\"" "bvAENoteReplace";
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Box" -collapse false;
+        editorTemplate -addControl "shape";
+        editorTemplate -addControl "extentNeg";
+        editorTemplate -addControl "extentPos";
+        editorTemplate -addControl "showUV";
+    editorTemplate -endLayout;
+    editorTemplate -suppress "parentWorldMatrix";
+    editorTemplate -suppress "placementMatrix";
+    editorTemplate -suppress "boxMatrix";
+    AEshapeTemplate $nodeName;
+    editorTemplate -addExtraControls;
+    editorTemplate -endScrollLayout;
+}

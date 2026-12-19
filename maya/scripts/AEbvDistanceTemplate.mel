@@ -6,7 +6,7 @@ global proc bvDistanceSetFromSelection(string $plug)
         warning "Select target meshes or groups in the Outliner.";
         return;
     }
-    string $targetSet = `sets -name "bvDistanceTargets#" $targets`;
+    string $targetSet = `sets -name "bvDistanceSet#" $targets`;
     connectAttr -force ($targetSet + ".message") $plug;
 }
 
@@ -44,6 +44,15 @@ global proc AEbvDistanceTemplate(string $nodeName)
         editorTemplate -addControl "colorFar";
         editorTemplate -addControl "useGradient";
         AEaddRampControl ($nodeName + ".gradient");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Falloff" -collapse false;
+        AEaddRampControl ($nodeName + ".falloff");
+    editorTemplate -endLayout;
+    editorTemplate -beginLayout "Noise Breakup (Out Alpha)" -collapse false;
+        editorTemplate -addControl "breakupMode";
+        editorTemplate -addControl "breakupNoise";
+        editorTemplate -addControl "breakupAmount";
+        editorTemplate -addControl "breakupSoftness";
     editorTemplate -endLayout;
     AEdependNodeTemplate $nodeName;
     editorTemplate -addExtraControls;
